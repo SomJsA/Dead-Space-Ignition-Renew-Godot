@@ -4,6 +4,7 @@ const StateFeed = preload("res://act13_state_feed.gd")
 const RayLayer = preload("res://act13_world_rays.gd")
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const MirrorLayer = preload("res://act13_mirrors.gd")
+const ReceiverLayer = preload("res://act13_receivers.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
@@ -25,8 +26,10 @@ var _capture_layer: TextureRect
 var _capture_rendered := false
 var _capture_dirty := false
 var _mirrors: MirrorLayer
+var _receivers: ReceiverLayer
 var _bloom: LiveBloom
 var _mirror_draw: Dictionary
+var _receiver_draw: Dictionary
 var _diagnostic_cells := PackedByteArray()
 @onready var _pad_home_y: float = $Pad.position.y
 
@@ -170,6 +173,13 @@ func _load_captured_geometry() -> void:
 			printerr("Invalid Act 13 mirror calibration")
 	for material: ShaderMaterial in _capture.materials:
 		material.set_shader_parameter("sample_base", true)
+	var receiver_path := CAPTURE_ROOT.path_join("receivers")
+	if FileAccess.file_exists(receiver_path.path_join("receiver-optics.json")):
+		var receiver_layer := ReceiverLayer.new()
+		if _capture.region.size == CapturedGeometry.SIZE and receiver_layer.configure(receiver_path, _capture):
+			_receivers = receiver_layer
+		else:
+			printerr("Invalid Act 13 receiver optic calibration")
 	var atlas := AtlasTexture.new()
 	atlas.atlas = viewport.get_texture()
 	atlas.region = Rect2(_capture.region)
@@ -213,12 +223,14 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var changed := _mirrors != null and _mirrors.update(event)
-	_capture_dirty = _capture_dirty or changed
+	var receivers_changed := _receivers != null and _receivers.update(event)
+	_capture_dirty = _capture_dirty or changed or receivers_changed
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y
 	if not visible_frame:
 		_mirror_draw.clear()
+		_receiver_draw.clear()
 		if _bloom != null:
 			_bloom.invalidate()
 		return
@@ -236,6 +248,15 @@ func _present_captured_geometry(event: Dictionary) -> void:
 			"poses": _mirrors.poses}
 		if not RenderingServer.frame_post_draw.is_connected(_mirror_frame_drawn):
 			RenderingServer.frame_post_draw.connect(_mirror_frame_drawn, CONNECT_ONE_SHOT)
+	if receivers_changed:
+		_receiver_draw = {"generation": event.generation, "update": event.epoch,
+			"receivers": _receivers.visible_states()}
+		if not RenderingServer.frame_post_draw.is_connected(_receiver_frame_drawn):
+			RenderingServer.frame_post_draw.connect(_receiver_frame_drawn, CONNECT_ONE_SHOT)
+
+func _receiver_frame_drawn() -> void:
+	if not _receiver_draw.is_empty():
+		print("HLEIG_ACT13_RECEIVERS_DRAWN " + JSON.stringify(_receiver_draw))
 
 func _mirror_frame_drawn() -> void:
 	if not _mirror_draw.is_empty():

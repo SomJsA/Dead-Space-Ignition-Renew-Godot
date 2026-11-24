@@ -69,10 +69,12 @@ static func import_meshes(glb_path: String) -> Dictionary:
 	library.free()
 	return meshes
 
-static func import_base_texture(path: String) -> ImageTexture:
+static func import_base_texture(path: String, expected_mipmaps := -1) -> ImageTexture:
 	var image := Image.new()
 	if (image.load_dds_from_buffer(FileAccess.get_file_as_bytes(path)) != OK
 			or (image.is_compressed() and image.decompress() != OK)):
+		return null
+	if expected_mipmaps >= 0 and image.get_mipmap_count() != expected_mipmaps:
 		return null
 	return ImageTexture.create_from_image(image)
 
@@ -175,7 +177,8 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 	return {"viewport": viewport, "materials": materials, "bounds": bounds,
 		"region": Rect2i(Vector2i.ZERO, SIZE) if paired else STRIP_SCISSORS[0],
 		"strips_drawn": strips_drawn, "shared_meshes": shared_meshes,
-		"texture_count": textures.size(), "source_frame": int(manifest.frame)}
+		"texture_count": textures.size(), "source_frame": int(manifest.frame),
+		"capture_sha256": manifest.get("capture_sha256", "")}
 
 static func vector4(values: Array) -> Vector4:
 	return Vector4(values[0], values[1], values[2], values[3])

@@ -175,4 +175,20 @@ Android 原版诊断构建只在四个明确的采集请求下记录两只接收
 
 原厂 Adreno 610 同一进程复跑 Act 13。红色接收器熄灭／点亮对应第 787／834 帧，绿色对应第 1005／1057 帧。每次最终合成前后的原版逻辑都报告相同的激活状态。每张最终合成帧当帧分别找到了红色接收器 9 笔、绿色接收器 8 笔可与原版网格数据及投影匹配的可见绘制。接收器附近会重复使用部分原版网格，核验保留了全部吻合的素材偏移。
 
-两种颜色均保留原来的网格、世界矩阵和贴图绑定。使用像素着色器 `FE1E14FF2D84C42B` 的那一笔绘制有一处共通的原版常量变化，从 `1.0` 变为 `-0.96`。该常量在着色器中的用途及光照计算还有待验证。原始档、同帧投影核验和设备恢复回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-receiver-live`，见 `native-receiver-mesh-states.json` 与 `physical-receiver-draws/restoration.json`。已恢复原版 APK、六份存档和调试属性，平板已熄屏。
+两种颜色均保留原来的网格、世界矩阵和贴图绑定。使用像素着色器 `FE1E14FF2D84C42B` 的那一笔绘制有一处共通的原版常量变化，从 `1.0` 变为 `-0.96`。原始档、同帧投影核验和设备恢复回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-receiver-live`，见 `native-receiver-mesh-states.json` 与 `physical-receiver-draws/restoration.json`。已恢复原版 APK、六份存档和调试属性，平板已熄屏。
+
+## 实时接收器中央网格
+
+从原厂 Adreno 610 的原版着色器缓存按 XXH3 摘要找到了该笔绘制的微码。顶点程序 `643C797969A0918E` 用 `c9.z` 改变纵向纹理坐标。红、绿各自的亮起和熄灭区间连续三帧都符合该切换。两块中央网格的顶点颜色均为白色，原版材质常量在参考帧关闭雾混合，网格使用各自的原版 BC1 纹理和三线性采样。
+
+`tools/export_act13_receiver_optics.py` 使用棋盘参考帧 545 的原版绘制输入，核对对应网格、索引、材质常量和采样状态。导出保留红、绿各自从 256×128 到 1×1 的九级原版纹理。九级中最后六级来自原版打包尾部。将导出目录放入 `hleigAct13SceneCapture` 下的 `receivers`。
+
+```powershell
+python -B tools/export_act13_receiver_optics.py $OriginalTitle $PairedFrame545 $BoardGeometryManifest $ReceiverDrawStateReceipt $ReceiverOutput
+```
+
+Godot 使用原版格 33 和 71 的激活位切换纵向纹理坐标，按原棋盘两个条带投影，并在接收器状态变化时重绘。Windows 验证了初始、分别点亮和退役清除。点亮只改变各自中央网格内的像素，红色 197 个、绿色 177 个。使用四帧各自的原版投影与原版合成输入比对时，当前单笔网格与最终接收器区域仍有明显色差。后续需验证柜体受光、环形材质及其绘制顺序，再对完整接收器做像素验收。本机回执为 `act13-receiver-live/desktop-optics-r1/geometry-and-state-verification.json` 和 `same-frame-optics-comparison.json`。
+
+原厂 Adreno 610 复跑 37 个原版输入。Godot 在同一原版逻辑步确认了红灯变亮。原版通关、持久化写入 2,048 字节、独立冷启动读回同一存档并续到 `Hack_1_5.crack`。SurfaceFlinger 留存的 4,520 个相邻实显间隔合计覆盖 50.34 秒，实显约 89.78 FPS，p99 为 11.18 ms，原版逻辑约每秒 60 步。这些数据对应当前已接入的棋盘层。通关切换前的绿灯出图仍待核对。本机证据在 `act13-receiver-live/hosted-optics-r1` 的 `receiver-optics-route-verification.json` 及 `godot-act13-save-and-cold-verification.json`。
+
+同一 APK 另跑了有一次反向旋转的 38 个输入。Godot 输出的四次接收器状态都对应原版同一逻辑步。原版在步 2984 只点亮红灯，步 3124 熄灭红灯，步 4763 只点亮绿灯。两种稳定亮起状态都有真机截图，原档哈希保持一致。测试结束后恢复了设备上的 APK 和存档并确认熄屏。本机证据在 `act13-receiver-live/held-optics-r2/held-optics-verification.json` 和 `held-optics-roi.jpg`。
