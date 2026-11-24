@@ -4,6 +4,7 @@ const StateFeed = preload("res://act13_state_feed.gd")
 const RayLayer = preload("res://act13_world_rays.gd")
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const MirrorLayer = preload("res://act13_mirrors.gd")
+const BeamFlares = preload("res://act13_beam_flares.gd")
 const ReceiverLayer = preload("res://act13_receivers.gd")
 const HudTools = preload("res://act13_hud_tools.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
@@ -53,11 +54,13 @@ var _capture_layer: TextureRect
 var _capture_rendered := false
 var _capture_dirty := false
 var _mirrors: MirrorLayer
+var _beam_flares: BeamFlares
 var _receivers: ReceiverLayer
 var _hud_tools: HudTools
 var _cabinet: Cabinet
 var _cabinet_animated := false
 var _mirror_scan_animated := false
+var _beam_flares_live := false
 var _bloom: LiveBloom
 var _mirror_draw: Dictionary
 var _receiver_draw: Dictionary
@@ -310,6 +313,13 @@ func _load_captured_geometry() -> void:
 		add_child(viewport)
 	if _mirrors == null or _receivers == null or _hud_tools == null:
 		_camera_reference.clear()
+	if not _camera_reference.is_empty() and FileAccess.file_exists(CAPTURE_ROOT.path_join("beam-flares.json")):
+		var layer := BeamFlares.new()
+		var inverse: Projection = _camera_reference.inverse
+		if layer.configure(CAPTURE_ROOT, _capture.capture_sha256, inverse.inverse(), viewport):
+			_beam_flares = layer
+		else:
+			printerr("Invalid Act 13 beam flare capture")
 
 func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	var path := CAPTURE_ROOT + "bloom-manifest.json"
@@ -352,6 +362,11 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var changed := _mirrors != null and _mirrors.update(event)
+	var flare_snapshot := _feed.beam_flares() if visible_frame and _beam_flares != null else PackedFloat32Array()
+	var flares_changed := _beam_flares != null and _beam_flares.update(flare_snapshot)
+	if flares_changed and not flare_snapshot.is_empty() and not _beam_flares_live:
+		_beam_flares_live = true
+		print("HLEIG_ACT13_BEAM_FLARES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	var mirror_scan_changed := visible_frame and _mirrors != null and _mirrors.update_scan_phases(_feed)
 	if mirror_scan_changed and not _mirror_scan_animated:
 		_mirror_scan_animated = true
@@ -364,7 +379,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 		print("HLEIG_ACT13_TOOL_SCANLINES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	if hud_changed:
 		_bloom.show_hud(not _hud_tools.counts.is_empty())
-	_capture_dirty = _capture_dirty or changed or mirror_scan_changed or receivers_changed
+	_capture_dirty = _capture_dirty or changed or flares_changed or mirror_scan_changed or receivers_changed
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y

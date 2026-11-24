@@ -1,0 +1,117 @@
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -56,12 +56,60 @@
+   staged_mirrors = true;
+ }
+ 
++
++constexpr size_t kFlareMatrixSize = 16;
++using FlareMatrix = std::array<float, kFlareMatrixSize>;
++struct FlareDraw {
++  uint32_t texture_page;
++  FlareMatrix world;
++};
++thread_local std::array<FlareDraw, 2> staged_flares;
++thread_local size_t flare_count = 0;
++thread_local bool conflicting_flares = false;
++std::array<FlareMatrix, 2> published_flares;
++bool published_flare_pair = false;
++
++void StageFlare(uint32_t texture_page, const FlareMatrix& world) {
++  if (!std::all_of(world.begin(), world.end(), [](float x) { return std::isfinite(x); }) ||
++      world[3] != 0 || world[7] != 0 || world[11] != 0 || world[15] != 1) {
++    conflicting_flares = true;
++    return;
++  }
++  for (size_t i = 0; i < flare_count; ++i) {
++    if (staged_flares[i].texture_page != texture_page) continue;
++    if (staged_flares[i].world != world) conflicting_flares = true;
++    return;
++  }
++  if (flare_count == staged_flares.size()) {
++    conflicting_flares = true;
++    return;
++  }
++  staged_flares[flare_count++] = {texture_page, world};
++}
++
++void PublishFlaresLocked() {
++  published_flare_pair = false;
++  if (!conflicting_flares && flare_count == 2) {
++    const auto* red = &staged_flares[0];
++    const auto* green = &staged_flares[1];
++    if (red->texture_page > green->texture_page) std::swap(red, green);
++    // The captured FORE red and green allocations are 0x20000 bytes apart.
++    if (green->texture_page - red->texture_page == 0x20) {
++      published_flares = {red->world, green->world};
++      published_flare_pair = true;
++    }
++  }
++  flare_count = 0;
++  conflicting_flares = false;
++}
++
+ void PublishMirrorPhases() {
+   const std::lock_guard lock(mirror_phase_mutex);
+   if (staged_mirrors) {
+     published_mirror_phases = staged_mirror_phases;
+     staged_mirror_phases.fill(kNoMirrorPhase);
+   }
++  PublishFlaresLocked();
+   published_mirrors = staged_mirrors;
+   staged_mirrors = false;
+ }
+@@ -79,6 +127,17 @@
+   std::copy(published_mirror_phases.begin(), published_mirror_phases.end(), output);
+   return true;
+ }
++
++extern "C" __attribute__((visibility("default"))) bool hleig_act13_read_beam_flares(
++    float* output, uint32_t count) {
++  if (!output || count != 2 * kFlareMatrixSize) return false;
++  const std::lock_guard lock(mirror_phase_mutex);
++  if (!published_flare_pair) return false;
++  for (const auto& matrix : published_flares) {
++    output = std::copy(matrix.begin(), matrix.end(), output);
++  }
++  return true;
++}
+ #endif
+ 
+ namespace rex::gpu::null {
+@@ -105,6 +164,8 @@
+   cabinet_phases.store(kEmptyCabinetPhases, std::memory_order_relaxed);
+   staged_mirror_phases.fill(kNoMirrorPhase);
+   staged_mirrors = false;
++  flare_count = 0;
++  conflicting_flares = false;
+   PublishMirrorPhases();
+ #endif
+   shaders_.clear();
+@@ -127,6 +188,26 @@
+   if (index_count && vertex_shader && pixel_shader) {
+     const auto vertex_hash = vertex_shader->GetUcodeDataHash();
+     const auto pixel_hash = pixel_shader->GetUcodeDataHash();
++
++    if (vertex_hash == 0xB88ED1E660FD32ECull && pixel_hash == 0xB213E64EA6AFCFB7ull &&
++        index_count == 18) {
++      const auto& regs = *register_file_;
++      const auto fetch = regs.GetTextureFetch(0);
++      if (fetch.dword_0 == 0x82000002 && (fetch.dword_1 & 0xfff) == 0x54 &&
++          fetch.dword_2 == 0x1fe0ff && fetch.dword_3 == 0xa80d10 &&
++          fetch.dword_4 == 0x203 && (fetch.dword_5 & 0xfff) == 0xa00) {
++        const auto vertex = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++        const auto pixel = std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X);
++        if (regs[pixel + 1] == 0x3f800000 && regs[pixel + 4 * 4 + 2] == 0 &&
++            regs[pixel + 4 * 4 + 3] == 0) {
++          FlareMatrix world;
++          for (size_t i = 0; i < world.size(); ++i) {
++            world[i] = std::bit_cast<float>(u32(regs[vertex + 4 * 4 + i]));
++          }
++          StageFlare(fetch.dword_1 >> 12, world);
++        }
++      }
++    }
+     if (vertex_hash == 0x643C797969A0918Eull && pixel_hash == 0x00787036EA8BA7A6ull &&
+         index_count == 324) {
+       const auto& regs = *register_file_;

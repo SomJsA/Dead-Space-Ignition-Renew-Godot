@@ -63,7 +63,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     from(projectFiles) {
         include 'project.godot', 'host_client.gd', 'host_client.tscn',
                 'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd', 'act13_pointer_input.gd',
-                'act13_mirrors.gd', 'act13_mirror_optics.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
+                'act13_mirrors.gd', 'act13_mirror_optics.gd', 'act13_beam_flares.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
                 'act13_cabinet_calibration.gd', 'act13_board_backing.gd',
                 'act13_live_bloom.gd', 'act13_bloom_pass.gdshader',
                 'act13_composition.gdshader'
@@ -109,6 +109,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
                     'texture-manifest.json', 'fore_*.dds', 'original-backdrop.png', 'backdrop-manifest.json',
                     'bloom-manifest.json', 'camera-reference.json',
                     'board-backing.json', 'board-backing.glb',
+                    'beam-flares.json', 'beam-flares.glb', 'beam-flare-*.dds',
                     'board-pcb-reflection.json', 'board-pcb-reflection.rgba',
                     'component-lighting.json', 'component-lighting.glb',
                     'component-reflection.json', 'component-reflection.rgba',

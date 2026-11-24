@@ -1,0 +1,16 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4477,7 +4477,12 @@
+       (vertex_hash == 0x9A67C55A42E9936Dull && pixel == 0x9ED398F937FEFEC8ull) ||
+       (vertex_hash == 0x643C797969A0918Eull && pixel == 0x00787036EA8BA7A6ull) ||
+       (vertex_hash == 0x090437658DDE7F91ull && pixel == 0xD0B64BF6E55C9CDEull) ||
+-      (vertex_hash == 0xB88ED1E660FD32ECull && pixel == 0xB213E64EA6AFCFB7ull);
++
++      (vertex_hash == 0xB88ED1E660FD32ECull &&
++       (pixel == 0xB213E64EA6AFCFB7ull || pixel == 0x00787036EA8BA7A6ull)) ||
++      (vertex_hash == 0xDCCEB8B01F337CF1ull && pixel == 0x2A1D9233CFC38F32ull) ||
++      (vertex_hash == 0x0098C512876ECECDull &&
++       (pixel == 0x0FF4E3B3796BC143ull || pixel == 0xD72A66C5311E9A36ull));
+   if (playfield_optics || hud_optics || (hud && (pixel == 0x485F10AE3F050514ull ||
+       pixel == 0xD0B64BF6E55C9CDEull || pixel == 0xDA0D1321EB8A6776ull))) {
+       char requested[PROP_VALUE_MAX]{};

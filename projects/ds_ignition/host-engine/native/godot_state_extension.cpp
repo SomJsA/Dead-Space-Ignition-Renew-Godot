@@ -39,6 +39,7 @@ class HleigAct13Feed final : public godot::RefCounted {
       null_gpu_ = nullptr;
       read_scan_phases_ = nullptr;
       read_mirror_phases_ = nullptr;
+      read_beam_flares_ = nullptr;
     }
 #endif
   }
@@ -82,6 +83,19 @@ class HleigAct13Feed final : public godot::RefCounted {
     return {};
   }
 
+  godot::PackedFloat32Array beam_flares() {
+#if defined(__ANDROID__)
+    resolve_null_hooks();
+    godot::PackedFloat32Array matrices;
+    constexpr uint32_t kSamples = 2 * 16;
+    if (session_ && read_beam_flares_ && matrices.resize(kSamples) == godot::OK &&
+        read_beam_flares_(matrices.ptrw(), kSamples)) {
+      return matrices;
+    }
+#endif
+    return {};
+  }
+
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
   bool publish_calibration_frame(const godot::PackedByteArray& packet) const {
     if (session_ && packet.size() == sizeof(HleigAct13SceneState)) {
@@ -118,6 +132,7 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("poll"), &HleigAct13Feed::poll);
     ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
     ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
+    ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
     ClassDB::bind_method(D_METHOD("publish_calibration_frame", "packet"),
                          &HleigAct13Feed::publish_calibration_frame);
@@ -137,11 +152,14 @@ class HleigAct13Feed final : public godot::RefCounted {
     read_scan_phases_ = reinterpret_cast<uint64_t (*)()>(dlsym(null_gpu_, "hleig_act13_read_cabinet_phases"));
     read_mirror_phases_ = reinterpret_cast<bool (*)(float*, uint32_t)>(
         dlsym(null_gpu_, "hleig_act13_read_mirror_scan_phases"));
+    read_beam_flares_ = reinterpret_cast<bool (*)(float*, uint32_t)>(
+        dlsym(null_gpu_, "hleig_act13_read_beam_flares"));
   }
 
   void* null_gpu_ = nullptr;
   uint64_t (*read_scan_phases_)() = nullptr;
   bool (*read_mirror_phases_)(float*, uint32_t) = nullptr;
+  bool (*read_beam_flares_)(float*, uint32_t) = nullptr;
 #endif
 };
 

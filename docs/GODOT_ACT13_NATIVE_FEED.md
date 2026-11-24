@@ -362,3 +362,17 @@ Android 的 Null 后端在接到原版扫描材质时读取每格扫描相位，
 原版 Vulkan 取证在既有 PCB 和元器件反射诊断之后应用 `patches/rexglue-android-act13-board-optics-capture.patch`。Android Null 后端在工具扫描线补丁之后应用 `patches/rexglue-android-act13-mirror-scan-phases.patch`。两个原版姿态、混合参数、像素统计和安卓构建分开存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-board-optics`。
 
 Adreno 610 原厂驱动通过最终包的 37 步路线。原版扫描相位在第 695 步开始更新，Godot 在第 5806 步绘制最终棋盘并于下一步处理结束事件。原版写入并关闭存档，宿主正常退出。36 个采样窗口有 3,637 个相邻实显间隔，覆盖 73.44 秒，平均 49.52 FPS、p99 22.49 ms、最大 33.59 ms，原版逻辑每秒 60.00 次更新。上一轮镜片材质包在独立复跑中为 59.16 FPS。首次试包在原版停止时有一次 `XamInputGetState` 的 `ThreadStop` 中止，最终包复跑没有该异常。两次试跑都恢复原 APK 和存档并确认设备熄屏。
+
+## 光束末端的原版星芒
+
+红、绿光束都通过 `B213E64EA6AFCFB7` 在原版棋盘上加法绘制星芒。每个星芒使用 18 个原版索引及本地 256 × 256 BC3 贴图，保留九级 mip。原版两个条带的绘制矩阵与材质一致。Android 的 Null 后端在原版交换边界发布这两笔绘制的世界矩阵。Godot 在棋盘视口中使用同一实时相机绘制，隐藏和退场时清除。
+
+```powershell
+python -B tools/export_act13_beam_flares.py $TitleRoot $SceneCapture $OriginalOpticsCapture
+```
+
+原版第 552、677、704、788 帧覆盖空场、绿光两次转向及红光转向。四帧使用相同原版素材。Windows 回放中，红、绿星芒分别跟随原版矩阵移动，退场清除后两处星芒区域恢复到接入前的像素。Adreno 610 原厂驱动实测星芒在逻辑步 260 开始读到原版实时矩阵，并验证了放置、旋转、星芒随绿光转向、37 步通关、原版存档关闭和正常退出。36 个窗口的 3,678 个实显间隔覆盖 74.39 秒，平均 49.44 FPS，p99 为 22.48 ms，原版逻辑每秒约 60 次更新。设备恢复原 APK 和存档后已确认熄屏。
+
+同一次原版抓取中，红光和绿光命中后仍使用同一青色环与镜身贴图。中性金色扫描网格只出现在部分镜片，接下来的目标是从完整原版绘制流水确认红绿发光层及其显示条件。动态粒子和 Windows 原版宿主的实时星芒接口仍需验证。
+
+原版采样在棋盘光效诊断之后应用 `patches/rexglue-android-act13-active-optics-capture.patch`。Android Null 后端在镜片扫描相位补丁之后应用 `patches/rexglue-android-act13-beam-flares.patch`。原版转向回执、桌面对照、发光层调查、真机截图和帧时间存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-material-effects`。
