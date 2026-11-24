@@ -148,6 +148,18 @@ public final class HostMovieBridge {
         }
     }
 
+    public static boolean requestControllerSkip(Activity owner) {
+        synchronized (LOCK) {
+            Presentation current = presentation;
+            if (current == null || current.owner != owner || !current.hostSchedulesPlayback
+                    || state != STATE_PLAYING) {
+                return false;
+            }
+            requestSkip(current, generation, "controller skip");
+            return true;
+        }
+    }
+
     public static void detach(Activity owner) {
         synchronized (LOCK) {
             if (presentation == null || presentation.owner != owner) return;

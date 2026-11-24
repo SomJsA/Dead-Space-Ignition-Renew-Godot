@@ -26,6 +26,7 @@ public final class HostedTitlePlugin extends GodotPlugin {
     private volatile boolean stopping;
     private int touchButtons;
     private int controllerButtons;
+    private boolean movieConfirmCaptured;
 
     HostedTitlePlugin(Godot godot) {
         super(godot);
@@ -97,6 +98,14 @@ public final class HostedTitlePlugin extends GodotPlugin {
 
     synchronized boolean setControllerConfirm(boolean pressed) {
         if (!libraryLoaded || stopping) return false;
+        if (movieConfirmCaptured) {
+            movieConfirmCaptured = pressed;
+            return true;
+        }
+        if (pressed && controllerButtons == 0 && HostMovieBridge.requestControllerSkip(getActivity())) {
+            movieConfirmCaptured = true;
+            return true;
+        }
         controllerButtons = pressed ? CONFIRM : 0;
         nativeSetButtons(touchButtons | controllerButtons);
         return true;
@@ -105,6 +114,7 @@ public final class HostedTitlePlugin extends GodotPlugin {
     @Override
     public synchronized void onMainPause() {
         controllerButtons = 0;
+        movieConfirmCaptured = false;
         setOriginalButtons(0);
         HostMovieBridge.setPaused(getActivity(), true);
     }
