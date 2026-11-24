@@ -19,6 +19,7 @@ var output: SubViewport
 var _levels: Array[SubViewport] = []
 var _emitter: BeamEmission
 var _populated := false
+var _compositor: ShaderMaterial
 
 func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D) -> bool:
 	var beam = calibration.get("beams")
@@ -57,6 +58,7 @@ func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D)
 		_add_quad(_levels[index], filter)
 
 	var compositor := ShaderMaterial.new()
+	_compositor = compositor
 	compositor.shader = COMPOSITION
 	compositor.set_shader_parameter("board", board.get_texture())
 	compositor.set_shader_parameter("original_backdrop", backdrop)
@@ -66,6 +68,16 @@ func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D)
 		compositor.set_shader_parameter("glow%d" % index, _levels[index].get_texture())
 	_add_quad(output, compositor)
 	return true
+
+func attach_hud(viewport: SubViewport, region: Rect2i) -> void:
+	output.add_child(viewport)
+	var origin := Vector2(region.position) / Vector2(SIZE)
+	var dimensions := Vector2(region.size) / Vector2(SIZE)
+	_compositor.set_shader_parameter("hud_tools", viewport.get_texture())
+	_compositor.set_shader_parameter("hud_region", Vector4(origin.x, origin.y, dimensions.x, dimensions.y))
+
+func show_hud(visible: bool) -> void:
+	_compositor.set_shader_parameter("hud_tools_active", visible)
 
 func update(paths: Array[PackedVector2Array], board_changed: bool) -> bool:
 	var changed := not _populated or _emitter.paths != paths

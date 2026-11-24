@@ -5,6 +5,7 @@ const RayLayer = preload("res://act13_world_rays.gd")
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const MirrorLayer = preload("res://act13_mirrors.gd")
 const ReceiverLayer = preload("res://act13_receivers.gd")
+const HudTools = preload("res://act13_hud_tools.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
@@ -27,9 +28,11 @@ var _capture_rendered := false
 var _capture_dirty := false
 var _mirrors: MirrorLayer
 var _receivers: ReceiverLayer
+var _hud_tools: HudTools
 var _bloom: LiveBloom
 var _mirror_draw: Dictionary
 var _receiver_draw: Dictionary
+var _hud_draw: Dictionary
 var _completion_draw: Dictionary
 var _diagnostic_cells := PackedByteArray()
 @onready var _pad_home_y: float = $Pad.position.y
@@ -221,6 +224,14 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 		printerr("Invalid Act 13 bloom calibration")
 		return false
 	_bloom = layer
+	var hud_path := CAPTURE_ROOT.path_join("hud")
+	if FileAccess.file_exists(hud_path.path_join("hud-tools.json")):
+		var tools_layer := HudTools.new()
+		if tools_layer.configure(hud_path, _capture.capture_sha256, backdrop):
+			_hud_tools = tools_layer
+			_bloom.attach_hud(_hud_tools.viewport, _hud_tools.region)
+		else:
+			printerr("Invalid Act 13 tool HUD capture")
 	add_child(_bloom.output)
 	_capture_layer.texture = _bloom.output.get_texture()
 	_rays.hide()
@@ -230,6 +241,9 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var changed := _mirrors != null and _mirrors.update(event)
 	var receivers_changed := _receivers != null and _receivers.update(event)
+	var hud_changed := _hud_tools != null and _hud_tools.update(event)
+	if hud_changed:
+		_bloom.show_hud(not _hud_tools.counts.is_empty())
 	_capture_dirty = _capture_dirty or changed or receivers_changed
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
@@ -237,6 +251,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	if not visible_frame:
 		_mirror_draw.clear()
 		_receiver_draw.clear()
+		_hud_draw.clear()
 		if _bloom != null:
 			_bloom.invalidate()
 		return
@@ -245,7 +260,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 		_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		_capture_dirty = false
 	if _bloom != null:
-		_bloom.update(_rays.projected, redraw)
+		_bloom.update(_rays.projected, redraw or hud_changed)
 	if not _capture_rendered:
 		_capture_rendered = true
 		RenderingServer.frame_post_draw.connect(_captured_geometry_drawn, CONNECT_ONE_SHOT)
@@ -259,6 +274,14 @@ func _present_captured_geometry(event: Dictionary) -> void:
 			"receivers": _receivers.visible_states()}
 		if not RenderingServer.frame_post_draw.is_connected(_receiver_frame_drawn):
 			RenderingServer.frame_post_draw.connect(_receiver_frame_drawn, CONNECT_ONE_SHOT)
+	if hud_changed and not _hud_tools.counts.is_empty():
+		_hud_draw = {"generation": event.generation, "update": event.epoch, "counts": _hud_tools.counts}
+		if not RenderingServer.frame_post_draw.is_connected(_hud_frame_drawn):
+			RenderingServer.frame_post_draw.connect(_hud_frame_drawn, CONNECT_ONE_SHOT)
+
+func _hud_frame_drawn() -> void:
+	if not _hud_draw.is_empty():
+		print("HLEIG_ACT13_HUD_TOOLS_DRAWN " + JSON.stringify(_hud_draw))
 
 func _receiver_frame_drawn() -> void:
 	if not _receiver_draw.is_empty():

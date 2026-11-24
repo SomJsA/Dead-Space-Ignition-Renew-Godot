@@ -11,10 +11,9 @@ from export_act13_host_geometry import (
     decode_asset_mesh, digest, glb_bytes, paired_clip_matrix, split_geometry, texture_state,
     vertex_constants_offset,
 )
-from export_act13_host_textures import dds_bytes, locate_pack, locate_texture
+from export_act13_host_textures import locate_pack, locate_texture, tiled_bc_dds
 from fore_asset_probe import decode_file
 from verify_act13_paired_draw_inputs import load_capture, require
-from xenos_block_export import _column, _row
 
 SHADERS = (0x643C797969A0918E, 0xFE1E14FF2D84C42B)
 # Original 256 x 128 BC1 fetch with its packed tail beginning at level 3.
@@ -36,28 +35,8 @@ def original_dds(pack, metadata, pack_base, fetch):
             'Receiver mip chain cannot be located in the original FORE pack')
     require(struct.pack('>I', mips + 24576) in metadata,
             'Receiver mip allocation does not end at the next FORE allocation')
-    levels = []
-    used = set()
-    for level, (offset, x, y, pitch) in enumerate(MIPS):
-        width, height = max(256 >> level, 1), max(128 >> level, 1)
-        start = (mips if level else base) + offset
-        data = bytearray()
-        for j in range(y, y + (height + 3) // 4):
-            row = _row(j, pitch, 3)
-            for i in range(x, x + (width + 3) // 4):
-                address = start + _column(i, j, 3, row)
-                require(address not in used and base <= address <= mips + 24576 - 8,
-                        'Tiled receiver block aliases or exceeds the source allocation')
-                used.add(address)
-                block = pack[address:address + 8]
-                for k in range(0, 8, 2):
-                    data.extend(block[k:k + 2][::-1])
-        levels.append(bytes(data))
-    header = bytearray(dds_bytes(b'DXT1', 256, 128, levels[0])[:128])
-    struct.pack_into('<I', header, 8, 0xa1007)  # DDSD_MIPMAPCOUNT and existing layout flags.
-    struct.pack_into('<I', header, 28, len(levels))
-    struct.pack_into('<I', header, 108, 0x401008)  # DDSCAPS_TEXTURE | COMPLEX | MIPMAP.
-    return bytes(header) + b''.join(levels), base, mips, [digest(level) for level in levels]
+    texture, levels = tiled_bc_dds(pack, base, mips, mips + 24576, 256, 128, 18, MIPS)
+    return texture, base, mips, levels
 
 
 def unlit_uv(draw, vertices):

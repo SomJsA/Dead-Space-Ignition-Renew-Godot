@@ -208,3 +208,20 @@ python -B tools/verify_act13_completion_stream.py $WindowsHostStateDll --trace $
 ## 原版 HUD 绘制来源
 
 第 787 帧的原版棋盘颜色输入已经包含左侧三格工具栏、数字和按钮图标。用参考帧 545 与三次镜片采样的左右边界筛选，每帧得到 70 笔工具栏区域候选绘制，可从原版 FORE 包匹配网格。该区域出现三种像素程序。纹理像素程序 `DA0D1321EB8A6776` 在三格位置各有一笔绘制。第一格的网格在首次放置镜片前后发生变化，另外两格保持一致。原版顶点程序和三个像素程序已从实际着色器缓存按摘要取出。本机证据在 `act13-terminal-frame/hud-native-passes.jpg`、`hud-candidate-draws.json`、`hud-disasm`。完整 HUD 呈现还需核对混合状态、纹理和其余数字的对应关系。
+
+## 同步三格工具栏与库存
+
+原厂 Adreno 610 的原版渲染复跑保留了第 558、609、673、706 帧的颜色输入和同帧绘制记录。第一格依次为 8、7、6、5，另外两格都是 0。14 笔面板绘制使用源 Alpha 加权后与目标相加，3 笔数字使用源 Alpha 混合。每格原版的 0 到 9 共用对应四边形和原版字形图集，只改变 UV 偏移。导入保留原版矩阵、绘制顺序、分段裁剪和五张 BC3 图集的完整 mip 链。
+
+Godot 使用玩家一的原版棋盘事件更新库存。仅当三个数字之一变化时重绘 163 × 388 的工具栏区域，再与棋盘和光路合成。Windows 的 Compatibility 渲染器实际绘出了 8、7、6、5、4、0。相邻库存状态的像素变化集中在第一格数字周围。与同库存的原版采样帧相比，四组完整面板区域的逐像素最大通道差 p95 为 123 至 158，量程为 0 至 255。工具模型、槽位光效和其他 HUD 部件仍待校准。
+
+原厂 Adreno 610 使用原版 Null Xenos 跑完 37 次输入。工具栏出图记录复现原版库存从 0 递增到 8，再随 8 次放置回到 0。SurfaceFlinger 的 4,516 个实显间隔覆盖 50.30 秒，约 89.78 FPS，p99 为 11.19 ms。原版逻辑约每秒 60 步。两个接收器点亮的第 4888 步先出图，随后才处理原版第 4889 步退场。原版成功发布 2,048 字节存档，独立冷启动读回同一份存档并进入 `HardwareCrack/Hack_1_5.crack`。两次原版进程均正常退出。测试结束已恢复原安装和用户存档，确认平板熄屏。
+
+在同一原版绘制诊断基线应用 `patches/rexglue-android-act13-hud-tool-draws.patch` 后，可用原版数据和四份同帧采样重建工具栏。以下命令使用本机导入素材，不需要把原版图集提交到仓库。
+
+```powershell
+python -B tools/decode_act13_hud_draws.py $TitleRoot $NativeHudCapture $HudDrawStates
+python -B tools/export_act13_hud_tools.py $TitleRoot $BoardGeometryManifest $HudDrawStates $FreshHudOutput
+```
+
+重建的七个文件和真机包使用的导入文件逐字节相同。原版采样、桌面像素对照与生成清单位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-hud`，真机出图、存档和恢复回执位于其 `hosted-hud-r1` 目录下的 `hud-route-verification.json`、`godot-act13-save-and-cold-verification.json` 和 `device-restoration.json`。

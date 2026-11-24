@@ -7,6 +7,9 @@ uniform sampler2D glow0 : repeat_disable, filter_linear;
 uniform sampler2D glow1 : repeat_disable, filter_linear;
 uniform sampler2D glow2 : repeat_disable, filter_linear;
 uniform sampler2D original_backdrop : repeat_disable, filter_linear;
+uniform sampler2D hud_tools : repeat_disable, filter_nearest;
+uniform vec4 hud_region;
+uniform bool hud_tools_active = false;
 
 uniform vec2 uv_origin;
 uniform vec2 uv_horizontal = vec2(1.0, 0.0);
@@ -27,6 +30,10 @@ vec4 read_board(vec2 coordinate) {
 	vec4 base = texture(board, coordinate);
 	if (layer_board_over_backdrop) {
 		base = vec4(mix(texture(original_backdrop, coordinate).rgb, base.rgb, base.a), 1.0);
+	}
+	if (hud_tools_active && all(greaterThanEqual(coordinate, hud_region.xy)) &&
+			all(lessThan(coordinate, hud_region.xy + hud_region.zw))) {
+		base = vec4(texture(hud_tools, (coordinate - hud_region.xy) / hud_region.zw).rgb, base.a);
 	}
 	return base;
 }

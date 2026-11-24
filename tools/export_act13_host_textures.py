@@ -85,6 +85,35 @@ def dds_bytes(fourcc, width, height, blocks):
         0x1000, 0, 0, 0, 0) + blocks
 
 
+def tiled_bc_dds(source, base, mip_base, end, width, height, fmt, layout):
+    """Keep guest BC blocks and mip levels in their original texel order."""
+    fourcc, block_size = FORMATS[fmt]
+    log_block_size = block_size.bit_length() - 1
+    levels = []
+    used = set()
+    for level, (offset, x, y, pitch) in enumerate(layout):
+        level_width, level_height = max(width >> level, 1), max(height >> level, 1)
+        start = (mip_base if level else base) + offset
+        data = bytearray()
+        for j in range(y, y + (level_height + 3) // 4):
+            row = _row(j, pitch, log_block_size)
+            for i in range(x, x + (level_width + 3) // 4):
+                address = start + _column(i, j, log_block_size, row)
+                if address in used or not base <= address <= min(end, len(source)) - block_size:
+                    raise ValueError('Tiled mip block aliases or exceeds its original allocation')
+                used.add(address)
+                block = source[address:address + block_size]
+                for k in range(0, block_size, 2):
+                    data.extend(block[k:k + 2][::-1])
+        levels.append(bytes(data))
+    header = bytearray(dds_bytes(fourcc, width, height, levels[0])[:DDS_HEADER.size])
+    if len(levels) > 1:
+        struct.pack_into('<I', header, 8, 0xa1007)
+        struct.pack_into('<I', header, 28, len(levels))
+        struct.pack_into('<I', header, 108, 0x401008)
+    return bytes(header) + b''.join(levels), [digest(bits) for bits in levels]
+
+
 def export(title_root, evidence, output, loader, capture_index, *, paired_parity=None):
     title_root = title_root.resolve(strict=True)
     output = output.resolve()
