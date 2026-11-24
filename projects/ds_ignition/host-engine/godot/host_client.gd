@@ -2,7 +2,10 @@ extends Node
 
 const StateFeed = preload("res://act13_state_feed.gd")
 const RayLayer = preload("res://act13_world_rays.gd")
+const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
+const CAPTURE_ROOT := "res://act13_capture/"
+const CAPTURE_PAD_Y := 620.0
 const PAD_BUTTONS := {"Start": 0x10, "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000,
 	"Up": 0x01, "Down": 0x02, "Left": 0x04, "Right": 0x08}
 
@@ -15,6 +18,10 @@ var _visible_generation := 0
 var _printed_cursor := Vector2i(-1, -1)
 var _rays: RayLayer
 var _ray_draw: Dictionary
+var _capture: Dictionary
+var _capture_layer: TextureRect
+var _capture_rendered := false
+@onready var _pad_home_y: float = $Pad.position.y
 
 func _ready() -> void:
 	if not ClassDB.class_exists("HleigAct13Feed") and FileAccess.file_exists("res://hleig_act13.gdextension"):
@@ -36,6 +43,8 @@ func _ready() -> void:
 		else:
 			layer.free()
 			printerr("Invalid Act 13 camera calibration")
+	if _rays != null and FileAccess.file_exists(CAPTURE_ROOT + "geometry-manifest.json"):
+		_load_captured_geometry()
 	if Engine.has_singleton("HleigHostedTitle"):
 		_original = Engine.get_singleton("HleigHostedTitle")
 		for name: String in PAD_BUTTONS:
@@ -59,6 +68,8 @@ func _process(delta: float) -> void:
 		return
 	if _rays != null:
 		_present_rays(event)
+	if _capture_layer != null:
+		_present_captured_geometry(event.phase == StateFeed.FRAME)
 	match event.phase:
 		StateFeed.WAITING:
 			if _original == null:
@@ -101,6 +112,44 @@ func _ray_frame_drawn() -> void:
 	if not _ray_draw.is_empty():
 		print("HLEIG_ACT13_RAYS_DRAWN " + JSON.stringify(_ray_draw))
 		_ray_draw.clear()
+
+func _load_captured_geometry() -> void:
+	_capture = CapturedGeometry.build(CAPTURE_ROOT + "act13-original-geometry.glb",
+		CAPTURE_ROOT + "geometry-manifest.json", CAPTURE_ROOT + "texture-manifest.json")
+	if _capture.is_empty():
+		printerr("Invalid Act 13 draw capture")
+		return
+	var viewport: SubViewport = _capture.viewport
+	add_child(viewport)
+	for material: ShaderMaterial in _capture.materials:
+		material.set_shader_parameter("sample_base", true)
+	var atlas := AtlasTexture.new()
+	atlas.atlas = viewport.get_texture()
+	atlas.region = Rect2(CapturedGeometry.ORIGINAL_SCISSOR)
+	atlas.filter_clip = true
+	_capture_layer = TextureRect.new()
+	_capture_layer.texture = atlas
+	_capture_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_capture_layer.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	_capture_layer.hide()
+	add_child(_capture_layer)
+	move_child(_capture_layer, 0)
+
+func _present_captured_geometry(visible_frame: bool) -> void:
+	if _capture_layer.visible != visible_frame:
+		_capture_layer.visible = visible_frame
+		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y
+	if visible_frame and not _capture_rendered:
+		_capture_rendered = true
+		_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		RenderingServer.frame_post_draw.connect(_captured_geometry_drawn, CONNECT_ONE_SHOT)
+
+func _captured_geometry_drawn() -> void:
+	_capture.viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	print("HLEIG_ACT13_GEOMETRY_DRAWN " + JSON.stringify({
+		"source_frame": _capture.source_frame, "scissored_draws": _capture.materials.size(),
+		"textures": _capture.texture_count, "viewport_updates": 1,
+	}))
 
 func _show_original_status(status: String) -> void:
 	if _original_status == status:

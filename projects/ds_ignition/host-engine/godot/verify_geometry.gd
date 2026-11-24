@@ -1,5 +1,7 @@
 extends SceneTree
 
+const CapturedGeometry = preload("res://act13_captured_geometry.gd")
+
 # Validate original object-space geometry independently of the guest renderer.
 func _initialize() -> void:
 	var args := OS.get_cmdline_user_args()
@@ -109,111 +111,24 @@ func sha256(data: PackedByteArray) -> String:
 	context.update(data)
 	return context.finish().hex_encode()
 
-func load_base_bindings(path: String, geometry: Dictionary) -> Dictionary:
-	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path))
-	if not manifest is Dictionary or manifest.frame != geometry.frame or manifest.pid != geometry.pid \
-			or manifest.submission != geometry.submission or manifest.pack_sha256 != geometry.pack_sha256:
-		printerr("Texture and geometry receipts do not describe the same source draw segment")
-		return {}
-	var resources := {}
-	for record: Dictionary in manifest.textures:
-		var dds: String = path.get_base_dir().path_join(record.file)
-		if FileAccess.get_sha256(dds) != record.dds_sha256:
-			printerr("Texture hash differs: ", record.file)
-			return {}
-		resources[record.file] = dds
-	var bindings := {}
-	for binding: Dictionary in manifest.bindings:
-		if binding.slot != 0 or binding.status != "verified_base":
-			continue
-		var fetch: Array = binding.fetch
-		# Validate unsigned channels, identity swizzle and repeat wrapping.
-		if int(fetch[0]) & 0xffffc != 0 or (int(fetch[3]) >> 1) & 0xfff != 0x688:
-			continue
-		bindings[int(binding.draw_ordinal)] = resources[binding.texture]
-	return bindings
-
 func render_projection(glb_path: String, manifest_path: String, output: String, texture_path: String) -> Dictionary:
-	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
-	var bound_textures := {}
-	if not texture_path.is_empty():
-		bound_textures = load_base_bindings(texture_path, manifest)
-		if bound_textures.is_empty():
-			return {}
-	var state := GLTFState.new()
-	var document := GLTFDocument.new()
-	if document.append_from_file(glb_path, state) != OK:
+	var capture := CapturedGeometry.build(glb_path, manifest_path, texture_path)
+	if capture.is_empty():
 		return {}
-	var library := document.generate_scene(state)
-	if library == null:
-		return {}
-	var by_name := {}
-	for node: MeshInstance3D in library.find_children("*", "MeshInstance3D", true, false):
-		by_name[String(node.name)] = node.mesh
-
-	var shader := Shader.new()
-	shader.code = """shader_type spatial;
-render_mode unshaded, cull_disabled, fog_disabled;
-uniform mat4 original_clip;
-uniform sampler2D original_base : repeat_enable, filter_linear;
-uniform bool sample_base = false;
-void vertex() {
-	vec4 clip = original_clip * vec4(VERTEX, 1.0);
-	// Godot flips the offscreen viewport when reading back its texture.
-	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
-}
-void fragment() {
-	ALBEDO = sample_base ? texture(original_base, UV).rgb : vec3(0.92, 0.69, 0.30);
-}
-"""
-	var target := SubViewport.new()
-	target.size = Vector2i(1280, 720)
-	target.own_world_3d = true
-	target.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	var target: SubViewport = capture.viewport
 	root.add_child(target)
-	var camera := Camera3D.new()
-	target.add_child(camera)
-	camera.current = true
+	target.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	var expected := Rect2i()
-	var allowed := Image.create_empty(1280, 368, false, Image.FORMAT_L8)
-	var materials: Array[ShaderMaterial] = []
-	var textures_used := {}
-	for record: Dictionary in manifest.instances:
-		var draw := int(record.draw_ordinal)
-		var geometry: Mesh = by_name[record.mesh]
-		if not bound_textures.is_empty() and (not bound_textures.has(draw)
-				or not (geometry.surface_get_format(0) & Mesh.ARRAY_FORMAT_TEX_UV)):
-			continue
-		var mesh := MeshInstance3D.new()
-		mesh.mesh = geometry
-		mesh.extra_cull_margin = 10000.0
-		var material := ShaderMaterial.new()
-		material.shader = shader
-		var columns: Array = record.clip_columns
-		material.set_shader_parameter("original_clip", Projection(
-			vector4(columns[0]), vector4(columns[1]), vector4(columns[2]), vector4(columns[3])))
-		if bound_textures.has(draw):
-			var dds: String = bound_textures[draw]
-			if not textures_used.has(dds):
-				var image := Image.new()
-				if image.load_dds_from_buffer(FileAccess.get_file_as_bytes(dds)) != OK:
-					library.free()
-					target.queue_free()
-					return {}
-				textures_used[dds] = ImageTexture.create_from_image(image)
-			material.set_shader_parameter("original_base", textures_used[dds])
-		materials.append(material)
-		mesh.material_override = material
-		target.add_child(mesh)
-		var rect: Array = record.projected_xywh
-		var draw_bounds := Rect2i(rect[0], rect[1], rect[2], rect[3])
+	var region := CapturedGeometry.ORIGINAL_SCISSOR
+	var allowed := Image.create_empty(region.size.x, region.size.y, false, Image.FORMAT_L8)
+	for draw_bounds: Rect2i in capture.bounds:
 		expected = expected.merge(draw_bounds) if expected.has_area() else draw_bounds
 		allowed.fill_rect(draw_bounds, Color.WHITE)
-	library.free()
+	var materials: Array[ShaderMaterial] = capture.materials
 
 	for frame in range(3):
 		await RenderingServer.frame_post_draw
-	var image := target.get_texture().get_image().get_region(Rect2i(0, 0, 1280, 368))
+	var image := target.get_texture().get_image().get_region(region)
 	var actual := Rect2i()
 	var pixels := 0
 	var outside := 0
@@ -233,13 +148,13 @@ void fragment() {
 		return {}
 	var texture_changes := 0
 	var texture_outside := 0
-	if not bound_textures.is_empty():
+	if capture.texture_count > 0:
 		for material in materials:
 			material.set_shader_parameter("sample_base", true)
 		await RenderingServer.frame_post_draw
 		await RenderingServer.frame_post_draw
 		var neutral := image
-		image = target.get_texture().get_image().get_region(Rect2i(0, 0, 1280, 368))
+		image = target.get_texture().get_image().get_region(region)
 		for y in range(image.get_height()):
 			for x in range(image.get_width()):
 				if image.get_pixel(x, y) != neutral.get_pixel(x, y):
@@ -260,9 +175,6 @@ void fragment() {
 		"guard_edge_delta_ltrb_px": [min_delta.x, min_delta.y, max_delta.x, max_delta.y],
 		"observed_bounds_xywh": [actual.position.x, actual.position.y, actual.size.x, actual.size.y],
 		"archive_bounds_xywh": [expected.position.x, expected.position.y, expected.size.x, expected.size.y],
-		"bound_textures": textures_used.size(), "texturing_changed_pixels": texture_changes,
+		"bound_textures": capture.texture_count, "texturing_changed_pixels": texture_changes,
 		"texturing_out_of_original_guard_pixels": texture_outside,
 		"scope": "Original clip transforms and optional base texture sampling, upper 368 rows"}
-
-func vector4(array: Array) -> Vector4:
-	return Vector4(array[0], array[1], array[2], array[3])

@@ -15,6 +15,7 @@ NATIVE_RAYS = re.compile(
 )
 LINE_WIDTH = 2
 ENDPOINT_TOLERANCE = 0.001
+DIAGNOSTIC_RGB = ((43, 235, 82), (253, 66, 66))
 
 
 def read_native_updates(log, camera, viewport):
@@ -67,7 +68,7 @@ def segment_distances(points, starts, ends):
     return np.linalg.norm(relative - np.clip(fraction, 0, 1)[..., None] * vectors, axis=2)
 
 
-def screenshot_rays(screenshot, viewport, diagnostic_canvas=False):
+def screenshot_rays(screenshot, viewport, diagnostic_canvas=False, exact_palette=False):
     rgb = np.asarray(Image.open(screenshot).convert("RGB"), dtype=np.int16)
     height, width = rgb.shape[:2]
     pixel_size = np.array([width, height])
@@ -89,14 +90,18 @@ def screenshot_rays(screenshot, viewport, diagnostic_canvas=False):
         scale = float(np.min(viewport_size / viewport))
         if np.max(np.abs(viewport_size - viewport * scale)) > 1:
             raise ValueError(f"Unexpected viewport aspect ratio in {screenshot.name}")
-    red, green, blue = rgb.transpose(2, 0, 1)
-    masks = ((green > 180) & (green > red + 80) & (green > blue + 80),
-             (red > 180) & (red > green + 80) & (red > blue + 80))
+    if exact_palette:
+        masks = tuple(np.all(rgb == color, axis=2) for color in DIAGNOSTIC_RGB)
+    else:
+        red, green, blue = rgb.transpose(2, 0, 1)
+        masks = ((green > 180) & (green > red + 80) & (green > blue + 80),
+                 (red > 180) & (red > green + 80) & (red > blue + 80))
     return pixel_size, scale, offset, masks
 
 
-def verify_strokes(screenshot, viewport, rays):
-    pixel_size, scale, offset, masks = screenshot_rays(screenshot, viewport, diagnostic_canvas=True)
+def verify_strokes(screenshot, viewport, rays, exact_palette=False):
+    pixel_size, scale, offset, masks = screenshot_rays(screenshot, viewport, diagnostic_canvas=True,
+                                                       exact_palette=exact_palette)
     tolerance = max(3.0, LINE_WIDTH * scale)
     results = []
     for mask, beam in zip(masks, rays, strict=True):
@@ -142,7 +147,7 @@ def verify_original_centers(screenshot, viewport, rays):
     return {"image": str(screenshot), "beams": covered}
 
 
-def verify(route_dir, calibration, original_initial=None):
+def verify(route_dir, calibration, original_initial=None, exact_palette=False):
     calibration = json.loads(calibration.read_text(encoding="utf-8"))
     if calibration.get("source") != "retired_draw_constants":
         raise ValueError("Expected a camera derived from the original retired draw constants")
@@ -167,7 +172,8 @@ def verify(route_dir, calibration, original_initial=None):
         error, update, beams = closest_native_update(updates, draw)
         samples[name] = {"godot_update": draw["update"], "native_update": update,
                          "maximum_endpoint_error_source_px": error,
-                         **verify_strokes(route_dir / sample["test_screen"], viewport, beams)}
+                         **verify_strokes(route_dir / sample["test_screen"], viewport, beams,
+                                          exact_palette=exact_palette)}
         if name == "initial" and original_initial:
             samples[name]["archived_original_centerlines"] = verify_original_centers(
                 original_initial, viewport, beams)

@@ -7,6 +7,7 @@ def sharedSourceStage = layout.buildDirectory.dir('generated/shared-sources')
 def nativeStage = providers.gradleProperty('hleigGodotNative')
 def calibration = providers.gradleProperty('hleigAct13Fixture')
 def cameraCalibration = providers.gradleProperty('hleigAct13Camera')
+def sceneCapture = providers.gradleProperty('hleigAct13SceneCapture')
 def originalNative = providers.gradleProperty('hleigHostedTitleNative')
 def projectFiles = rootProject.file('../projects/ds_ignition/host-engine/godot')
 def descriptor = rootProject.file('../projects/ds_ignition/host-engine/native/hleig_act13.gdextension')
@@ -61,7 +62,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     into(godotStage)
     from(projectFiles) {
         include 'project.godot', 'host_client.gd', 'host_client.tscn',
-                'act13_state_feed.gd', 'act13_world_rays.gd'
+                'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd'
         if (calibration.isPresent()) {
             include 'act13_feed_replay.gd', 'act13_mobile_calibration.gd',
                     'act13_mobile_calibration.tscn'
@@ -98,6 +99,13 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
             into 'assets'
         }
     }
+    if (sceneCapture.isPresent()) {
+        from({ file(sceneCapture.get()) }) {
+            include 'act13-original-geometry.glb', 'geometry-manifest.json',
+                    'texture-manifest.json', 'fore_*.dds'
+            into 'assets/act13_capture'
+        }
+    }
     doFirst {
         if (!nativeStage.isPresent() ||
                 arm64Libraries.any { !new File(file(nativeStage.get()), it).isFile() }) {
@@ -109,6 +117,12 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
         if (cameraCalibration.isPresent() &&
                 (!originalNative.isPresent() || !file(cameraCalibration.get()).isFile())) {
             throw new GradleException('hleigAct13Camera requires the hosted original and a local camera calibration')
+        }
+        if (sceneCapture.isPresent() && (!cameraCalibration.isPresent() ||
+                ['act13-original-geometry.glb', 'geometry-manifest.json', 'texture-manifest.json'].any {
+                    !new File(file(sceneCapture.get()), it).isFile()
+                })) {
+            throw new GradleException('hleigAct13SceneCapture requires a camera and matching local draw capture files')
         }
         if (originalNative.isPresent()) {
             if (calibration.isPresent()) {
