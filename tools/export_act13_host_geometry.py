@@ -237,6 +237,10 @@ def glb_bytes(meshes):
                      'indices': add_accessor(indices, 5123, 'SCALAR', 34963), 'mode': 4}
         if uv is not None:
             primitive['attributes']['TEXCOORD_0'] = add_accessor(uv, 5126, 'VEC2', 34962)
+        if 'normals' in row:
+            primitive['attributes']['NORMAL'] = add_accessor(row['normals'], 5126, 'VEC3', 34962)
+        if 'tangents' in row:
+            primitive['attributes']['TANGENT'] = add_accessor(row['tangents'], 5126, 'VEC4', 34962)
         if 'colors' in row:
             primitive['attributes']['COLOR_0'] = add_accessor(row['colors'], 5126, 'VEC4', 34962)
         document['meshes'].append({'name': row['mesh'], 'primitives': [primitive]})

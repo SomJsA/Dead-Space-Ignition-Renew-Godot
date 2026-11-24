@@ -296,3 +296,13 @@ python -B tools/export_act13_camera_reference.py $SceneCapture $PairedNativeDraw
 用于 Android Godot 宿主的 RexGlue Null Xenos 构建应用 `patches/rexglue-android-act13-cabinet-phases.patch`。该补丁提供现场相位，原先的柜体寄存器诊断另用于取样。实画样本和内测构建归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-reprojection/tool-scanline`。
 
 合并版在 Adreno 610 原厂驱动上完成 37 步路线、通关写档和正常退出。SurfaceFlinger 的 4,517 个实显间隔覆盖 54.85 秒，实显为 82.35 FPS，p95 为 22.27 ms，p99 为 22.30 ms。原版逻辑为每秒 60.02 步。最终画面在第 5322 步出图，第 5323 步退场。证据和测试 APK 位于 `tool-scanline/combined`。测试结束后恢复了原 APK 和用户存档，测试进程退出，平板熄屏。
+
+## 原版棋盘的三维材质
+
+棋盘由原版的网格、外壳、底板、导光面和棋子模型组成。第 545 帧的外壳顶点在原版世界 Z 轴上跨越约 10.61 单位，导光面跨越约 4.96 单位。Godot 使用原版的三维位置、深度及实时投影更新这些模型。顶部青色导光面使用原版网格与 Alpha 遮罩，恢复其发光、定向光及两盏点光。第 545、553、604、631 帧的棋盘网格、PCB 和顶部导光面采用相同的材质参数。
+
+局部像素验收采用第 545 帧已独立核对的原版颜色附件。对同视角顶灯覆盖范围内的 6,875 个像素，RGB 逐像素最大通道差的均值从 155.25 降到 21.92。原版覆盖范围内的 4,971 个青色像素，Godot 恢复 4,407 个。PCB 原版法线贴图的绿通道和 Alpha 分别存有横向与纵向凹凸细节。恢复原版切线、法线和点光后，在只切换法线取样的桌面复验中，PCB 投影内有 28,534 个像素改变一至两级，环境反射仍是较大的画面差异。
+
+Null Xenos 诊断确认 PCB 和外壳的槽 15 都采用 64 × 64 的六面反射纹理，分别在各自原版绘制时读出 98,304 字节。两份 CPU 物理内存都为零。下一次原版取样需要在正常 GPU 路径上核对纹理绑定并回读实际内容。试验数据位于 `reflection-probe/reflection-texture-evidence.json`。
+
+三维材质版在 Adreno 610 原厂驱动上重跑 37 步并通关写档。4,503 个实显间隔覆盖 61.36 秒，实显为 73.39 FPS，p99 帧时间为 22.31 ms。原版逻辑为每秒 60.01 步。设备退出并恢复原 APK 和用户存档。原版颜色附件、像素回执、Android 构建和恢复回执归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-board-material`。
