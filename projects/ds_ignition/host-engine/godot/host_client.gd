@@ -175,6 +175,13 @@ func _load_captured_geometry() -> void:
 	_capture_layer.hide()
 	add_child(_capture_layer)
 	move_child(_capture_layer, 0)
+	if _capture.region.size == CapturedGeometry.SIZE and FileAccess.file_exists(CAPTURE_ROOT + "backdrop-manifest.json"):
+		var backdrop := CapturedGeometry.load_backdrop(CAPTURE_ROOT)
+		if backdrop.is_empty():
+			printerr("Invalid Act 13 original backdrop")
+		else:
+			_capture_layer.add_child(backdrop.node)
+			_capture["backdrop_frame"] = backdrop.frame
 
 func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
@@ -210,6 +217,9 @@ func _captured_geometry_drawn() -> void:
 		"strips_drawn": _capture.strips_drawn, "shared_meshes": _capture.shared_meshes,
 		"textures": _capture.texture_count, "viewport_updates": 1,
 	}))
+	if _capture.has("backdrop_frame"):
+		print("HLEIG_ACT13_BACKDROP_DRAWN frame=%d generation=%d" %
+			[_capture.backdrop_frame, _visible_generation])
 
 func _show_original_status(status: String) -> void:
 	if _original_status == status:

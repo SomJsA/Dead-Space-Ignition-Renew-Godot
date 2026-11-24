@@ -128,3 +128,15 @@ Adreno 610 真机的 37 个原版输入中，118 次 Godot 镜片绘制回执逐
 两组接收器由原版激活，原版完成 Act 13 并提交 2,048 字节存档，独立冷启动读回同一存档并续到 `Hack_1_5.crack`。本机回执、脚本和图像在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-dynamic-mirror`，见 `mirror-presentation-verification.json`、`godot-act13-save-and-cold-verification.json` 和 `device-restoration.json`。已恢复设备上的宿主 APK 和存档，确认熄屏。原版完整材质、辉光、接收器外观、HUD 和结算画面仍待接入，这些性能数据对应当前实装的棋盘负载。
 
 同一代码用 `:godot-host:assembleDebug` 重新构建后，真机复跑也确认了 37 个输入和 111 次匹配原版逻辑步的镜片姿态。三张稳定画面的镜片像素对比结果相同。SurfaceFlinger 记录 4,506 个实显间隔，实显约 89.78 FPS，p99 为 11.18 ms。旋转中相邻逻辑步的绘制回执 p99 为 33.14 ms。Gradle 构建的单独测试回执存放在上述目录的 `gradle-physical`。
+
+## 原版环境背景合成
+
+Act 13 的原版环境在两段棋盘前景绘制之前已经分离。取证目录 `HLEIG-Xbox360/out/performance-reset-20261121/android-act13-background-strips-physical-1124` 中的 `original-backdrop.png` 由原厂 Adreno 610 第 550 帧的两段原版读回组成。对应的 `verified-backdrop-strips.json` 记录提交 4135 和 4136，以及 1280×720 图像的 SHA-256。
+
+将该图像及取证清单放入本机 `hleigAct13SceneCapture` 目录，清单命名为 `backdrop-manifest.json`。Godot 核对摘要和尺寸后，以单张纹理合成在棋盘视口下方，跟随棋盘显示、暂停隐藏和退役。Windows 实际 OpenGL 渲染中，843,331 个未被棋盘遮挡的像素逐通道匹配原版背景，已经导入的 78,269 个不透明前景像素也保持一致。隐藏棋盘后两个图层均清除。
+
+接收器采集另跑了原版路线。第 22 个确认输入后，原版仍报告两边未激活。9 次采集都录到上半段，下半段进入新的 GPU 帧编号，触发原有配对保护。下一轮应从最终棋盘合成追溯它实际采样的两个 resolve，再将原版逻辑激活位与原版像素对应。原版包、测试属性与六份档案哈希已核对恢复。
+
+在 Adreno 610 的 Gradle 调试包中，三张实时镜片状态不同的截图各抽样 204,160 个环境像素。按真机视口对齐后均逐通道匹配原版背景。37 个原版输入覆盖 4,516 个 SurfaceFlinger 相邻实显间隔，约 89.78 FPS，p99 为 11.20 ms。原版逻辑约每秒 60 步。采样负载包括原版环境、当前导入的棋盘前景、实时镜片和光路校准层。通关后原版完成 2,048 字节写入、关闭并重新打开存档。独立冷启动读回同一存档与头部，并续到 `Hack_1_5.crack`。测试后已恢复宿主应用、原档并熄屏。
+
+桌面回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-receivers/desktop-backdrop-verification.json`，Android 回执在同一目录的 `hosted-backdrop`。原版接收器采集边界记录在 `physical-receivers/receiver-capture-boundary.json`。棋盘柜、接收器亮起材质、原版 HUD 和结算画面仍需继续验证。

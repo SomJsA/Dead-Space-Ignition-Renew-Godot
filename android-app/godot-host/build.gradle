@@ -103,7 +103,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     if (sceneCapture.isPresent()) {
         from({ file(sceneCapture.get()) }) {
             include 'act13-original-geometry.glb', 'geometry-manifest.json',
-                    'texture-manifest.json', 'fore_*.dds',
+                    'texture-manifest.json', 'fore_*.dds', 'original-backdrop.png', 'backdrop-manifest.json',
                     'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds'
             into 'assets/act13_capture'
         }

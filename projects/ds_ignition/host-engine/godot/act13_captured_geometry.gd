@@ -76,6 +76,25 @@ static func import_base_texture(path: String) -> ImageTexture:
 		return null
 	return ImageTexture.create_from_image(image)
 
+static func load_backdrop(path: String) -> Dictionary:
+	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("backdrop-manifest.json")))
+	if not manifest is Dictionary or not manifest.has_all(["frame", "backdrop_sha256", "dimensions"]) \
+			or not manifest.dimensions is Array or manifest.dimensions.size() != 2 \
+			or manifest.dimensions[0] != SIZE.x or manifest.dimensions[1] != SIZE.y or int(manifest.frame) <= 0:
+		return {}
+	var image_path := path.path_join("original-backdrop.png")
+	if FileAccess.get_sha256(image_path) != manifest.backdrop_sha256:
+		return {}
+	var image := Image.new()
+	if image.load_png_from_buffer(FileAccess.get_file_as_bytes(image_path)) != OK or image.get_size() != SIZE:
+		return {}
+	var backdrop := TextureRect.new()
+	backdrop.texture = ImageTexture.create_from_image(image)
+	backdrop.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	backdrop.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	backdrop.show_behind_parent = true
+	return {"node": backdrop, "frame": int(manifest.frame)}
+
 static func build(glb_path: String, manifest_path: String, texture_path: String) -> Dictionary:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
 	if not manifest is Dictionary or FileAccess.get_sha256(glb_path) != manifest.mesh_library_sha256:
