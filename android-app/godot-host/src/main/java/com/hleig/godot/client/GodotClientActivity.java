@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
+import android.view.KeyEvent;
 
 import org.godotengine.godot.GodotActivity;
 import org.godotengine.godot.Godot;
@@ -23,6 +24,7 @@ public final class GodotClientActivity extends GodotActivity {
     private final Runnable locked = () -> HostSafety.stop(this, "client_stopped", "locked");
     private final Runnable background = () -> HostSafety.stop(this, "client_stopped", "background");
     private boolean lockedStopScheduled;
+    private HostedTitlePlugin hostedTitle;
     private final BroadcastReceiver powerEvents = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent event) {
@@ -55,9 +57,19 @@ public final class GodotClientActivity extends GodotActivity {
 
     @Override
     public Set<GodotPlugin> getHostPlugins(Godot godot) {
-        return BuildConfig.HOSTED_ORIGINAL
-                ? Collections.singleton(new HostedTitlePlugin(godot))
-                : super.getHostPlugins(godot);
+        if (!BuildConfig.HOSTED_ORIGINAL) return super.getHostPlugins(godot);
+        hostedTitle = new HostedTitlePlugin(godot);
+        return Collections.singleton(hostedTitle);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (hostedTitle != null && event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A
+                && (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)
+                && hostedTitle.setControllerConfirm(event.getAction() == KeyEvent.ACTION_DOWN)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override

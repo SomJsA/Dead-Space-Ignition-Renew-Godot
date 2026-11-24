@@ -35,4 +35,4 @@ python tools/verify_android_godot_host.py --adb $AdbPath --serial $Serial --apk 
 
 原厂 Adreno 610 的 OpenGL ES 3.2 驱动上，校准 APK 读回并绘制了 148 次完整双光路更新、共 302 段。日志记录 148 次绘制完成回调和 148 帧引擎计数，真机截图可见两束光。低电量通过测试参数触发，启动器在 Godot 入口前拒绝并退出。另一次启动在绘制过程中熄屏，进程由锁屏计时器结束。证据留在本机 `out/host-engine/physical-android-godot-1124-c`。
 
-校准包以 30 FPS 上限回放已有原版状态。原版运行时与 Android Godot 同进程联跑、旧绘制接管、完整画面实显帧时间和稳定 30 FPS 仍需验收。编译记录与游戏数据留在本机的 `out`。
+校准包以 30 FPS 上限回放已有原版状态。独立宿主已在 Adreno 610 同进程冷启动、读取原版存档并收到实时 Act 13 状态。完整棋盘的绘制接管、实显帧时间和稳定 30 FPS 仍需验收。编译记录与游戏数据留在本机的 `out`。 [Android 宿主运行与真机证据](GODOT_HOSTED_ORIGINAL_RUNTIME.md)

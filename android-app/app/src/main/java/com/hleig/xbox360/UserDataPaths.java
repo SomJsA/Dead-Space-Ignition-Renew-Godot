@@ -11,7 +11,7 @@ import java.util.Comparator;
 import java.util.List;
 
 /** App-private ReXGlue user data locations and bounded diagnostics. */
-final class UserDataPaths {
+public final class UserDataPaths {
     private static final String TAG = "HLEIG-SAVE";
     private static final int MAX_LOGGED_CHILDREN = 12;
 
@@ -64,7 +64,11 @@ final class UserDataPaths {
         }
     }
 
-    static File prepareUserRoot(Context context) {
+    public static boolean usesInstalledTitleMode(Context context, File userRoot) {
+        return GameDataPackage.isInstalled(context) || hasLocalXblaUnlock(userRoot);
+    }
+
+    public static File prepareUserRoot(Context context) {
         File root = userRoot(context);
         if (!root.isDirectory() && !root.mkdirs() && !root.isDirectory()) {
             throw new IllegalStateException("Cannot create ReXGlue user root: " + root);

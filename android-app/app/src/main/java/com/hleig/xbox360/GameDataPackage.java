@@ -12,7 +12,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /** Imports the portable data ZIP without exposing the app's save directory to it. */
-final class GameDataPackage {
+public final class GameDataPackage {
     static final String ASSET_NAME = "hleig-data.zip";
     private static final String ROOT = "xbox360-preview-data-zh-cn-v3";
     private static final String MARKER = "hleig-zh-cn-v3";
@@ -23,7 +23,7 @@ final class GameDataPackage {
 
     private GameDataPackage() {}
 
-    static File root(Context context) {
+    public static File root(Context context) {
         File localized = new File(context.getFilesDir(), ROOT);
         if (hasLocalizedTitle(localized, MARKER) || hasBundledAsset(context)) {
             return localized;
@@ -39,7 +39,7 @@ final class GameDataPackage {
         return hasTitle(legacy) ? legacy : localized;
     }
 
-    static boolean isInstalled(Context context) {
+    public static boolean isInstalled(Context context) {
         File imported = root(context);
         return ROOT.equals(imported.getName()) ? hasLocalizedTitle(imported, MARKER) : hasTitle(imported);
     }
@@ -52,7 +52,7 @@ final class GameDataPackage {
         return hasTitle(packageRoot) && new File(packageRoot, GameDataLocator.TITLE_ROOT + "/" + marker).isFile();
     }
 
-    static synchronized void seedNewProfile(Context context) throws IOException {
+    public static synchronized void seedNewProfile(Context context) throws IOException {
         File user = UserDataPaths.userRoot(context);
         File seed = new File(root(context), "checkpoint");
         if (user.exists() || !isInstalled(context)

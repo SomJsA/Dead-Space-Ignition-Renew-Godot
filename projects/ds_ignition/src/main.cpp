@@ -7,10 +7,10 @@
 #include <rex/platform/thread.h>
 #endif
 #if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
-#include <array>
 #include <atomic>
 #include <jni.h>
 #include <string>
+#include <vector>
 #include "hleig_host_state.h"
 #include "hosted_input.h"
 #endif
@@ -191,7 +191,8 @@ std::string ReadJavaPath(JNIEnv* env, jstring path) {
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_hleig_godot_client_HostedTitlePlugin_nativeRun(
-    JNIEnv* env, jclass, jstring game_path, jstring user_path, jstring cache_path) {
+    JNIEnv* env, jclass, jstring game_path, jstring user_path, jstring cache_path,
+    jboolean installed_title) {
   const auto game = ReadJavaPath(env, game_path);
   const auto user = ReadJavaPath(env, user_path);
   const auto cache = ReadJavaPath(env, cache_path);
@@ -204,10 +205,12 @@ Java_com_hleig_godot_client_HostedTitlePlugin_nativeRun(
     return -1;
   }
   __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED",
-                      "original_starting ui=none gpu=null");
-  const std::array<std::string, 7> arguments{
+                      "original_starting ui=none gpu=null installed_title=%d",
+                      installed_title == JNI_TRUE);
+  std::vector<std::string> arguments{
       "--title.game_root=" + game, "--app.user_root=" + user, "--app.cache_root=" + cache,
       "--ui.driver=none", "--gpu.driver=null", "--apu.driver=none", "--hid.drivers=hleig-hosted"};
+  if (installed_title == JNI_TRUE) arguments.emplace_back("--kernel.license_mask=1");
   const int result = RunTitle(rex::CLIArgList::Parse(arguments), true);
   hosted_phase.store(result == 0 ? HostedPhase::kStopped : HostedPhase::kFailed);
   __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED", "original_exited status=%d", result);

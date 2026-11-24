@@ -6,20 +6,26 @@ import android.util.Log;
 import android.view.View;
 import android.widget.RelativeLayout;
 
+import com.hleig.xbox360.GameDataLocator;
+import com.hleig.xbox360.GameDataPackage;
 import com.hleig.xbox360.HostMovieBridge;
+import com.hleig.xbox360.UserDataPaths;
 
 import org.godotengine.godot.Godot;
 import org.godotengine.godot.plugin.GodotPlugin;
 import org.godotengine.godot.plugin.UsedByGodot;
 
 import java.io.File;
+import java.io.IOException;
 
 public final class HostedTitlePlugin extends GodotPlugin {
     private static final String TAG = "HLEIG-HOSTED";
-    private static final String TITLE_ROOT = "x360rs_verified/58410A7B";
+    private static final int CONFIRM = 0x1000;
     private volatile String bootStatus = "idle";
     private volatile boolean libraryLoaded;
     private volatile boolean stopping;
+    private int touchButtons;
+    private int controllerButtons;
 
     HostedTitlePlugin(Godot godot) {
         super(godot);
@@ -33,7 +39,9 @@ public final class HostedTitlePlugin extends GodotPlugin {
     @Override
     public View onMainCreate(Activity owner) {
         RelativeLayout movieLayer = new RelativeLayout(owner);
-        HostMovieBridge.attach(owner, movieLayer, owner.getFilesDir());
+        File dataRoot = GameDataPackage.isInstalled(owner)
+                ? GameDataPackage.root(owner) : owner.getFilesDir();
+        HostMovieBridge.attach(owner, movieLayer, dataRoot);
         HostMovieBridge.configure(true, true, "system",
                 owner.getResources().getConfiguration().getLocales().get(0).toLanguageTag());
         return movieLayer;
@@ -43,22 +51,13 @@ public final class HostedTitlePlugin extends GodotPlugin {
     public synchronized String startOriginal() {
         if (!"idle".equals(bootStatus) || stopping) return originalStatus();
         Context context = getContext();
-        File game = new File(context.getFilesDir(), TITLE_ROOT);
-        File external = context.getExternalFilesDir(null);
-        if (!hasTitle(game) && external != null) game = new File(external, TITLE_ROOT);
-        if (!hasTitle(game)) {
+        File game = GameDataLocator.find(context);
+        if (!GameDataLocator.hasTitleExecutable(game)) {
             bootStatus = "data_missing";
             return bootStatus;
         }
-        File user = new File(context.getFilesDir(), "user");
-        File cache = new File(context.getCacheDir(), "rexglue");
-        if ((!user.isDirectory() && !user.mkdirs()) || (!cache.isDirectory() && !cache.mkdirs())) {
-            bootStatus = "failed";
-            return bootStatus;
-        }
         bootStatus = "starting";
-        File gameRoot = game;
-        new Thread(() -> runOriginal(gameRoot, user, cache), "HleigOriginalRuntime").start();
+        new Thread(() -> runOriginal(context, game), "HleigOriginalRuntime").start();
         return bootStatus;
     }
 
@@ -80,12 +79,21 @@ public final class HostedTitlePlugin extends GodotPlugin {
     }
 
     @UsedByGodot
-    public void setOriginalButtons(int buttons) {
-        if (libraryLoaded && !stopping) nativeSetButtons(buttons);
+    public synchronized void setOriginalButtons(int buttons) {
+        touchButtons = buttons;
+        if (libraryLoaded && !stopping) nativeSetButtons(touchButtons | controllerButtons);
+    }
+
+    synchronized boolean setControllerConfirm(boolean pressed) {
+        if (!libraryLoaded || stopping) return false;
+        controllerButtons = pressed ? CONFIRM : 0;
+        nativeSetButtons(touchButtons | controllerButtons);
+        return true;
     }
 
     @Override
-    public void onMainPause() {
+    public synchronized void onMainPause() {
+        controllerButtons = 0;
         setOriginalButtons(0);
         HostMovieBridge.setPaused(getActivity(), true);
     }
@@ -101,27 +109,35 @@ public final class HostedTitlePlugin extends GodotPlugin {
         stopOriginal();
     }
 
-    private static boolean hasTitle(File root) {
-        return new File(root, "default.xex").isFile();
-    }
-
-    private void runOriginal(File game, File user, File cache) {
+    private void runOriginal(Context context, File game) {
         try {
+            GameDataPackage.seedNewProfile(context);
+            File user = UserDataPaths.prepareUserRoot(context);
+            File cache = new File(context.getCacheDir(), "rexglue");
+            if (!cache.isDirectory() && !cache.mkdirs() && !cache.isDirectory()) {
+                throw new IOException("Cannot create the original runtime cache");
+            }
+            boolean installedTitle = UserDataPaths.usesInstalledTitleMode(context, user);
             System.loadLibrary("main");
             libraryLoaded = true;
             if (stopping) {
                 bootStatus = "stopped";
                 return;
             }
-            int result = nativeRun(game.getAbsolutePath(), user.getAbsolutePath(), cache.getAbsolutePath());
+            int result = nativeRun(game.getAbsolutePath(), user.getAbsolutePath(),
+                    cache.getAbsolutePath(), installedTitle);
             bootStatus = result == 0 ? "stopped" : "failed";
         } catch (LinkageError error) {
             bootStatus = "failed";
             Log.e(TAG, "Original runtime library could not load", error);
+        } catch (IOException | IllegalStateException error) {
+            bootStatus = "failed";
+            Log.e(TAG, "Original runtime storage could not initialize", error);
         }
     }
 
-    private static native int nativeRun(String gameRoot, String userRoot, String cacheRoot);
+    private static native int nativeRun(
+            String gameRoot, String userRoot, String cacheRoot, boolean installedTitle);
     private static native void nativeStop();
     private static native int nativePhase();
     private static native void nativeSetButtons(int buttons);

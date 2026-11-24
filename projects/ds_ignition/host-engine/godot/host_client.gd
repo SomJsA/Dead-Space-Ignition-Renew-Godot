@@ -9,6 +9,8 @@ var _original: Object
 var _original_status := ""
 var _status_elapsed := 0.0
 var _buttons := 0
+var _visible_generation := 0
+var _printed_cursor := Vector2i(-1, -1)
 
 func _ready() -> void:
 	if not ClassDB.class_exists("HleigAct13Feed") and FileAccess.file_exists("res://hleig_act13.gdextension"):
@@ -44,6 +46,15 @@ func _process(delta: float) -> void:
 			if _original == null:
 				$State.text = "Waiting for the original runtime"
 		StateFeed.FRAME:
+			if _visible_generation != event.generation:
+				_visible_generation = event.generation
+				_printed_cursor = Vector2i(-1, -1)
+				print("HLEIG_ACT13_LIVE_FRAME scene=%s generation=%d update=%d" %
+					[event.scene, event.generation, event.epoch])
+			if _printed_cursor != event.cursor:
+				_printed_cursor = event.cursor
+				print("HLEIG_ACT13_CURSOR update=%d column=%d row=%d" %
+					[event.epoch, _printed_cursor.x, _printed_cursor.y])
 			$State.text = "Act 13 · Scene %d · Logic step %d" % [event.generation, event.epoch]
 		StateFeed.HIDDEN:
 			$State.text = "Act 13 paused"

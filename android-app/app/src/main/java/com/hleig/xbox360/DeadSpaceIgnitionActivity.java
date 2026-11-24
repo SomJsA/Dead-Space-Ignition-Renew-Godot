@@ -618,7 +618,7 @@ public final class DeadSpaceIgnitionActivity extends SDLActivity {
             Log.i("HLEIG-GFX", option.setting + " requested=" + mode.savedValue
                     + " launch=" + (argument == null ? "engine-default" : argument));
         }
-        if (GameDataPackage.isInstalled(this) || UserDataPaths.hasLocalXblaUnlock(userRoot)) {
+        if (UserDataPaths.usesInstalledTitleMode(this, userRoot)) {
             Log.i("HLEIG-SAVE", "launch persisted-xbla-license=1");
             arguments.add("--kernel.license_mask=1");
         }
