@@ -1,0 +1,52 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -5790,6 +5790,31 @@
+                                                       u32 texture_mask,
+                                                       xenos::PrimitiveType primitive,
+                                                       u32 index_count, bool host_draw) {
++  if (pixel && primitive == xenos::PrimitiveType::kRectangleList && index_count == 3 &&
++      texture_mask == 1) {
++    char selected[PROP_VALUE_MAX]{};
++    __system_property_get("debug.hleig.hwc_composition_capture", selected);
++    if (selected[0] >= '1' && selected[0] <= '4' && !selected[1]) {
++      const auto& draw_regs = *register_file_;
++      const u32 fc = std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X);
++      std::string constants;
++      for (u32 index = 0; index < 36; ++index) {
++        constants += std::format("{:08X}", draw_regs[fc + index]);
++      }
++      const auto src = draw_regs.GetTextureFetch(0);
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-BLOOM",
++          "draw f=%llu sub=%llu vs=%016llX ps=%016llX viewport=%f,%f,%f,%f scissor=%08X,%08X "
++          "source=%08X,%08X,%08X,%08X,%08X,%08X constants=%s",
++          static_cast<unsigned long long>(frame_current_), static_cast<unsigned long long>(GetCurrentSubmission()),
++          static_cast<unsigned long long>(vertex.GetUcodeDataHash()),
++          static_cast<unsigned long long>(pixel->GetUcodeDataHash()),
++          dynamic_viewport_.x, dynamic_viewport_.y, dynamic_viewport_.width, dynamic_viewport_.height,
++          draw_regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL],
++          draw_regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR],
++          src.dword_0, src.dword_1, src.dword_2, src.dword_3, src.dword_4, src.dword_5,
++          constants.c_str());
++    }
++  }
+   auto& capture = board_composition_;
+   if (!pixel || pixel->GetUcodeDataHash() != UINT64_C(0x06AB763AD54C9970) ||
+       vertex.GetUcodeDataHash() != UINT64_C(0xB4ED697CB92C1759) ||
+@@ -5889,6 +5914,16 @@
+ }
+ 
+ void VulkanCommandProcessor::CaptureBoardCompositionOutput(u32 address, u32 length, u32 dest_info) {
++  if (length == 0xF0000 || length == 0x3C000 || length == 0xF000 || length == 0x398000) {
++    char selected[PROP_VALUE_MAX]{};
++    __system_property_get("debug.hleig.hwc_composition_capture", selected);
++    if (selected[0] >= '1' && selected[0] <= '4' && !selected[1]) {
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-BLOOM",
++          "resolve f=%llu sub=%llu address=%08X bytes=%u info=%08X",
++          static_cast<unsigned long long>(frame_current_), static_cast<unsigned long long>(GetCurrentSubmission()),
++          address, length, dest_info);
++    }
++  }
+   auto& capture = board_composition_;
+   if (!capture.capture || capture.submission || capture.frame != frame_current_ ||
+       (address != 0x07003000 && address != 0x0739B000) ||

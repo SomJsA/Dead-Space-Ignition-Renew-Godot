@@ -4,6 +4,7 @@ const StateFeed = preload("res://act13_state_feed.gd")
 const RayLayer = preload("res://act13_world_rays.gd")
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const MirrorLayer = preload("res://act13_mirrors.gd")
+const LiveBloom = preload("res://act13_live_bloom.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
 const CAPTURE_PAD_Y := 620.0
@@ -24,6 +25,7 @@ var _capture_layer: TextureRect
 var _capture_rendered := false
 var _capture_dirty := false
 var _mirrors: MirrorLayer
+var _bloom: LiveBloom
 var _mirror_draw: Dictionary
 var _diagnostic_cells := PackedByteArray()
 @onready var _pad_home_y: float = $Pad.position.y
@@ -144,6 +146,8 @@ func _present_rays(event: Dictionary) -> void:
 
 func _ray_frame_drawn() -> void:
 	if not _ray_draw.is_empty():
+		if _bloom != null:
+			_ray_draw["composited_levels"] = 3
 		print("HLEIG_ACT13_RAYS_DRAWN " + JSON.stringify(_ray_draw))
 		_ray_draw.clear()
 
@@ -154,7 +158,6 @@ func _load_captured_geometry() -> void:
 		printerr("Invalid Act 13 draw capture")
 		return
 	var viewport: SubViewport = _capture.viewport
-	add_child(viewport)
 	var mirror_path := CAPTURE_ROOT.path_join("mirror")
 	if FileAccess.file_exists(mirror_path.path_join("mirror-manifest.json")):
 		var mirror_layer := MirrorLayer.new()
@@ -180,8 +183,29 @@ func _load_captured_geometry() -> void:
 		if backdrop.is_empty():
 			printerr("Invalid Act 13 original backdrop")
 		else:
-			_capture_layer.add_child(backdrop.node)
 			_capture["backdrop_frame"] = backdrop.frame
+			var backdrop_node: TextureRect = backdrop.node
+			if _configure_live_bloom(viewport, backdrop_node.texture):
+				backdrop_node.free()
+			else:
+				_capture_layer.add_child(backdrop_node)
+	if _bloom == null:
+		add_child(viewport)
+
+func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
+	var path := CAPTURE_ROOT + "bloom-manifest.json"
+	if not FileAccess.file_exists(path):
+		return false
+	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
+	var layer := LiveBloom.new()
+	if not data is Dictionary or not layer.configure(data, board, backdrop):
+		printerr("Invalid Act 13 bloom calibration")
+		return false
+	_bloom = layer
+	add_child(_bloom.output)
+	_capture_layer.texture = _bloom.output.get_texture()
+	_rays.hide()
+	return true
 
 func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
@@ -192,10 +216,15 @@ func _present_captured_geometry(event: Dictionary) -> void:
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y
 	if not visible_frame:
 		_mirror_draw.clear()
+		if _bloom != null:
+			_bloom.invalidate()
 		return
-	if not _capture_rendered or _capture_dirty:
+	var redraw := not _capture_rendered or _capture_dirty
+	if redraw:
 		_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		_capture_dirty = false
+	if _bloom != null:
+		_bloom.update(_rays.projected, redraw)
 	if not _capture_rendered:
 		_capture_rendered = true
 		RenderingServer.frame_post_draw.connect(_captured_geometry_drawn, CONNECT_ONE_SHOT)

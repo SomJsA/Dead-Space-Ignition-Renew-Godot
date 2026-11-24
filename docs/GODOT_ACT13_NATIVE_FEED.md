@@ -156,3 +156,15 @@ python -B tools/export_act13_compositor_capture.py $OriginalCapture $LocalFixtur
 Windows OpenGL 与原厂 Adreno 610 的 Godot OpenGL ES 对相同输入渲染，四帧各比较 921,600 个 RGBA 像素。两端八次比较的最大通道差均为 1。窗口内红、绿接收器点亮前后的棋盘输入像素均有变化，三张辉光纹理也都有变化。原始读回、场景回执、Windows 与 Android 像素对照和安装还原回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-receiver-composition`，见 `godot-compositor-cross-platform.json`。原版应用、六份原档与调试属性已恢复，独立 Godot 复验包已卸载，设备已熄屏。
 
 这组证据覆盖最终合成。接收器亮起的实时绘制及三层辉光的生成仍需绑定到原版状态，完整画面的 30 FPS 仍需以实战验收。
+
+## 实时光路驱动三层辉光
+
+原厂 Adreno 610 在原版第 557 帧的提交 4177 记录了两次降采样。两笔像素着色器均为 `404BA1D40DB021F9`。第一笔读取最终合成槽 2 的 640×360 纹理并写入槽 3，第二笔读取槽 3 并写入 160×90 的槽 4。两笔 resolve 都先于同次提交的最终合成取样。 [原版采集补丁](../patches/rexglue-android-act13-bloom-trace.patch)
+
+两次降采样都在每隔一个输入像素的中心取样，使用 `[1,4,6,4,1]` 的两个轴权重，归一化除数为 224。Godot 用双线性取样将每轴相邻两对合并，每个输出像素用 9 次纹理取样。5 帧原版输入共 360,000 个中、粗层像素，Windows 实际 GPU 与原版读回逐通道比较的最大差值为 1。原版采集范围与字段对应见本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-emission/verified-kernel/native-bloom-verification.json`。
+
+`tools/export_act13_beam_calibration.py` 从红、绿原版亮起帧及各自对应的原版光路中，取远离发射器、镜片和接收器的直线段，计算最细层的发光颜色和线宽。640×360 的第一层由实时原版光路绘制，实测绿色、红色峰值 RGB 分别为 `[0,107,0]` 与 `[156,0,0]`。将导出的 `bloom-manifest.json` 放在本机 `hleigAct13SceneCapture` 目录。Godot 在光路变化时刷新三个辉光视口，并用已校准的最终合成将它们加到当前原版背景和棋盘前景。镜片独立变化时复用现有辉光，暂停和退役时随棋盘隐藏。
+
+Android Gradle 调试包在原厂 Adreno 610 上确认了 37 个原版动作及通关写盘。独立冷启动读回同一份存档并续到 `Hack_1_5.crack`。Windows 按真机记录的镜片姿态和同场景光路重放三张截图，分别对应绿色 1、2、3 段光路。辉光区域的通道差 p95 均为 1，至少 99.99% 的抽样像素在 5 个色阶内。SurfaceFlinger 的 4,521 个相邻间隔覆盖约 50.35 秒，实显 89.78 FPS，p99 为 11.18 ms。原版逻辑约每秒 60 步。宿主 APK 不含原版 Vulkan 模块，测试后原 APK、原档与调试属性已恢复，平板熄屏。
+
+同次实战回执在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-emission/physical-hosted`。当前最细层覆盖根据原版直线段校准的光束。接收器发光网格、反射点与柜体上的局部受光、HUD 和结算画面仍需加入。完整画质的像素与 30 FPS 验收继续进行。
