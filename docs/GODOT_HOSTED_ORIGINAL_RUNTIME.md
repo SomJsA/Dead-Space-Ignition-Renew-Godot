@@ -6,13 +6,18 @@
 
 ## 本机组装
 
-用本地 ReXGlue SDK 和已有的原版生成产物编译 Android ARM64 原版目标，开启 `HLEIG_GODOT_STATE_BRIDGE`。将相同 ABI 的状态库和扩展放在 Godot 原生目录。将含原版入口 `libmain.so`、SDK 库和 Null Xenos 模块的本地目录传给宿主构建。
+用独立的本地 ReXGlue SDK 副本和已有的原版生成产物编译 Android ARM64 原版目标。先在 SDK 副本应用存档修复补丁，再开启 `HLEIG_GODOT_STATE_BRIDGE` 编译标题及 SDK。标题入口 `libmain.so`、`librexkernel.so` 和 `librexxam.so` 应来自同一次构建。将相同 ABI 的状态库和扩展放在 Godot 原生目录。 [SDK 存档修复补丁](../patches/rexglue-android-godot-save-writer.patch)
 
 ```powershell
+$SavePatch = Join-Path $PWD 'patches/rexglue-android-godot-save-writer.patch'
+git -C $HostedSdkSource apply --check $SavePatch
+git -C $HostedSdkSource apply $SavePatch
 .\android-app\gradlew.bat -p android-app :godot-host:assembleDebug '-PhleigGodotHost=true' '-Pandroid.useAndroidX=true' "-PhleigGodotNative=$AndroidNativeBin" "-PhleigHostedTitleNative=$HostedRuntimeDirectory"
 ```
 
 宿主沿用 Android 客户端的数据查找与存档准备流程。先选已导入的数据包，再查找外部或私有目录中的 `x360rs_verified/58410A7B/default.xex`。已导入数据和现有本地授权记录沿用以前的启动模式。已有存档保存在宿主自己的 `files/user`，数据包的初始存档只在首次创建用户目录时使用。APK 只带宿主代码和库，目录和原版文件均留在本机。
+
+原版报告 2,048 字节的写入及异步完成后，标题钩子在原版准备重开元数据时核对本次文件句柄。SDK 在 Godot 宿主进程中核对标题、用户、设备、正在提交的容器及该句柄对应的可写文件，再归还句柄。原版继续执行自己的容器关闭、同步及发布流程。
 
 ## Android 剧情播放
 
@@ -30,6 +35,8 @@ Adreno 610 上，Godot 附着会话、原版标题启动、Godot 显示运行中
 
 原厂 Adreno 610 上，关闭原版 Vulkan 后，连续 8.668 秒内原版 Act 13 更新编号从 264 到 783，约 59.88 次每秒。从原版读到一次方向键输入到 Godot 收到光标由 (5, 4) 移到 (5, 5) 的快照，日志时间差为 3 毫秒。单次输入测量的起点是原版读键，终点是 Godot 收包。完整画面实显帧时间仍待验收。采样回执、截图和诊断界面的 SurfaceFlinger 数据在本机的 `out/host-engine/physical-hosted-act13-cadence-a`。
 
-独立真机轮次按已验证的同一路线完成 37 个输入，原版确认 25 次光标移动、8 次放置镜片和 4 次旋转，随后进入 `State_HWCLevelComplete`。存档管理器随后进入状态 9，进程结束后存档哈希仍与启动前一致。旧客户端真机验证过的写入句柄修复需要接入宿主构建，再验证持久化及冷启续玩。本机回执在 `out/host-engine/physical-hosted-act13-route-a`。
+修复前的宿主在 37 个输入后进入 `State_HWCLevelComplete`，但存档管理器随后进入状态 9，进程结束后文件哈希仍与启动前一致。本机回执在 `out/host-engine/physical-hosted-act13-route-a`。
+
+修复后，真机用同一路线确认了 25 次光标移动、8 次放置镜片和 4 次旋转。原版完成 2,048 字节写入，归还已完成的文件句柄，同步关闭并发布存档。原版成功重开刚发布的存档，随后选择 `HardwareCrack/Hack_1_5.crack`。提交后通过 ADB 停止宿主，存档和头部哈希保持一致。独立冷启动使用相同 APK，原版读回同一份存档，正常选择「继续」后再次选中 `Hack_1_5.crack`，随后正常退出。合并回执在本机 `out/host-engine/godot-act13-save-and-cold-verification.json`，两轮日志和截图分别位于 `physical-hosted-act13-writer-b` 和 `physical-hosted-act13-writer-cold-b`。
 
 原版线程启动和输入回执位于本机的 `out/host-engine/physical-hosted-original-1124-c`。Android APK 仅用于本机调试。测试结束后平板熄屏并停止了宿主进程。

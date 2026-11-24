@@ -18,4 +18,4 @@ Windows Godot 已加载新的 GDExtension 并通过原生库复验上述 148 次
 
 独立的 Android Godot 宿主已在原厂 Adreno 610 驱动上复验 148 次双光路记录的读回和绘制，校准包和原版应用各自保留应用 ID。
 
-同进程宿主已在该平板启动真实原版运行时，并验证 Godot 按键到原版输入读取及正常退出。进入 Act 13 后的状态、画面接管与实显帧时间继续单独验收。 [同进程运行时](GODOT_HOSTED_ORIGINAL_RUNTIME.md)
+同进程宿主已在该平板用旧存档进入 Act 13，实测了原版逻辑更新率和输入回传，并完成了原版通关、持久化和冷启动续玩。完整棋盘的画面接管和实显帧时间仍待验收。 [同进程运行时](GODOT_HOSTED_ORIGINAL_RUNTIME.md)

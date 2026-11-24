@@ -21,6 +21,14 @@
 #include <sys/system_properties.h>
 #endif
 
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#include <utility>
+#include "act13_save_writer_gate.h"
+#include "hleig_host_state.h"
+
+extern "C" u32 rex_xam_close_completed_ignition_save_writer(u32 handle, u32 expected_bytes);
+#endif
+
 namespace {
 
 #if REX_PLATFORM_ANDROID
@@ -145,6 +153,20 @@ u32 TraceByte(u8* base, u32 address, u32 offset = 0) {
              ? value
              : kUnreadable;
 }
+
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+thread_local ignition::save_writer::Witness completed_save_writer;
+
+ignition::save_writer::Snapshot ReadSaveWriter(u8* base, u32 manager) {
+  static_assert(kSaveManager == ignition::save_writer::kManager);
+  const u32 payload = TraceWord(base, manager, 0x3C);
+  return {manager, TraceWord(base, manager, 0x24), TraceByte(base, manager, 0x08),
+          TraceWord(base, manager, 0x40), TraceByte(base, manager, 0x09),
+          TraceWord(base, manager, 0xE4), payload, TraceWord(base, payload, 8),
+          TraceWord(base, manager, 0x4C), TraceWord(base, manager, 0x50),
+          TraceWord(base, manager, 0x10)};
+}
+#endif
 
 std::string SafeGuestString(u8* base, u32 address) {
   static thread_local std::array<char, 192> buffer{};
@@ -320,6 +342,9 @@ std::atomic<u32> g_save_flow_sequence{0};
 
 REX_EXTERN(__imp__sub_8249D608);
 REX_EXTERN(__imp__sub_8249DA60);
+REX_EXTERN(__imp__sub_8249DFA0);
+REX_EXTERN(__imp__sub_8249D218);
+REX_EXTERN(__imp__sub_82149D30);
 REX_EXTERN(__imp__sub_8249E620);
 REX_EXTERN(__imp__sub_8214A428);
 REX_EXTERN(__imp__sub_8214A4C8);
@@ -634,6 +659,86 @@ REX_HOOK_RAW(sub_8249D528) {
   }
 #endif
 }
+
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+REX_HOOK_RAW(sub_8249DFA0) {
+  const u32 manager = ctx.r3.u32;
+  const bool trace = manager == kSaveManager && SaveTraceEnabled();
+  const bool observe_start = manager == kSaveManager && hleig_act13_active_session() &&
+      TraceByte(base, manager, 0x08) == 0;
+  ignition::save_writer::Snapshot before{};
+  if (observe_start) {
+    completed_save_writer = {};
+    before = ReadSaveWriter(base, manager);
+  }
+  if (trace) {
+    // The writer reads decimal offset 60 in the guest instruction.
+    const u32 payload_context = TraceWord(base, manager, 0x3C);
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+        "event=saveio_guest_writer_enter manager=%08X state=%u active=%u device=%u "
+        "handle=%08X expected_bytes=%u phase_flag=%u",
+        manager, TraceWord(base, manager, 0x24), TraceByte(base, manager, 0x08),
+        TraceWord(base, manager, 0x40), TraceWord(base, manager, 0xE4),
+        TraceWord(base, payload_context, 8), TraceByte(base, manager, 9));
+  }
+  __imp__sub_8249DFA0(ctx, base);
+  if (observe_start) {
+    completed_save_writer = ignition::save_writer::ObserveWrite(
+        before, ReadSaveWriter(base, manager), ctx.r3.u32);
+  }
+  if (trace) {
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+        "event=saveio_guest_writer_return manager=%08X writer_result=%08X state=%u active=%u "
+        "device=%u io_status=%08X io_info=%u handle=%08X",
+        manager, ctx.r3.u32, TraceWord(base, manager, 0x24), TraceByte(base, manager, 0x08),
+        TraceWord(base, manager, 0x40), TraceWord(base, manager, 0x4C),
+        TraceWord(base, manager, 0x50), TraceWord(base, manager, 0xE4));
+  }
+}
+
+REX_HOOK_RAW(sub_82149D30) {
+  const bool observe = ignition::save_writer::MatchesCompletionCall(
+      completed_save_writer, static_cast<u32>(ctx.lr), ctx.r31.u32, ctx.r3.u32, ctx.r4.u32,
+      ctx.r5.u32, ctx.r6.u32) && hleig_act13_active_session();
+  __imp__sub_82149D30(ctx, base);
+  if (observe) {
+    const auto state = ReadSaveWriter(base, kSaveManager);
+    completed_save_writer.completion_confirmed = ignition::save_writer::MatchesCompletedWrite(
+        completed_save_writer, state, ctx.r3.u32);
+    if (SaveTraceEnabled()) {
+      __android_log_print(ANDROID_LOG_INFO, kLogTag,
+          "event=saveio_compat_writer_completion pc=82149D30 lr=8249D9B0 handle=%08X "
+          "result=%08X iosb=%08X completed=%u confirmed=%u",
+          state.handle, ctx.r3.u32, state.io_status, state.completed_bytes,
+          u32(completed_save_writer.completion_confirmed));
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_8249D218) {
+  if (ctx.lr == ignition::save_writer::kMetadataReopenLink && ctx.r3.u32 == kSaveManager &&
+      hleig_act13_active_session()) {
+    const auto witness = std::exchange(completed_save_writer, {});
+    const auto state = ReadSaveWriter(base, ctx.r3.u32);
+    if (ignition::save_writer::CanReleaseWriter(witness, state, static_cast<u32>(ctx.lr),
+                                                  ctx.r31.u32, ctx.r30.u32)) {
+      const u32 result = rex_xam_close_completed_ignition_save_writer(state.handle, state.completed_bytes);
+      if (SaveTraceEnabled()) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+            "event=saveio_completed_writer_close pc=8249D218 lr=8249D9D4 handle=%08X "
+            "expected=%u completed=%u result=%08X",
+            state.handle, state.expected_bytes, state.completed_bytes, result);
+      }
+    } else if (SaveTraceEnabled()) {
+      __android_log_print(ANDROID_LOG_INFO, kLogTag,
+          "event=saveio_completed_writer_close_rejected pc=8249D218 lr=8249D9D4 "
+          "handle=%08X io_status=%08X io_information=%u completed=%u completion_error=%08X",
+          state.handle, state.io_status, state.io_information, state.completed_bytes, ctx.r30.u32);
+    }
+  }
+  __imp__sub_8249D218(ctx, base);
+}
+#endif
 
 REX_HOOK_RAW(sub_8249E3C0) {
 #if REX_PLATFORM_ANDROID

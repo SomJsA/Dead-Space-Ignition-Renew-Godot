@@ -1,0 +1,393 @@
+diff --git a/include/rex/kernel/object/object_table.h b/include/rex/kernel/object/object_table.h
+index 393da56..30166ad 100644
+--- a/include/rex/kernel/object/object_table.h
++++ b/include/rex/kernel/object/object_table.h
+@@ -30,6 +30,13 @@
+ 
+ namespace rex::kernel {
+ 
++#if REX_PLATFORM_ANDROID
++class IObjectTable;
++class ObjectPin;
++extern "C" REX_KERNEL_API u32 rex_kernel_close_pinned_ignition_save_writer(
++    IObjectTable& table, const ObjectPin& pin);
++#endif
++
+ struct AddOptions {
+   std::string_view name; /**< The name to register, empty for none. */
+   ObjectBlock block;
+diff --git a/src/kernel/object_table.cpp b/src/kernel/object_table.cpp
+index 6fd5167..a4e39f6 100644
+--- a/src/kernel/object_table.cpp
++++ b/src/kernel/object_table.cpp
+@@ -33,6 +33,8 @@
+ #include <rex/kernel/object/kernel_object.h>
+ #include <rex/kernel/object/object_pin.h>
+ #include <rex/kernel/object/object_table.h>
++#include <rex/kernel/thread_state.h>
++#include <rex/kernel/title_runtime.h>
+ #include "kernel/title_state.h"
+ 
+ namespace rex::kernel {
+@@ -340,6 +342,37 @@ Result<void> ObjectTable::Close(X_HANDLE handle) {
+   return Ok();
+ }
+ 
++#if REX_PLATFORM_ANDROID
++Result<void> ObjectTable::CloseMatchingIgnitionSaveWriter(const ObjectPin& pin) {
++  if (!pin || pin.GetType() != ObjectType::kFile || !pin.GetHandle()) {
++    return Err(StatusError(X_STATUS_INVALID_HANDLE));
++  }
++  KernelObject* retired = nullptr;
++  {
++    std::unique_lock lock(mutex_);
++    const X_HANDLE handle = pin.GetHandle();
++    Slot* slot = FindSlot(handle);
++    if (!slot || slot->object != &pin.GetKernelObject()) {
++      return Err(StatusError(X_STATUS_INVALID_HANDLE));
++    }
++    if (slot->object->handles.size() != 1 || slot->object->pointer_refs) {
++      return Err(StatusError(X_STATUS_ACCESS_DENIED));
++    }
++    retired = Detach(slot->object, handle);
++  }
++  if (retired) Retire(retired);
++  return Ok();
++}
++
++extern "C" REX_KERNEL_API u32 rex_kernel_close_pinned_ignition_save_writer(
++    IObjectTable& table, const ObjectPin& pin) {
++  // The active TitleRuntime owns a concrete ObjectTable, unlike an arbitrary
++  // IObjectTable supplied by a standalone host caller.
++  if (&table != &GetCurrent().GetObjectTable()) return X_STATUS_INVALID_HANDLE;
++  return ToXStatus(static_cast<ObjectTable&>(table).CloseMatchingIgnitionSaveWriter(pin));
++}
++#endif
++
+ Result<void> ObjectTable::Reference(const ObjectPin& object) {
+   std::unique_lock lock(mutex_);
+   KernelObject* raw = &object.GetKernelObject();
+diff --git a/src/kernel/object_table.h b/src/kernel/object_table.h
+index ab990f5..7874d42 100644
+--- a/src/kernel/object_table.h
++++ b/src/kernel/object_table.h
+@@ -72,6 +72,9 @@ class ObjectTable final : public IObjectTable {
+   [[nodiscard]] Result<X_HANDLE> Duplicate(X_HANDLE handle) override;
+   [[nodiscard]] Result<X_HANDLE> Open(const ObjectPin& object) override;
+   [[nodiscard]] Result<void> Close(X_HANDLE handle) override;
++#if REX_PLATFORM_ANDROID
++  [[nodiscard]] Result<void> CloseMatchingIgnitionSaveWriter(const ObjectPin& pin);
++#endif
+   [[nodiscard]] Result<void> Reference(const ObjectPin& object) override;
+   [[nodiscard]] Result<void> Dereference(const ObjectPin& object) override;
+   ObjectPin GetByAddress(u32 address) override;
+diff --git a/src/xam/CMakeLists.txt b/src/xam/CMakeLists.txt
+index 682fd74..5e5a708 100644
+--- a/src/xam/CMakeLists.txt
++++ b/src/xam/CMakeLists.txt
+@@ -93,6 +93,9 @@ foreach (xam_target rexxam-objects rexxam)
+     target_link_libraries(${xam_target} PRIVATE log)
+   endif ()
+ endforeach ()
++if (ANDROID)
++  target_link_libraries(rexxam PRIVATE rexkernel)
++endif ()
+ if (APPLE)
+   target_link_options(rexxam PRIVATE -Wl,-undefined,error)
+ elseif (UNIX)
+diff --git a/src/xam/content_manager.cpp b/src/xam/content_manager.cpp
+index d1a4a78..e1ddc4e 100644
+--- a/src/xam/content_manager.cpp
++++ b/src/xam/content_manager.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <cstring>
+ #include <fstream>
+ #include <iterator>
+@@ -21,6 +22,7 @@
+ #include <format>
+ 
+ #include <rex/filesystem/mount.h>
++#include <rex/filesystem/file.h>
+ #include <rex/filesystem/file_system.h>
+ #include <rex/filesystem/stfs.h>
+ #include <rex/kernel/types/content.h>
+@@ -35,6 +37,11 @@
+ #include <rex/xam/app_manager.h>
+ #include <rex/xam/device.h>
+ #include <rex/xam/user_profile.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
+ #include <rex/kernel/object/file_object.h>
+ #include <rex/kernel/object/module_object.h>
+ #include <rex/kernel/object/object.h>
+@@ -494,6 +501,57 @@ Result<void> ContentManager::CloseContent(const std::string_view root_name) {
+   return Ok();
+ }
+ 
++#if REX_PLATFORM_ANDROID
++u32 ContentManager::CloseIgnitionSaveWriter(u32 handle, u32 expected_bytes) {
++  constexpr std::string_view kSaveRoot = "savedrive";
++  if (!handle || expected_bytes != 2048 ||
++      FindRunningTitleID() != save_bridge::kDeadSpaceIgnitionTitleID) {
++    return kernel::X_STATUS_INVALID_PARAMETER;
++  }
++
++  std::lock_guard lock(mutex_);
++  const auto key = string::StringKeyIgnoreCase::Create(kSaveRoot);
++  const auto pending = pending_saved_games_.find(key);
++  const auto mounted = open_packages_.find(key);
++  if (pending == pending_saved_games_.end() || mounted == open_packages_.end()) {
++    return kernel::X_STATUS_ACCESS_DENIED;
++  }
++  const auto& package = *mounted->second;
++  const auto& content = package.GetPackageContentData();
++  if (package.GetPackagePath() != pending->second->staged_package() ||
++      content.device_id != save_bridge::kPrivateHardDiskDeviceID ||
++      content.title_id != save_bridge::kDeadSpaceIgnitionTitleID ||
++      content.content_type != kernel::XContentType::kSavedGame ||
++      content.xuid != user_profile_.GetXUID() ||
++      CountOpenedFilesFromContent(kSaveRoot, false) != 1) {
++    return kernel::X_STATUS_ACCESS_DENIED;
++  }
++  const auto link = title_.file_system.FindLink("savedrive:");
++  if (!link || !rex::string::utf8_equal_case(*link, package.GetDevicePath())) {
++    return kernel::X_STATUS_ACCESS_DENIED;
++  }
++  auto file = title_.objects.Get<kernel::FileObject>(handle);
++  if (!file || file.GetHandle() != handle) return kernel::X_STATUS_INVALID_HANDLE;
++  {
++    std::lock_guard file_lock(file->file_lock);
++    const auto rights = file->file->GetAccess();
++    constexpr auto kWritable = filesystem::Access::kWriteAccess | filesystem::Access::kWriteData |
++        filesystem::Access::kAppendData | filesystem::Access::kAllAccess;
++    file->file->Refresh();
++    const auto entry = file->file->GetInfo();
++    if ((rights & kWritable) == filesystem::Access::kNone || file->is_synchronous ||
++        (entry.attributes & filesystem::FileAttributes::kDirectory) != filesystem::FileAttributes::kNone ||
++        entry.size != expected_bytes ||
++        !rex::string::utf8_equal_case(entry.absolute_path, package.GetDevicePath() + "vt3_save.bin")) {
++      return kernel::X_STATUS_ACCESS_DENIED;
++    }
++  }
++  // The kernel checks the pinned object against the current handle slot while
++  // holding the same lock as an ordinary close, including alias retirement.
++  return kernel::rex_kernel_close_pinned_ignition_save_writer(title_.objects, file.GetSlot());
++}
++#endif
++
+ Result<void> ContentManager::FlushContent(const std::string_view root_name) {
+   const std::optional<std::string> resolved_path =
+       title_.file_system.FindLink(std::string(root_name) + ':');
+@@ -654,7 +712,8 @@ void ContentManager::CloseOpenedFilesFromContent(const std::string_view root_nam
+   }
+ }
+ 
+-std::size_t ContentManager::CountOpenedFilesFromContent(const std::string_view root_name) {
++std::size_t ContentManager::CountOpenedFilesFromContent(const std::string_view root_name,
++                                                       [[maybe_unused]] bool observe_denial) {
+   const std::optional<std::string> resolved_path =
+       title_.file_system.FindLink(std::string(root_name) + ':');
+   if (!resolved_path || resolved_path->empty()) {
+@@ -664,6 +723,22 @@ std::size_t ContentManager::CountOpenedFilesFromContent(const std::string_view r
+   const auto is_separator = [](char c) { return c == '\\' || c == '/'; };
+   const std::string_view root = *resolved_path;
+   std::size_t count = 0;
++#if REX_PLATFORM_ANDROID
++  static std::atomic_bool close_guard_logged{false};
++  char trace[PROP_VALUE_MAX]{};
++  __system_property_get("debug.hleig.save_trace", trace);
++  const bool observe = observe_denial && trace[0] == '1' && !trace[1] &&
++      rex::string::utf8_equal_case(root_name, "savedrive") &&
++      !close_guard_logged.load(std::memory_order_relaxed);
++  struct OpenObservation {
++    u32 handle;
++    u32 object_type;
++    const char* kind;
++    bool inner_save;
++  };
++  std::array<OpenObservation, 8> observations{};
++  std::size_t handleless = 0;
++#endif
+   for (const kernel::Pinned<kernel::IOpenedFile>& file :
+        title_.objects.All<kernel::IOpenedFile>()) {
+     const std::string file_path = file->GetAbsolutePath();
+@@ -672,9 +747,44 @@ std::size_t ContentManager::CountOpenedFilesFromContent(const std::string_view r
+     }
+     const std::string_view rest = std::string_view(file_path).substr(root.size());
+     if (rest.empty() || is_separator(rest.front()) || is_separator(root.back())) {
++#if REX_PLATFORM_ANDROID
++      if (observe) {
++        const u32 handle = file.GetHandle();
++        handleless += handle == 0;
++        if (count < observations.size()) {
++          const auto& slot = file.GetSlot();
++          const auto* native_file = std::get_if<kernel::FileObject>(&slot.GetData());
++          const char* kind = "other";
++          if (native_file) {
++            const auto attributes = native_file->file->GetInfo().attributes;
++            kind = (attributes & filesystem::FileAttributes::kDirectory) ==
++                filesystem::FileAttributes::kDirectory ? "directory" : "file";
++          }
++          const size_t separator = rest.find_last_of("\\/");
++          const std::string_view filename = separator == std::string_view::npos
++              ? rest : rest.substr(separator + 1);
++          observations[count] = {handle, u32(slot.GetType()), kind,
++                                 rex::string::utf8_equal_case(filename, "vt3_save.bin")};
++        }
++      }
++#endif
+       ++count;
+     }
+   }
++#if REX_PLATFORM_ANDROID
++  if (observe && count && !close_guard_logged.exchange(true, std::memory_order_relaxed)) {
++    const size_t rows = std::min(count, observations.size());
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-SAVE-TRACE",
++        "event=saveio_close_guard root=savedrive reason=pending_open_objects result=00000005 "
++        "matched_objects=%zu rows=%zu handleless=%zu", count, rows, handleless);
++    for (size_t index = 0; index < rows; ++index) {
++      const auto& file = observations[index];
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-SAVE-TRACE",
++          "event=saveio_close_guard_object row=%zu handle=%08X object_type=%u kind=%s inner_save=%u",
++          index + 1, file.handle, file.object_type, file.kind, u32(file.inner_save));
++    }
++  }
++#endif
+   return count;
+ }
+ 
+diff --git a/src/xam/content_manager.h b/src/xam/content_manager.h
+index 147e98d..afdcfcb 100644
+--- a/src/xam/content_manager.h
++++ b/src/xam/content_manager.h
+@@ -67,6 +67,7 @@ class ContentPackage {
+   const kernel::XCONTENT_AGGREGATE_DATA& GetPackageContentData() const { return content_data_; }
+ 
+   const std::filesystem::path& GetPackagePath() const { return package_path_; }
++  const std::string& GetDevicePath() const { return device_path_; }
+ 
+   u32 GetPackageLicense() const { return license_; }
+ 
+@@ -100,6 +101,9 @@ class ContentManager final : public rex::xam::IContentManager {
+   [[nodiscard]] Result<u32> OpenContent(std::string_view root_name, u64 xuid,
+                                         const kernel::XCONTENT_AGGREGATE_DATA& data) override;
+   [[nodiscard]] Result<void> CloseContent(std::string_view root_name) override;
++#if REX_PLATFORM_ANDROID
++  [[nodiscard]] u32 CloseIgnitionSaveWriter(u32 handle, u32 expected_bytes);
++#endif
+   [[nodiscard]] Result<void> FlushContent(std::string_view root_name);
+   [[nodiscard]] Result<std::vector<u8>> GetContentThumbnail(
+       u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) override;
+@@ -174,7 +178,7 @@ class ContentManager final : public rex::xam::IContentManager {
+   void NotifyContentChanged();
+ 
+   std::unique_ptr<ContentPackage> DetachPackage(const std::string_view root_name);
+-  std::size_t CountOpenedFilesFromContent(std::string_view root_name);
++  std::size_t CountOpenedFilesFromContent(std::string_view root_name, bool observe_denial = true);
+ 
+   XAMTitle title_;
+   std::atomic<int> device_count_{0};
+diff --git a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
+index 7276db7..e7da15a 100644
+--- a/src/xam/xam_content.cpp
++++ b/src/xam/xam_content.cpp
+@@ -32,11 +32,37 @@
+ #include "xam/xam_module.h"
+ #include "xam/xam_bodies.h"
+ 
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <fstream>
++#endif
++
+ namespace rex {
+ namespace xam {
+ 
+ using namespace rex::kernel;
+ 
++#if REX_PLATFORM_ANDROID
++static bool TraceIgnitionSaveResult() {
++  char enabled[PROP_VALUE_MAX]{};
++  __system_property_get("debug.hleig.save_trace", enabled);
++  return enabled[0] == '1' && !enabled[1];
++}
++
++extern "C" REX_XAM_API u32 rex_xam_close_completed_ignition_save_writer(u32 handle, u32 expected_bytes) {
++  std::ifstream command_line("/proc/self/cmdline", std::ios::binary);
++  char process[96]{};
++  command_line.getline(process, sizeof(process), '\0');
++  if (!command_line || std::string_view(process) != "com.hleig.godot.client.hosted") {
++    return X_STATUS_ACCESS_DENIED;
++  }
++  auto* xam = FindCurrentXAM();
++  return xam ? xam->GetContentManager().CloseIgnitionSaveWriter(handle, expected_bytes)
++             : X_STATUS_INVALID_HANDLE;
++}
++#endif
++
+ kernel::X_RESULT SavedGameHostErrorToXResult(save_bridge::HostError error) {
+   using save_bridge::HostError;
+   switch (error) {
+@@ -243,6 +269,13 @@ u32 CreateAndMountContent(u32 user_index, MappedString root_name, MappedVoid con
+         result = SavedGameHostErrorToXResult(validated.error());
+         extended_error = kernel::XHRESULTFromWin32(result);
+         length = 0;
++#if REX_PLATFORM_ANDROID
++        if (IsSavedGameRoot(root_name) && TraceIgnitionSaveResult()) {
++          __android_log_print(ANDROID_LOG_INFO, "HLEIG-SAVE-TRACE",
++              "event=saveio_mount_validation result=%08X extended=%08X bridge_error=%u",
++              result, extended_error, u32(validated.error()));
++        }
++#endif
+         return result;
+       }
+     }
+@@ -362,6 +395,14 @@ u32 CreateAndMountContent(u32 user_index, MappedString root_name, MappedVoid con
+ 
+     extended_error = kernel::XHRESULTFromWin32(result);
+     length = static_cast<u32>(disposition);
++#if REX_PLATFORM_ANDROID
++    if (is_saved_game_contract && IsSavedGameRoot(root_name) && TraceIgnitionSaveResult()) {
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-SAVE-TRACE",
++          "event=saveio_mount_result flags=%08X result=%08X extended=%08X disposition=%u "
++          "replace=%u device=%u",
++          flags, result, extended_error, length, u32(replace_saved_game), u32(content_data.device_id));
++    }
++#endif
+     return result;
+   };
+ 
+@@ -420,6 +461,12 @@ u32 XamContentFlush_entry([[maybe_unused]] MappedString root_name, MappedVoid ov
+   const bool synchronous_contract = IsSavedGameRoot(root_name.GetValue());
+   const kernel::X_RESULT result =
+       kernel::ToXResult(CurrentXAM().GetContentManager().FlushContent(root_name.GetValue()));
++#if REX_PLATFORM_ANDROID
++  if (synchronous_contract && TraceIgnitionSaveResult()) {
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-SAVE-TRACE",
++        "event=saveio_content_flush result=%08X overlapped=%u", result, u32(bool(overlapped_ptr)));
++  }
++#endif
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
+                                                   {.result = result});
+@@ -433,6 +480,12 @@ u32 XamContentClose_entry(MappedString root_name, MappedVoid overlapped_ptr) {
+   const bool synchronous_contract = IsSavedGameRoot(root_name.GetValue());
+   auto result =
+       kernel::ToXResult(CurrentXAM().GetContentManager().CloseContent(root_name.GetValue()));
++#if REX_PLATFORM_ANDROID
++  if (synchronous_contract && TraceIgnitionSaveResult()) {
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-SAVE-TRACE",
++        "event=saveio_content_close result=%08X overlapped=%u", result, u32(bool(overlapped_ptr)));
++  }
++#endif
+ 
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
