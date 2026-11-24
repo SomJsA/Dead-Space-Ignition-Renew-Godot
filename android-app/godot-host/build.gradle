@@ -116,7 +116,9 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
                     'receivers/receiver_*.dds',
                     'hud/hud-tools.json', 'hud/hud-tools.glb', 'hud/hud_*.dds',
                     'cabinet/cabinet.json', 'cabinet/cabinet-mask.dds', 'cabinet/cabinet-stripes.dds',
-                    'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds'
+                    'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds',
+                    'mirror/mirror-material.json', 'mirror/mirror-material.glb',
+                    'mirror/mirror-detail-*.dds', 'mirror/mirror-environment-*.rgba'
             into 'assets/act13_capture'
         }
     }

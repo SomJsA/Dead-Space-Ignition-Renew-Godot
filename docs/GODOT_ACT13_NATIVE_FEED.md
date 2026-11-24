@@ -330,8 +330,21 @@ python -B tools/export_act13_component_lighting.py $PairedDrawInputs $PairedDraw
 python -B tools/export_act13_board_reflectance.py $EmptyPoseCapture $PlacedPoseCapture $SceneCapture --material component
 ```
 
-两次导出使用同一棋盘归档目录。材质产物留在本地，Android 构建从该目录读取。原版动态镜片的五个部件分属两种着色器，各自组合槽 1 的镜片反射与槽 15 的场景反射。接收器和其他道具仍需独立核对。采样、桌面对照及安卓构建存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-component-lighting`。
+两次导出使用同一棋盘归档目录。材质产物留在本地，Android 构建从该目录读取。接收器和其他道具仍需独立核对。采样、桌面对照及安卓构建存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-component-lighting`。
 
 Adreno 610 原厂驱动完整复跑含新材质的 37 步路线，验证了点格、拖放、键盘删除、通关和原版存档关闭。在 36 个 SurfaceFlinger 窗口内取得 3,949 个实显间隔，覆盖 66.11 秒，平均 59.73 FPS，p99 为 22.35 ms，最大 33.48 ms，原版逻辑每秒 60.00 次更新。同设备上一轮启用 2× MSAA 和 PCB 反射时测得 69.21 FPS、p99 22.33 ms。两次均为独立实机复跑。该机型完成后恢复原始 APK 和存档，并确认熄屏。回执为上述目录的 `android-component-lighting-presentation.json`，实机测试目录为 `act13-pointer/android/physical-hosted-act13-component-lighting-r1`。
 
 光效恢复保留两个验收项。原版光束末端星芒使用 `B213E64EA6AFCFB7` 及本地 FORE 红绿贴图，原版矩阵随光束姿态变化。粒子通道使用 `E4188C6722825320`，在第 545 帧上下段均出现，且使用与星芒不同的顶点格式。现有棋盘几何归档未覆盖该通道，需要采样其实际顶点、纹理绑定及逐步生命周期，接管后复验光束转向、命中、暂停及结束，同时测量 Android 帧时间。
+
+## 可旋转镜片的材质
+
+原版第 604、631 帧在同一格分别抓到 45°、135° 的镜片。五个可旋转部件的两组材质参数在上下段及两种姿态间相同。导出核对原始顶点、索引和法线基，复用槽 1 的 256 × 256 BC1 六面倒影并保留九级原版 mip，再按材质匹配槽 15 的两份 64 × 64 场景反射。槽 15 的原始内容来自原版 Vulkan 第 557、609 帧的回读。Godot 用原版逻辑发出的实际角度旋转网格与法线，继续用五组 MultiMesh 绘制。旧资源包按原有材质路径加载。
+
+```powershell
+python -B tools/export_act13_mirror_material.py $TitleRoot $MirrorPoseEvidence `
+  (Join-Path $SceneCapture 'mirror') $EmptyPoseCapture $PlacedPoseCapture
+```
+
+Windows Godot 用同一棋盘和相机复跑了两种姿态。Adreno 610 真机在 37 步路线中记录放置、旋转、两束光路、退场与原版存档关闭。36 个实显窗口共 3,909 个间隔，覆盖约 66.07 秒，平均实显 59.16 FPS，p99 为 22.37 ms，最大 33.44 ms，原版逻辑每秒 60.00 次更新。安卓 45° 与 135° 的前后对照、资源摘要、构建 APK 与实显回执均位于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-mirror-material`。
+
+原厂驱动第 582、630 帧中，镜片留在 `(5,4)`，光标已移至 `(6,4)`。原版青色光环与金色扫描带仍覆盖镜片。两种角度的共同镜片内部区域，平均 RGB 误差分别由 51.41 到 52.61、49.80 到 52.29，完整显示仍待校准。原版第 604、631 帧在同一位置各有七笔与镜片重叠的额外绘制，涉及 `00787036EA8BA7A6`、`9ED398F937FEFEC8` 和 `D0B64BF6E55C9CDE`，空场第 553 帧同一区域无此组绘制。光标移开后的对照、遮罩统计和绘制重叠记录均保留在材质证据目录。原版复拍后已核对六份存档、APK 和调试属性并确认熄屏。

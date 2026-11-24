@@ -124,13 +124,17 @@ static func import_meshes(glb_path: String) -> Dictionary:
 	return meshes
 
 static func import_base_texture(path: String, expected_mipmaps := -1) -> ImageTexture:
+	var image := read_dds_image(path, expected_mipmaps)
+	return ImageTexture.create_from_image(image) if image != null else null
+
+static func read_dds_image(path: String, expected_mipmaps := -1) -> Image:
 	var image := Image.new()
 	if (image.load_dds_from_buffer(FileAccess.get_file_as_bytes(path)) != OK
 			or (image.is_compressed() and image.decompress() != OK)):
 		return null
 	if expected_mipmaps >= 0 and image.get_mipmap_count() != expected_mipmaps:
 		return null
-	return ImageTexture.create_from_image(image)
+	return image
 
 static func load_backdrop(path: String) -> Dictionary:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("backdrop-manifest.json")))
@@ -314,20 +318,22 @@ static func load_reflection(root: String, name: String, source: String, fetch: A
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
 	var texture_path := root.path_join(name + ".rgba")
 	const EDGE := 64
-	const FACE_BYTES := EDGE * EDGE * 4
 	if (not manifest is Dictionary or manifest.get("schema") != 1 or manifest.get("size") != EDGE
 			or manifest.get("board_capture_sha256") != source
 			or (not fetch.is_empty() and manifest.get("reflection_fetch") != fetch)
 			or FileAccess.get_sha256(texture_path) != manifest.get("sha256")):
 		printerr("Invalid Act 13 reflection: ", name)
 		return null
-	var bytes := FileAccess.get_file_as_bytes(texture_path)
-	if bytes.size() != FACE_BYTES * 6:
+	return cubemap_from_rgba(FileAccess.get_file_as_bytes(texture_path), EDGE)
+
+static func cubemap_from_rgba(bytes: PackedByteArray, edge: int) -> Cubemap:
+	var face_bytes := edge * edge * 4
+	if bytes.size() != face_bytes * 6:
 		return null
 	var images: Array[Image] = []
 	for face in range(6):
-		images.append(Image.create_from_data(EDGE, EDGE, false, Image.FORMAT_RGBA8,
-			bytes.slice(face * FACE_BYTES, (face + 1) * FACE_BYTES)))
+		images.append(Image.create_from_data(edge, edge, false, Image.FORMAT_RGBA8,
+			bytes.slice(face * face_bytes, (face + 1) * face_bytes)))
 	var texture := Cubemap.new()
 	return texture if texture.create_from_images(images) == OK else null
 
@@ -368,7 +374,9 @@ static func _set_component_lighting(material: ShaderMaterial, profile: Dictionar
 		vector4(world[0]), vector4(world[1]), vector4(world[2]), vector4(world[3])))
 	material.set_shader_parameter("original_normal_basis", Basis(vector3(basis[0]), vector3(basis[1]), vector3(basis[2])))
 	material.set_shader_parameter("reflection_map", profile.reflection)
-	var lights: Dictionary = profile.lighting
+	set_material_lights(material, profile.lighting)
+
+static func set_material_lights(material: ShaderMaterial, lights: Dictionary) -> void:
 	for name in ["eye", "reflection_tint"]:
 		material.set_shader_parameter(name, vector3(lights[name]))
 	for name in ["directional", "directional_colors", "point_positions", "point_scales", "point_colors"]:

@@ -7,6 +7,56 @@ const CELL_COUNT := Feed.BOARD_COLUMNS * Feed.BOARD_ROWS
 const MIRROR_TYPE := 2
 const VERIFIED_OWNER := 0
 
+const MIRROR_SHADER := """
+shader_type spatial;
+render_mode unshaded, cull_disabled, fog_disabled;
+global uniform mat4 act13_camera_delta;
+uniform mat4 original_clip;
+uniform mat3 normal_correction;
+uniform sampler2D original_base : repeat_enable, filter_linear;
+uniform samplerCube original_detail : filter_linear_mipmap;
+uniform samplerCube reflection_map : filter_linear;
+uniform vec3 eye;
+uniform vec3 directional[3];
+uniform vec3 directional_colors[3];
+uniform vec3 point_positions[2];
+uniform vec3 point_scales[2];
+uniform vec3 point_colors[2];
+uniform vec3 reflection_tint;
+uniform float diffuse_gain;
+uniform float specular_exponent;
+uniform float base_tint;
+uniform float detail_gain;
+varying vec3 world_position;
+varying vec3 source_normal;
+
+void vertex() {
+	vec4 point = MODEL_MATRIX * vec4(VERTEX, 1.0);
+	vec4 clip = act13_camera_delta * (original_clip * point);
+	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
+	world_position = point.xyz;
+	source_normal = normalize(mat3(MODEL_MATRIX) * (normal_correction * NORMAL));
+}
+
+void fragment() {
+	vec3 normal = normalize(source_normal);
+	vec3 reflected = reflect(normalize(world_position - eye), normal);
+	vec3 illumination = COLOR.rgb;
+	vec3 reflection = texture(reflection_map, reflected).rgb;
+	vec3 surface = texture(original_base, UV).rgb * base_tint
+		+ texture(original_detail, reflected).rgb * detail_gain;
+	for (int i = 0; i < 3; ++i) {
+		illumination += clamp(directional_colors[i] * dot(normal, directional[i]), 0.0, 1.0);
+	}
+	for (int i = 0; i < 2; ++i) {
+		vec3 light_dir = normalize((point_positions[i] - world_position) * point_scales[i]);
+		illumination += clamp(point_colors[i] * dot(normal, light_dir), 0.0, 1.0);
+		reflection += point_colors[i] * pow(clamp(dot(reflected, light_dir), 0.0, 1.0), specular_exponent);
+	}
+	ALBEDO = surface * illumination * diffuse_gain + reflection * reflection_tint;
+}
+"""
+
 var poses: Dictionary = {}
 var _reference := Vector2i.ZERO
 var _reference_angle := 0.0
@@ -48,6 +98,9 @@ func configure(path: String, viewport: SubViewport) -> bool:
 
 	var shader := Shader.new()
 	shader.code = Geometry.CAPTURE_SHADER
+	var lighting := _load_materials(path, data)
+	if not lighting.is_empty():
+		meshes = lighting.meshes
 	var parts: Array[Dictionary] = []
 	for part: Dictionary in data.parts:
 		var mesh: Mesh = meshes.get(part.mesh)
@@ -61,12 +114,15 @@ func configure(path: String, viewport: SubViewport) -> bool:
 		if not transform.is_finite() or not is_equal_approx(world.w.w, 1.0):
 			return false
 		var material := ShaderMaterial.new()
-		material.shader = shader
+		if lighting.is_empty():
+			material.shader = shader
+			material.set_shader_parameter("original_scissor", Vector4(0, 0, Geometry.SIZE.x, Geometry.SIZE.y))
+			material.set_shader_parameter("sample_base", true)
+			material.set_shader_parameter("apply_model_matrix", true)
+		else:
+			_apply_material(material, lighting, part.mesh)
 		material.set_shader_parameter("original_clip", camera)
-		material.set_shader_parameter("original_scissor", Vector4(0, 0, Geometry.SIZE.x, Geometry.SIZE.y))
 		material.set_shader_parameter("original_base", textures[part.texture])
-		material.set_shader_parameter("sample_base", true)
-		material.set_shader_parameter("apply_model_matrix", true)
 		var batch := MultiMesh.new()
 		batch.transform_format = MultiMesh.TRANSFORM_3D
 		batch.mesh = mesh
@@ -80,7 +136,71 @@ func configure(path: String, viewport: SubViewport) -> bool:
 		node.extra_cull_margin = 10000
 		viewport.add_child(node)
 	_parts = parts
+	if not lighting.is_empty():
+		print("HLEIG_ACT13_MIRROR_MATERIAL_READY parts=%d profiles=%d" % [parts.size(), lighting.profiles.size()])
 	return true
+
+func _load_materials(root: String, base: Dictionary) -> Dictionary:
+	var manifest_path := root.path_join("mirror-material.json")
+	if not FileAccess.file_exists(manifest_path):
+		return {}
+	var data = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
+	var mesh_path := root.path_join("mirror-material.glb")
+	if (not data is Dictionary or data.get("schema") != 1 or data.get("base_model_sha256") != base.mesh_sha256
+			or FileAccess.get_sha256(mesh_path) != data.get("model_sha256")
+			or not data.has_all(["parts", "profiles", "authored_cube", "scene_cubes"])):
+		printerr("Invalid Act 13 mirror material")
+		return {}
+	var meshes := Geometry.import_meshes(mesh_path)
+	const MESH_FORMAT := Mesh.ARRAY_FORMAT_NORMAL | Mesh.ARRAY_FORMAT_COLOR | Mesh.ARRAY_FORMAT_TEX_UV
+	for part: Dictionary in base.parts:
+		var mesh: Mesh = meshes.get(part.mesh)
+		var row: Dictionary = data.parts.get(part.mesh, {})
+		if (mesh == null or mesh.get_surface_count() != 1 or mesh.surface_get_format(0) & MESH_FORMAT != MESH_FORMAT
+				or not row.has_all(["profile", "normal_correction"]) or not data.profiles.has(row.profile)):
+			return {}
+	if data.authored_cube.faces.size() != 6:
+		return {}
+	var faces: Array[Image] = []
+	for index in range(6):
+		var row: Dictionary = data.authored_cube.faces[index]
+		var face := root.path_join("mirror-detail-%d.dds" % index)
+		if FileAccess.get_sha256(face) != row.get("sha256"):
+			return {}
+		var image := Geometry.read_dds_image(face, 8)
+		if image == null or image.get_size() != Vector2i(256, 256):
+			return {}
+		faces.append(image)
+	var detail := Cubemap.new()
+	if detail.create_from_images(faces) != OK:
+		return {}
+	var environments := {}
+	for key in ["component", "shell"]:
+		var row: Dictionary = data.scene_cubes.get(key, {})
+		var path := root.path_join("mirror-environment-%s.rgba" % key)
+		if FileAccess.get_sha256(path) != row.get("sha256") or row.get("size") != 64:
+			return {}
+		var environment := Geometry.cubemap_from_rgba(FileAccess.get_file_as_bytes(path), 64)
+		if environment == null:
+			return {}
+		environments[key] = environment
+	var shader := Shader.new()
+	shader.code = MIRROR_SHADER
+	return {"meshes": meshes, "parts": data.parts, "profiles": data.profiles,
+		"detail": detail, "environments": environments, "shader": shader}
+
+func _apply_material(material: ShaderMaterial, lighting: Dictionary, name: String) -> void:
+	var part: Dictionary = lighting.parts[name]
+	var profile: Dictionary = lighting.profiles[part.profile]
+	var basis: Array = part.normal_correction
+	material.shader = lighting.shader
+	material.set_shader_parameter("normal_correction", Basis(Geometry.vector3(basis[0]),
+		Geometry.vector3(basis[1]), Geometry.vector3(basis[2])))
+	material.set_shader_parameter("reflection_map", lighting.environments[part.profile])
+	material.set_shader_parameter("original_detail", lighting.detail)
+	material.set_shader_parameter("base_tint", profile.base_tint)
+	material.set_shader_parameter("detail_gain", profile.detail_gain)
+	Geometry.set_material_lights(material, profile)
 
 func pick_cell(pixel: Vector2, camera: Projection) -> Vector2i:
 	var origin := _pivot - Vector3(_reference.x * _pitch.x, _reference.y * _pitch.y, 0.0)

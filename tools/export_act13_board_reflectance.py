@@ -51,7 +51,7 @@ def load_capture(path, material='pcb'):
     return int(match[1]), int(identity[2]), int(identity[1]), submission, raw, sha256(data).hexdigest(), fetch
 
 
-def export(first, second, bundle, material='pcb'):
+def verified_reflection(first, second, material):
     a, b = (load_capture(path, material) for path in (first, second))
     if not (a[0] == b[0] and a[1] < b[1] and a[2] < b[2] and a[3] < b[3]
             and a[4] == b[4] and a[6] == b[6]):
@@ -62,22 +62,27 @@ def export(first, second, bundle, material='pcb'):
     # Xenos uses 8in32 endianness followed by the captured z,y,x,w swizzle.
     bgra = np.frombuffer(a[4], dtype=np.uint8).reshape(6, SIZE * SIZE, 4)[:, layout, ::-1]
     rgba = np.ascontiguousarray(bgra[:, :, [2, 1, 0, 3]]).tobytes()
-    board = json.loads((bundle / 'board-backing.json').read_text(encoding='utf8'))
-    if board.get('schema') != 2 or not any(draw.get('pcb') for draw in board.get('draws', [])):
-        raise ValueError('Export the captured PCB material before its reflection texture')
     receipt = {
         'schema': 1, 'size': SIZE, 'sha256': sha256(rgba).hexdigest(),
-        'board_capture_sha256': board['board_capture_sha256'], 'source_pid': a[0],
+        'reflection_fetch': list(a[6]), 'source_pid': a[0],
         'source_frames': [a[1], b[1]], 'source_submissions': [a[3], b[3]],
         'source_sha256': [a[5], b[5]], 'source_texture_sha256': sha256(a[4]).hexdigest(),
     }
+    return rgba, receipt
+
+
+def export(first, second, bundle, material='pcb'):
+    rgba, receipt = verified_reflection(first, second, material)
+    board = json.loads((bundle / 'board-backing.json').read_text(encoding='utf8'))
+    if board.get('schema') != 2 or not any(draw.get('pcb') for draw in board.get('draws', [])):
+        raise ValueError('Export the captured PCB material before its reflection texture')
+    receipt['board_capture_sha256'] = board['board_capture_sha256']
     name = 'board-pcb-reflection'
     if material == 'component':
         profile = json.loads((bundle / 'component-lighting.json').read_text(encoding='utf8'))
         fetch = profile.get('reflection_fetch', [])
-        if profile.get('board_capture_sha256') != board['board_capture_sha256'] or tuple(fetch) != a[6]:
+        if profile.get('board_capture_sha256') != board['board_capture_sha256'] or fetch != receipt['reflection_fetch']:
             raise ValueError('Export the captured component material before its reflection texture')
-        receipt['reflection_fetch'] = fetch
         name = 'component-reflection'
     (bundle / f'{name}.rgba').write_bytes(rgba)
     (bundle / f'{name}.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf8')
