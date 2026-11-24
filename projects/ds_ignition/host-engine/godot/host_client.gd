@@ -21,6 +21,7 @@ var _ray_draw: Dictionary
 var _capture: Dictionary
 var _capture_layer: TextureRect
 var _capture_rendered := false
+var _diagnostic_cells := PackedByteArray()
 @onready var _pad_home_y: float = $Pad.position.y
 
 func _ready() -> void:
@@ -70,6 +71,7 @@ func _process(delta: float) -> void:
 		_present_rays(event)
 	if _capture_layer != null:
 		_present_captured_geometry(event.phase == StateFeed.FRAME)
+		_trace_original_board(event)
 	match event.phase:
 		StateFeed.WAITING:
 			if _original == null:
@@ -87,8 +89,36 @@ func _process(delta: float) -> void:
 			$State.text = "Act 13 · Scene %d · Logic step %d" % [event.generation, event.epoch]
 		StateFeed.HIDDEN:
 			$State.text = "Act 13 paused"
-		StateFeed.RETIRED, StateFeed.CLOSED:
+		StateFeed.RETIRED:
+			if event.reason == StateFeed.COMPLETION_REASON:
+				$State.text = "Act 13 complete"
+				print("HLEIG_ACT13_COMPLETED scene=%s generation=%d last_update=%d" %
+					[event.scene, event.generation, event.epoch])
+			else:
+				$State.text = "Original scene ended"
+		StateFeed.CLOSED:
 			$State.text = "Original scene ended"
+
+func _trace_original_board(event: Dictionary) -> void:
+	if event.phase != StateFeed.FRAME or not event.has("board_cells"):
+		_diagnostic_cells.clear()
+		return
+	var cells: PackedByteArray = event.board_cells
+	if cells == _diagnostic_cells:
+		return
+	var mirrors := []
+	var receivers := []
+	for index in range(StateFeed.BOARD_COLUMNS * StateFeed.BOARD_ROWS):
+		var type := cells[index * StateFeed.CELL_SIZE]
+		if type == 2:
+			var mirror := StateFeed.board_cell(cells, index)
+			mirrors.append([index, mirror.owner, mirror.angle, mirror.target_angle, mirror.animating])
+		elif type in [4, 5, 6, 13, 14]:
+			receivers.append([index, type, cells[index * StateFeed.CELL_SIZE + 2] != 0])
+	_diagnostic_cells = cells
+	print("HLEIG_ACT13_BOARD " + JSON.stringify({
+		"generation": event.generation, "update": event.epoch, "mirrors": mirrors, "receivers": receivers,
+	}))
 
 func _present_rays(event: Dictionary) -> void:
 	var previous := _rays.projected

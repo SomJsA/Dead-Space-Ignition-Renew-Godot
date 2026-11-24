@@ -71,9 +71,10 @@ void PublishAct13HostState(uint64_t session, const HostHardwareCrackSnapshot& sn
   static_assert(kHardwareCrackBeams == HLEIG_ACT13_EMITTERS);
   static_assert(kHardwareCrackBeamLegs == HLEIG_ACT13_MAX_LEGS);
   static_assert(kHardwareCrackToolSlotCount == HLEIG_ACT13_TOOLS);
-  HleigAct13State state{};
-  state.schema = HLEIG_ACT13_SCHEMA;
-  state.size = sizeof(state);
+  HleigAct13BoardState packet{};
+  auto& state = packet.state;
+  state.schema = HLEIG_ACT13_BOARD_SCHEMA;
+  state.size = sizeof(packet);
   state.session = session;
   state.phase = HLEIG_ACT13_FRAME;
   state.generation = frame.generation;
@@ -96,7 +97,19 @@ void PublishAct13HostState(uint64_t session, const HostHardwareCrackSnapshot& sn
       std::ranges::copy(beam.legs[leg].end, state.legs[index][leg] + 3);
     }
   }
-  hleig_act13_publish(&state);
+  auto& board = packet.board;
+  board.columns = snapshot.width;
+  board.rows = snapshot.height;
+  board.player = snapshot.player;
+  board.latch = snapshot.latch;
+  for (size_t index = 0; index < std::size(board.cells); ++index) {
+    const auto& cell = snapshot.cells[index];
+    board.cells[index] = {
+        static_cast<uint8_t>(cell.type), static_cast<int8_t>(cell.owner),
+        cell.active_89, cell.animating_30, cell.angle_40, cell.angle_38,
+        {cell.flags_80, cell.flags_81, cell.flags_90, cell.flags_91}};
+  }
+  hleig_act13_publish_board(&packet);
 }
 #endif
 
@@ -441,24 +454,30 @@ void ObserveHardwareCrackRecordingScope(
 }
 
 void HandleHardwareCrackStateEvent(const PPCContext& ctx) {
-  if (!HostSceneHardwareCrackProbeEnabled()) {
+  const bool trace = HostSceneHardwareCrackProbeEnabled();
+  if (!trace && !Act13HostSession()) {
     return;
   }
   std::lock_guard lock(g_hardware_crack_mutex);
   if (!g_hardware_crack_state.owner || ctx.r30.u32 != g_hardware_crack_state.owner) {
     return;
   }
-  __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
-                      "event=state owner=%08X event=%u name=%s caller=%08X",
-                      ctx.r30.u32, ctx.r4.u32,
-                      HardwareCrackStateName(ctx.r4.u32),
-                      static_cast<u32>(ctx.lr));
+  if (trace) {
+    __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
+                        "event=state owner=%08X event=%u name=%s caller=%08X",
+                        ctx.r30.u32, ctx.r4.u32,
+                        HardwareCrackStateName(ctx.r4.u32),
+                        static_cast<u32>(ctx.lr));
+  }
   const bool completion_caller =
       ctx.lr == 0x82482110 || ctx.lr == 0x82482124;
   if (ctx.r4.u32 != 26 || !completion_caller) {
     return;
   }
   constexpr auto reason = HostHardwareCrackRevokeReason::kSceneEventCompleted;
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+  static_assert(static_cast<uint32_t>(reason) == HLEIG_ACT13_COMPLETION_REASON);
+#endif
   InvalidateHardwareCrackLease(g_hardware_crack_state, reason);
   InvalidateHardwareCrackLevel(g_hardware_crack_state);
   RevokeHardwareCrackTicketLocked(reason);

@@ -14,11 +14,15 @@ static_assert(offsetof(HleigAct13State, generation) == 32);
 static_assert(offsetof(HleigAct13State, leg_count) == 64);
 static_assert(offsetof(HleigAct13State, tools) == 72);
 static_assert(offsetof(HleigAct13State, legs) == 144);
+static_assert(sizeof(HleigAct13Cell) == 16);
+static_assert(offsetof(HleigAct13BoardState, board) == 1296);
+static_assert(offsetof(HleigAct13Board, cells) == 16);
+static_assert(sizeof(HleigAct13BoardState) == 2592);
 
 namespace {
 std::mutex state_mutex;
 std::atomic<uint64_t> active_session{0};
-HleigAct13State latest{};
+HleigAct13BoardState latest{};
 uint64_t session_counter = 0;
 uint64_t revision_counter = 0;
 uint32_t retired_generation = 0;
@@ -28,19 +32,18 @@ void SetStatus(uint32_t phase, uint32_t reason) {
   event.schema = HLEIG_ACT13_SCHEMA;
   event.size = sizeof(event);
   event.revision = ++revision_counter;
-  event.session = latest.session;
+  event.session = latest.state.session;
   event.phase = phase;
   event.reason = reason;
-  event.generation = latest.generation;
-  event.update = latest.update;
-  event.owner = latest.owner;
-  event.scene = latest.scene;
-  latest = event;
+  event.generation = latest.state.generation;
+  event.update = latest.state.update;
+  event.owner = latest.state.owner;
+  event.scene = latest.state.scene;
+  latest = {event, {}};
 }
 
 bool ValidFrame(const HleigAct13State& source) {
-  if (source.schema != HLEIG_ACT13_SCHEMA || source.size != sizeof(source) ||
-      !source.session || !source.generation || !source.update || !source.owner || !source.scene ||
+  if (!source.session || !source.generation || !source.update || !source.owner || !source.scene ||
       source.phase != HLEIG_ACT13_FRAME || !std::isfinite(source.scene_timer) ||
       !std::isfinite(source.latch_timer)) {
     return false;
@@ -59,6 +62,40 @@ bool ValidFrame(const HleigAct13State& source) {
   }
   return true;
 }
+
+bool ValidBoard(const HleigAct13Board& board) {
+  if (board.columns != HLEIG_ACT13_COLUMNS || board.rows != HLEIG_ACT13_ROWS || board.player > 1) {
+    return false;
+  }
+  for (const auto& cell : board.cells) {
+    if (cell.type > 15 || cell.owner < -1 || cell.owner > 1 ||
+        !std::isfinite(cell.current_angle) || !std::isfinite(cell.target_angle)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int PublishFrame(const HleigAct13State& source, const HleigAct13Board& board) {
+  if (!ValidFrame(source)) {
+    return 0;
+  }
+  std::lock_guard lock(state_mutex);
+  const auto& previous = latest.state;
+  if (source.session != active_session.load(std::memory_order_relaxed) ||
+      source.generation <= retired_generation || source.generation < previous.generation ||
+      (source.generation == previous.generation &&
+       (source.update <= previous.update || source.scene != previous.scene ||
+        source.owner != previous.owner))) {
+    return 0;
+  }
+  latest = {source, board};
+  latest.state.schema = HLEIG_ACT13_SCHEMA;
+  latest.state.size = sizeof(HleigAct13State);
+  latest.state.reason = 0;
+  latest.state.revision = ++revision_counter;
+  return 1;
+}
 }  // namespace
 
 uint64_t hleig_act13_attach() {
@@ -67,11 +104,11 @@ uint64_t hleig_act13_attach() {
     return 0;
   }
   latest = {};
-  latest.session = ++session_counter;
+  latest.state.session = ++session_counter;
   retired_generation = 0;
   SetStatus(HLEIG_ACT13_WAITING, 0);
-  active_session.store(latest.session, std::memory_order_release);
-  return latest.session;
+  active_session.store(latest.state.session, std::memory_order_release);
+  return latest.state.session;
 }
 
 uint64_t hleig_act13_active_session() {
@@ -87,32 +124,29 @@ void hleig_act13_detach(uint64_t session) {
 }
 
 int hleig_act13_publish(const HleigAct13State* source) {
-  if (!source || !ValidFrame(*source)) {
+  if (!source || source->schema != HLEIG_ACT13_SCHEMA || source->size != sizeof(*source)) {
     return 0;
   }
-  std::lock_guard lock(state_mutex);
-  if (source->session != active_session.load(std::memory_order_relaxed) ||
-      source->generation <= retired_generation || source->generation < latest.generation ||
-      (source->generation == latest.generation &&
-       (source->update <= latest.update || source->scene != latest.scene ||
-        source->owner != latest.owner))) {
+  return PublishFrame(*source, {});
+}
+
+int hleig_act13_publish_board(const HleigAct13BoardState* source) {
+  if (!source || source->state.schema != HLEIG_ACT13_BOARD_SCHEMA ||
+      source->state.size != sizeof(*source) || !ValidBoard(source->board)) {
     return 0;
   }
-  latest = *source;
-  latest.reason = 0;
-  latest.revision = ++revision_counter;
-  return 1;
+  return PublishFrame(source->state, source->board);
 }
 
 void hleig_act13_invalidate(uint64_t session, uint32_t reason, int retire) {
   std::lock_guard lock(state_mutex);
   if (!session || session != active_session.load(std::memory_order_relaxed) ||
-      !latest.generation || latest.phase == HLEIG_ACT13_RETIRED ||
-      (!retire && latest.phase == HLEIG_ACT13_HIDDEN)) {
+      !latest.state.generation || latest.state.phase == HLEIG_ACT13_RETIRED ||
+      (!retire && latest.state.phase == HLEIG_ACT13_HIDDEN)) {
     return;
   }
   if (retire) {
-    retired_generation = latest.generation;
+    retired_generation = latest.state.generation;
   }
   SetStatus(retire ? HLEIG_ACT13_RETIRED : HLEIG_ACT13_HIDDEN, reason);
 }
@@ -122,9 +156,25 @@ int hleig_act13_read(uint64_t after_revision, HleigAct13State* destination) {
     return 0;
   }
   std::lock_guard lock(state_mutex);
-  if (latest.revision <= after_revision) {
+  if (latest.state.revision <= after_revision) {
+    return 0;
+  }
+  *destination = latest.state;
+  return 1;
+}
+
+int hleig_act13_read_board(uint64_t after_revision, HleigAct13BoardState* destination) {
+  if (!destination) {
+    return 0;
+  }
+  std::lock_guard lock(state_mutex);
+  if (latest.state.revision <= after_revision) {
     return 0;
   }
   *destination = latest;
+  if (destination->board.columns) {
+    destination->state.schema = HLEIG_ACT13_BOARD_SCHEMA;
+    destination->state.size = sizeof(*destination);
+  }
   return 1;
 }

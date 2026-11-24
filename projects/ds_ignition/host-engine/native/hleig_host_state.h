@@ -18,9 +18,12 @@ extern "C" {
 
 enum {
   HLEIG_ACT13_SCHEMA = 1,
+  HLEIG_ACT13_BOARD_SCHEMA = 2,
   HLEIG_ACT13_EMITTERS = 2,
   HLEIG_ACT13_MAX_LEGS = 24,
   HLEIG_ACT13_TOOLS = 6,
+  HLEIG_ACT13_COLUMNS = 10,
+  HLEIG_ACT13_ROWS = 8,
 };
 
 enum {
@@ -29,6 +32,7 @@ enum {
   HLEIG_ACT13_HIDDEN = 2,
   HLEIG_ACT13_RETIRED = 3,
   HLEIG_ACT13_CLOSED = 4,
+  HLEIG_ACT13_COMPLETION_REASON = 6,
 };
 
 typedef struct HleigAct13Tool {
@@ -59,6 +63,31 @@ typedef struct HleigAct13State {
   float legs[HLEIG_ACT13_EMITTERS][HLEIG_ACT13_MAX_LEGS][6];
 } HleigAct13State;
 
+typedef struct HleigAct13Cell {
+  uint8_t type;
+  int8_t owner;
+  uint8_t active;
+  uint8_t animating;
+  float current_angle;
+  float target_angle;
+  uint8_t flags[4];
+} HleigAct13Cell;
+
+typedef struct HleigAct13Board {
+  uint32_t columns;
+  uint32_t rows;
+  uint32_t player;
+  uint32_t latch;
+  HleigAct13Cell cells[HLEIG_ACT13_COLUMNS * HLEIG_ACT13_ROWS];
+} HleigAct13Board;
+
+// Cells and rays belong to the same original update. Cells are row-major;
+// their identity is (session, generation, column, row), with type from the guest.
+typedef struct HleigAct13BoardState {
+  HleigAct13State state;
+  HleigAct13Board board;
+} HleigAct13BoardState;
+
 // The host owns attachment. A second attachment returns zero.
 HLEIG_HOST_API uint64_t hleig_act13_attach(void);
 HLEIG_HOST_API uint64_t hleig_act13_active_session(void);
@@ -66,6 +95,9 @@ HLEIG_HOST_API void hleig_act13_detach(uint64_t session);
 HLEIG_HOST_API int hleig_act13_publish(const HleigAct13State* source);
 HLEIG_HOST_API void hleig_act13_invalidate(uint64_t session, uint32_t reason, int retire);
 HLEIG_HOST_API int hleig_act13_read(uint64_t after_revision, HleigAct13State* destination);
+HLEIG_HOST_API int hleig_act13_publish_board(const HleigAct13BoardState* source);
+// Returns schema 2 when a board is present and schema 1 for legacy frames and lifecycle events.
+HLEIG_HOST_API int hleig_act13_read_board(uint64_t after_revision, HleigAct13BoardState* destination);
 
 #ifdef __cplusplus
 }

@@ -81,6 +81,7 @@ func verify(root: Window, path: String, present: bool) -> Dictionary:
 		"maximum_endpoint_error_px": error, "frame_fields_roundtrip": true,
 		"duplicate_and_incomplete_rejected": true, "hide_and_restore": true,
 		"retirement_and_reopen_verified": true,
+		"board_pose_and_completion_roundtrip": true,
 		"presented_updates": presented_updates,
 		"drawn_frames": Engine.get_frames_drawn() - draws_at_start if present else 0,
 		"display_server": DisplayServer.get_name(),
@@ -127,7 +128,60 @@ func verify_lifecycle(feed, layer, last: Dictionary, session: int) -> bool:
 		return false
 	if not feed._native.publish_calibration_frame(packet(last, waiting.session)):
 		return false
-	return layer.update_from_native(feed.poll())
+	return layer.update_from_native(feed.poll()) and verify_board_packet(feed, last, waiting.session)
+
+func verify_board_packet(feed, last: Dictionary, session: int) -> bool:
+	var next := last.duplicate()
+	next.epoch = int(last.epoch) + 1
+	var payload := packet(next, session)
+	payload.resize(Feed.BOARD_PACKET_SIZE)
+	payload.encode_u32(0, 2)
+	payload.encode_u32(4, Feed.BOARD_PACKET_SIZE)
+	payload.encode_u32(Feed.PACKET_SIZE, Feed.BOARD_COLUMNS - 1)
+	payload.encode_u32(Feed.PACKET_SIZE + 4, Feed.BOARD_ROWS)
+	var native: Object = feed._native
+	if native.publish_calibration_frame(payload) or not feed.poll().is_empty():
+		printerr("An invalid board geometry was accepted")
+		return false
+	payload.encode_u32(Feed.PACKET_SIZE, Feed.BOARD_COLUMNS)
+	payload.encode_u32(Feed.PACKET_SIZE + 8, 1)
+	payload.encode_u32(Feed.PACKET_SIZE + 12, 9)
+	# Cell (7,4) contains a mirror in flight. The adjacent cell holds a receiver.
+	var offset := Feed.CELLS_OFFSET + 47 * Feed.CELL_SIZE
+	payload[offset] = 2
+	payload[offset + 3] = 1
+	payload.encode_float(offset + 4, 1.5)
+	payload.encode_float(offset + 8, 2.375)
+	payload.encode_u32(offset + 12, 0xA49B1234)
+	payload[offset + Feed.CELL_SIZE] = 4
+	payload[offset + Feed.CELL_SIZE + 1] = 255
+	payload[offset + Feed.CELL_SIZE + 2] = 1
+	if not native.publish_calibration_frame(payload):
+		printerr("A valid board packet was rejected")
+		return false
+	var actual: Dictionary = feed.poll()
+	if actual.get("epoch") != next.epoch or not actual.has("board_cells") \
+			or actual.player != 1 or actual.latch != 9:
+		return false
+	var mirror := Feed.board_cell(actual.board_cells, 47)
+	var receiver := Feed.board_cell(actual.board_cells, 48)
+	if mirror.type != 2 or mirror.angle != 1.5 or mirror.target_angle != 2.375 or not mirror.animating \
+			or mirror.flags != 0xA49B1234 or receiver.type != 4 or receiver.owner != -1 or not receiver.active:
+		printerr("Decoded cell coordinates, pose or active state differ")
+		return false
+	native.invalidate_calibration_frame(8, false)
+	var hidden: Dictionary = feed.poll()
+	var resumed_epoch: int = int(next.epoch) + 1
+	payload.encode_u32(36, resumed_epoch)
+	if hidden.get("phase") != Feed.HIDDEN or hidden.has("board_cells") \
+			or not native.publish_calibration_frame(payload) or not feed.poll().has("board_cells"):
+		printerr("A hidden board was retained or could not resume")
+		return false
+	native.invalidate_calibration_frame(Feed.COMPLETION_REASON, true)
+	var result: Dictionary = feed.poll()
+	return result.get("phase") == Feed.RETIRED and result.get("reason") == Feed.COMPLETION_REASON \
+		and result.get("epoch") == resumed_epoch and not result.has("board_cells") \
+		and not native.publish_calibration_frame(payload)
 
 func packet(frame: Dictionary, session: int) -> PackedByteArray:
 	var bytes := PackedByteArray()

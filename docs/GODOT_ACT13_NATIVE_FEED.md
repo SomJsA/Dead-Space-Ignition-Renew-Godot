@@ -94,3 +94,13 @@ python tools/export_act13_host_textures.py $TitleRoot $PairedDrawCapture $LocalT
 在这次基础贴图和实时光路负载下，SurfaceFlinger 的 1,375 个相邻实显间隔覆盖 15.31 秒，约 89.79 FPS，p99 为 11.19 ms。原版逻辑约每秒 60 步。截图中仍能看见缺失的棋盘区域。动态镜片外观、原版混合和辉光、HUD、结算以及完整场景的 30 FPS 尚未验收。
 
 本机证据位于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-paired-import`。其中 `paired-windows.json` 为 PC 投影回执，`physical-composition.json` 为双端像素、实时光路和实显统计，`physical-hosted-act13-paired-import/verification.json` 为 Android 路线回执。宿主和原版 APK、宿主原存档均已核对，平板已熄屏。旧版仅含上部的校准包用新脚本重跑后，输出图像 SHA-256 与原回执一致。
+
+## 同步棋盘状态与原版通关
+
+原版在每次有效逻辑更新中同时发布两束光、光标、库存和 10×8 棋盘。棋盘按行排列，单元格身份由会话、场景世代和格坐标组成。镜片保留原版当前角、目标角、动画标记和所有者。接收器保留原版激活状态。旧原生读取接口仍返回 1,296 字节。新接口在棋盘有效时返回 2,592 字节，暂停、退役和关闭时清除棋盘数据。Windows GDExtension 使用 148 条既有光路记录复核旧格式，并验证了棋盘读回、暂停恢复和退役后拒绝旧包。
+
+Adreno 610 真机复跑了已有的 37 个输入。Godot 收到 `(7,4)` 的镜片以 45° 放置，随后读到 27 个处于旋转中的角度样本，最终停在 135°。接收器 `(1,7)` 在逻辑步 2388 激活，`(3,3)` 在 3667 激活。最后一次棋盘更新显示两个接收器同时激活。原版完成事件 26 触发后，Godot 在同一进程的日志中相隔 5 毫秒收到通关状态。
+
+原版随后完成 2,048 字节写入、同步关闭并重开存档。独立冷启动读取相同存档并继续到 `HardwareCrack/Hack_1_5.crack`。两轮原版进程都正常退出。包含双段基础贴图和实时光路的诊断画面在 50.15 秒的 SurfaceFlinger 有效采样中约为 89.78 FPS，p99 为 11.19 ms，原版逻辑约 60 步每秒。
+
+取证、复跑脚本和验证回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-board`。其中 `live-board-verification.json` 记录棋盘及完成事件，`godot-act13-save-and-cold-verification.json` 记录原版存档链，`desktop-board-verification.json` 记录 Windows 接口复核。测试后已恢复宿主 APK 和原存档并确认平板熄屏。动态镜片网格、接收器亮起材质和原版 HUD 仍待绑定到新状态，完整场景的 30 FPS 仍待验收。

@@ -5,7 +5,13 @@ const FRAME := 1
 const HIDDEN := 2
 const RETIRED := 3
 const CLOSED := 4
+const COMPLETION_REASON := 6
 const PACKET_SIZE := 1296
+const BOARD_PACKET_SIZE := 2592
+const BOARD_COLUMNS := 10
+const BOARD_ROWS := 8
+const CELL_SIZE := 16
+const CELLS_OFFSET := PACKET_SIZE + 16
 const TOOLS_OFFSET := 72
 const RAYS_OFFSET := 144
 const MAX_LEGS := 24
@@ -31,7 +37,10 @@ func poll() -> Dictionary:
 	return decode(_native.poll())
 
 static func decode(packet: PackedByteArray) -> Dictionary:
-	if packet.size() != PACKET_SIZE or packet.decode_u32(0) != 1 or packet.decode_u32(4) != PACKET_SIZE:
+	var has_board := packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2
+	if not has_board and (packet.size() != PACKET_SIZE or packet.decode_u32(0) != 1):
+		return {}
+	if packet.decode_u32(4) != packet.size():
 		return {}
 	var event := {
 		"revision": packet.decode_u64(8),
@@ -68,4 +77,22 @@ static func decode(packet: PackedByteArray) -> Dictionary:
 		tools.append(Vector3i(packet.decode_s32(offset), packet.decode_s32(offset + 4),
 			packet.decode_u32(offset + 8)))
 	event["tools"] = tools
+	if has_board:
+		if packet.decode_u32(PACKET_SIZE) != BOARD_COLUMNS or packet.decode_u32(PACKET_SIZE + 4) != BOARD_ROWS:
+			return {}
+		event["player"] = packet.decode_u32(PACKET_SIZE + 8)
+		event["latch"] = packet.decode_u32(PACKET_SIZE + 12)
+		event["board_cells"] = packet.slice(CELLS_OFFSET)
 	return event
+
+static func board_cell(cells: PackedByteArray, index: int) -> Dictionary:
+	var offset := index * CELL_SIZE
+	return {
+		"type": cells[offset],
+		"owner": cells.decode_s8(offset + 1),
+		"active": cells[offset + 2] != 0,
+		"animating": cells[offset + 3] != 0,
+		"angle": cells.decode_float(offset + 4),
+		"target_angle": cells.decode_float(offset + 8),
+		"flags": cells.decode_u32(offset + 12),
+	}
