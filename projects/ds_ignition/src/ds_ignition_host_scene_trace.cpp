@@ -453,7 +453,7 @@ void ObserveHardwareCrackRecordingScope(
   g_hardware_crack_recording = nullptr;
 }
 
-void HandleHardwareCrackStateEvent(const PPCContext& ctx) {
+void HandleHardwareCrackStateEvent(const PPCContext& ctx, u8* base) {
   const bool trace = HostSceneHardwareCrackProbeEnabled();
   if (!trace && !Act13HostSession()) {
     return;
@@ -477,6 +477,32 @@ void HandleHardwareCrackStateEvent(const PPCContext& ctx) {
   constexpr auto reason = HostHardwareCrackRevokeReason::kSceneEventCompleted;
 #if defined(HLEIG_GODOT_STATE_BRIDGE)
   static_assert(static_cast<uint32_t>(reason) == HLEIG_ACT13_COMPLETION_REASON);
+  if (const auto session = Act13HostSession()) {
+    RuntimeReader reader(base);
+    auto state = g_hardware_crack_state;
+    HostHardwareCrackSnapshot snapshot{};
+    HostHardwareCrackAct13Frame frame{};
+    HostHardwareCrackReadDiagnostics diagnostics{};
+    const bool read = ReadHardwareCrackShadow(reader, state, ctx.r30.u32,
+        g_hardware_crack_sequence.load(std::memory_order_relaxed), snapshot, &diagnostics);
+    const bool captured = read && g_act13_scene_capture.Finish(reader, snapshot, frame);
+    if (captured) PublishAct13HostState(session, snapshot, frame);
+    const auto& green = snapshot.cells[33];
+    const auto& red = snapshot.cells[71];
+    const bool retained = read && snapshot.width == HLEIG_ACT13_COLUMNS &&
+        snapshot.height == HLEIG_ACT13_ROWS && green.type == 4 && green.active_89 &&
+        red.type == 5 && red.active_89 &&
+        hleig_act13_complete(session, snapshot.generation, snapshot.owner, snapshot.scene,
+                             snapshot.guest_update_epoch);
+    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-ENGINE",
+                        "completion_capture generation=%u epoch=%u board=%d rays=%d retained=%d receivers=%u,%u read_failure=%s",
+                        snapshot.generation, snapshot.guest_update_epoch, read, captured, retained,
+                        unsigned(green.active_89), unsigned(red.active_89),
+                        read ? "-" : diagnostics.failure);
+    if (captured && HardwareCrackHostEngineEnabled()) TraceAct13WorldRays(snapshot, frame);
+  }
+#else
+  (void)base;
 #endif
   InvalidateHardwareCrackLease(g_hardware_crack_state, reason);
   InvalidateHardwareCrackLevel(g_hardware_crack_state);
@@ -605,13 +631,13 @@ REX_EXTERN(__imp__sub_824A39F0);
 
 REX_HOOK_RAW(sub_8246C680) {
   if (!ds_ignition::room::BeforeHardwareRoomComplete(ctx.r4.u32, ctx.lr)) return;
-  HandleHardwareCrackStateEvent(ctx);
+  HandleHardwareCrackStateEvent(ctx, base);
   __imp__sub_8246C680(ctx, base);
 }
 
 REX_HOOK_RAW(sub_82485050) {
   if (!ds_ignition::room::BeforeHardwareRoomComplete(ctx.r4.u32, ctx.lr)) return;
-  HandleHardwareCrackStateEvent(ctx);
+  HandleHardwareCrackStateEvent(ctx, base);
   __imp__sub_82485050(ctx, base);
 }
 

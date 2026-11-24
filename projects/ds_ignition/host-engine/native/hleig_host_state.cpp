@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <deque>
 #include <mutex>
 
 static_assert(std::endian::native == std::endian::little);
@@ -23,6 +24,11 @@ namespace {
 std::mutex state_mutex;
 std::atomic<uint64_t> active_session{0};
 HleigAct13BoardState latest{};
+struct Completion {
+  HleigAct13BoardState frame;
+  HleigAct13State retirement;
+};
+std::deque<Completion> pending_completions;
 uint64_t session_counter = 0;
 uint64_t revision_counter = 0;
 uint32_t retired_generation = 0;
@@ -76,6 +82,13 @@ bool ValidBoard(const HleigAct13Board& board) {
   return true;
 }
 
+bool Act13ReceiversLit(const HleigAct13Board& board) {
+  const auto& green = board.cells[33];
+  const auto& red = board.cells[71];
+  return board.columns == HLEIG_ACT13_COLUMNS && board.rows == HLEIG_ACT13_ROWS &&
+         green.type == 4 && green.active && red.type == 5 && red.active;
+}
+
 int PublishFrame(const HleigAct13State& source, const HleigAct13Board& board) {
   if (!ValidFrame(source)) {
     return 0;
@@ -104,6 +117,7 @@ uint64_t hleig_act13_attach() {
     return 0;
   }
   latest = {};
+  pending_completions.clear();
   latest.state.session = ++session_counter;
   retired_generation = 0;
   SetStatus(HLEIG_ACT13_WAITING, 0);
@@ -119,6 +133,7 @@ void hleig_act13_detach(uint64_t session) {
   std::lock_guard lock(state_mutex);
   if (session && session == active_session.load(std::memory_order_relaxed)) {
     SetStatus(HLEIG_ACT13_CLOSED, 0);
+    pending_completions.clear();
     active_session.store(0, std::memory_order_release);
   }
 }
@@ -136,6 +151,29 @@ int hleig_act13_publish_board(const HleigAct13BoardState* source) {
     return 0;
   }
   return PublishFrame(source->state, source->board);
+}
+
+int hleig_act13_complete(uint64_t session, uint32_t generation,
+                        uint32_t owner, uint32_t scene, uint32_t update) {
+  std::lock_guard lock(state_mutex);
+  const auto& frame = latest.state;
+  if (!session || session != active_session.load(std::memory_order_relaxed) ||
+      frame.session != session || frame.generation != generation || frame.owner != owner ||
+      frame.scene != scene || frame.phase != HLEIG_ACT13_FRAME || update < frame.update ||
+      update - frame.update > 1 || !Act13ReceiversLit(latest.board)) {
+    return 0;
+  }
+
+  // The original completion step may advance without tracing new rays.
+  auto& completion = pending_completions.emplace_back();
+  completion.frame = latest;
+  completion.frame.state.revision = ++revision_counter;
+  completion.frame.state.reason = HLEIG_ACT13_COMPLETION_REASON;
+  retired_generation = generation;
+  SetStatus(HLEIG_ACT13_RETIRED, HLEIG_ACT13_COMPLETION_REASON);
+  latest.state.update = update;
+  completion.retirement = latest.state;
+  return 1;
 }
 
 void hleig_act13_invalidate(uint64_t session, uint32_t reason, int retire) {
@@ -168,10 +206,19 @@ int hleig_act13_read_board(uint64_t after_revision, HleigAct13BoardState* destin
     return 0;
   }
   std::lock_guard lock(state_mutex);
-  if (latest.state.revision <= after_revision) {
+  while (!pending_completions.empty() &&
+         pending_completions.front().retirement.revision <= after_revision) {
+    pending_completions.pop_front();
+  }
+  if (!pending_completions.empty()) {
+    const auto& completion = pending_completions.front();
+    *destination = after_revision < completion.frame.state.revision
+                       ? completion.frame : HleigAct13BoardState{completion.retirement, {}};
+  } else if (latest.state.revision > after_revision) {
+    *destination = latest;
+  } else {
     return 0;
   }
-  *destination = latest;
   if (destination->board.columns) {
     destination->state.schema = HLEIG_ACT13_BOARD_SCHEMA;
     destination->state.size = sizeof(*destination);

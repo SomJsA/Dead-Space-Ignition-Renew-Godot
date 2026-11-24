@@ -30,6 +30,7 @@ var _receivers: ReceiverLayer
 var _bloom: LiveBloom
 var _mirror_draw: Dictionary
 var _receiver_draw: Dictionary
+var _completion_draw: Dictionary
 var _diagnostic_cells := PackedByteArray()
 @onready var _pad_home_y: float = $Pad.position.y
 
@@ -76,6 +77,8 @@ func _process(delta: float) -> void:
 		if _status_elapsed >= 0.25:
 			_status_elapsed = 0.0
 			_show_original_status(_original.originalStatus())
+	if not _completion_draw.is_empty():
+		return
 	var event := _feed.poll()
 	if event.is_empty():
 		return
@@ -99,6 +102,9 @@ func _process(delta: float) -> void:
 				print("HLEIG_ACT13_CURSOR update=%d column=%d row=%d" %
 					[event.epoch, _printed_cursor.x, _printed_cursor.y])
 			$State.text = "Act 13 · Scene %d · Logic step %d" % [event.generation, event.epoch]
+			if event.reason == StateFeed.COMPLETION_REASON:
+				_completion_draw = event
+				RenderingServer.frame_post_draw.connect(_completion_frame_drawn, CONNECT_ONE_SHOT)
 		StateFeed.HIDDEN:
 			$State.text = "Act 13 paused"
 		StateFeed.RETIRED:
@@ -257,6 +263,11 @@ func _present_captured_geometry(event: Dictionary) -> void:
 func _receiver_frame_drawn() -> void:
 	if not _receiver_draw.is_empty():
 		print("HLEIG_ACT13_RECEIVERS_DRAWN " + JSON.stringify(_receiver_draw))
+
+func _completion_frame_drawn() -> void:
+	print("HLEIG_ACT13_FINAL_DRAWN scene=%s generation=%d update=%d" %
+		[_completion_draw.scene, _completion_draw.generation, _completion_draw.epoch])
+	_completion_draw.clear()
 
 func _mirror_frame_drawn() -> void:
 	if not _mirror_draw.is_empty():

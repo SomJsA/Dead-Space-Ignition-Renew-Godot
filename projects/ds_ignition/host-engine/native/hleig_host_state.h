@@ -96,7 +96,11 @@ HLEIG_HOST_API int hleig_act13_publish(const HleigAct13State* source);
 HLEIG_HOST_API void hleig_act13_invalidate(uint64_t session, uint32_t reason, int retire);
 HLEIG_HOST_API int hleig_act13_read(uint64_t after_revision, HleigAct13State* destination);
 HLEIG_HOST_API int hleig_act13_publish_board(const HleigAct13BoardState* source);
+// Retain the last fully captured Act 13 frame and append the original completion step.
+HLEIG_HOST_API int hleig_act13_complete(uint64_t session, uint32_t generation,
+                                      uint32_t owner, uint32_t scene, uint32_t update);
 // Returns schema 2 when a board is present and schema 1 for legacy frames and lifecycle events.
+// A completed board's final frame and retirement are read in revision order.
 HLEIG_HOST_API int hleig_act13_read_board(uint64_t after_revision, HleigAct13BoardState* destination);
 
 #ifdef __cplusplus

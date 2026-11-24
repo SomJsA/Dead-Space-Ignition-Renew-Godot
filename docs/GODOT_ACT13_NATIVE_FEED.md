@@ -189,6 +189,22 @@ python -B tools/export_act13_receiver_optics.py $OriginalTitle $PairedFrame545 $
 
 Godot 使用原版格 33 和 71 的激活位切换纵向纹理坐标，按原棋盘两个条带投影，并在接收器状态变化时重绘。Windows 验证了初始、分别点亮和退役清除。点亮只改变各自中央网格内的像素，红色 197 个、绿色 177 个。使用四帧各自的原版投影与原版合成输入比对时，当前单笔网格与最终接收器区域仍有明显色差。后续需验证柜体受光、环形材质及其绘制顺序，再对完整接收器做像素验收。本机回执为 `act13-receiver-live/desktop-optics-r1/geometry-and-state-verification.json` 和 `same-frame-optics-comparison.json`。
 
-原厂 Adreno 610 复跑 37 个原版输入。Godot 在同一原版逻辑步确认了红灯变亮。原版通关、持久化写入 2,048 字节、独立冷启动读回同一存档并续到 `Hack_1_5.crack`。SurfaceFlinger 留存的 4,520 个相邻实显间隔合计覆盖 50.34 秒，实显约 89.78 FPS，p99 为 11.18 ms，原版逻辑约每秒 60 步。这些数据对应当前已接入的棋盘层。通关切换前的绿灯出图仍待核对。本机证据在 `act13-receiver-live/hosted-optics-r1` 的 `receiver-optics-route-verification.json` 及 `godot-act13-save-and-cold-verification.json`。
+原厂 Adreno 610 复跑 37 个原版输入。Godot 在同一原版逻辑步确认了红灯变亮。原版通关、持久化写入 2,048 字节、独立冷启动读回同一存档并续到 `Hack_1_5.crack`。SurfaceFlinger 留存的 4,520 个相邻实显间隔合计覆盖 50.34 秒，实显约 89.78 FPS，p99 为 11.18 ms，原版逻辑约每秒 60 步。这些数据对应当前已接入的棋盘层。本机证据在 `act13-receiver-live/hosted-optics-r1` 的 `receiver-optics-route-verification.json` 及 `godot-act13-save-and-cold-verification.json`。
 
 同一 APK 另跑了有一次反向旋转的 38 个输入。Godot 输出的四次接收器状态都对应原版同一逻辑步。原版在步 2984 只点亮红灯，步 3124 熄灭红灯，步 4763 只点亮绿灯。两种稳定亮起状态都有真机截图，原档哈希保持一致。测试结束后恢复了设备上的 APK 和存档并确认熄屏。本机证据在 `act13-receiver-live/held-optics-r2/held-optics-verification.json` 和 `held-optics-roi.jpg`。
+
+## 通关前的最终棋盘帧
+
+原版在棋盘更新函数返回前发出通关事件。真机采样确认两个接收器已亮起，原版在这一步没有重新追踪光路。状态桥同场景同所有者核对完成事件与最后一份完整棋盘，并要求原版步号相同或相邻、两个接收器已亮起。接口按序保留最后一张原版棋盘和原版退场事件。Godot 收到最终棋盘后等待绘制完成回调，然后处理退场。原版存档流程照常执行。
+
+原厂 Adreno 610 的 37 输入复跑中，两个接收器在第 4962 步出图，原版在第 4963 步发出通关事件。Godot 在原版第 4962 步的棋盘完成绘制回调后处理第 4963 步的退场。Windows 原生接口复验覆盖读取延迟、连续两代场景的最终帧与退场顺序、旧场景更新拒绝及会话清理。本机回执在 `act13-terminal-frame-r2/completion-stream-verification.txt`。
+
+同一 Android 调试包完成了原版 2,048 字节写入和存档发布。独立冷启动读取同一存档，再次选择 `HardwareCrack/Hack_1_5.crack`。当前棋盘层的 SurfaceFlinger 4,518 个实显间隔覆盖 50.32 秒，约 89.78 FPS，p99 为 11.18 ms，原版逻辑约每秒 60 步。实际出图、写盘和设备复原回执见同目录下的 `terminal-frame-verification.json`、`godot-act13-save-and-cold-verification.json` 和 `device-restoration.json`。
+
+```powershell
+python -B tools/verify_act13_completion_stream.py $WindowsHostStateDll --trace $AndroidCompletionLog
+```
+
+## 原版 HUD 绘制来源
+
+第 787 帧的原版棋盘颜色输入已经包含左侧三格工具栏、数字和按钮图标。用参考帧 545 与三次镜片采样的左右边界筛选，每帧得到 70 笔工具栏区域候选绘制，可从原版 FORE 包匹配网格。该区域出现三种像素程序。纹理像素程序 `DA0D1321EB8A6776` 在三格位置各有一笔绘制。第一格的网格在首次放置镜片前后发生变化，另外两格保持一致。原版顶点程序和三个像素程序已从实际着色器缓存按摘要取出。本机证据在 `act13-terminal-frame/hud-native-passes.jpg`、`hud-candidate-draws.json`、`hud-disasm`。完整 HUD 呈现还需核对混合状态、纹理和其余数字的对应关系。
