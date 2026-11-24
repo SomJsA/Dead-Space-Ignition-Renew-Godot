@@ -249,3 +249,19 @@ python -B tools/export_act13_cabinet_calibration.py $TitleRoot $NativeLedger $Na
 python -B tools/verify_act13_null_cabinet.py "$CabinetOutput/cabinet.json" $AndroidLog $SampleReport --replay $ReplayJson
 & $Godot --path projects/ds_ignition/host-engine/godot --rendering-method gl_compatibility --script res://verify_act13_cabinet_calibration.gd -- $CabinetOutput $BackdropPng $RenderOutput $ReplayJson $HudOutput
 ```
+
+## 原版相机随同一棋盘更新发布
+
+原版 CPU 绘制代码在图形全局块 `0x8315AD90` 的 `+0x120` 和 `+0x160` 保存视图与投影矩阵。玩法更新线程采集 592 份样本。在与 Null Xenos 柜体绘制重叠的 115 份样本中，两矩阵相乘可匹配附近的原版绘制相机，最大系数差为 0.00001439。这次比对确认了内存来源。相机与棋盘的精确更新身份由新的状态包保证。
+
+Android 原版宿主在棋盘更新的发布边界连续读两次矩阵，检查读数一致，并在读取前后核对原版逻辑步。有效相机随棋盘、光路和库存通过 schema 3 一次发布。原有 schema 1 和 2 读者仍可使用。含相机的最终棋盘在退场事件前保留。Windows 原生接口复验了 3 种包长、旧读者、无效相机拒绝、最终帧及随后场景的相机隔离。Windows Godot 用 4 份原版逻辑步样本核对了矩阵方向和投影坐标。
+
+Adreno 610 实机在原厂驱动与原版 Null Xenos 下核对了 37 次操作。Godot 日志中的 121 条棋盘变化记录均含同包相机，共 14 种姿态。第 4943 步保留相机和两个已点亮的接收器并完成出图，随后处理第 4944 步退场。4,519 个 SurfaceFlinger 实显间隔覆盖 50.33 秒，当前画面约 89.78 FPS，帧时间 p99 为 11.20 ms，原版逻辑约每秒 60 步。首次退出检查早于 Android 进程停止。恢复测试环境后，用同一 APK 和哈希一致的写后存档单独复验冷启动，原版读档并进入 `HardwareCrack/Hack_1_5.crack`。设备最终已恢复原安装、用户存档及调试属性，游戏进程退出并熄屏。
+
+四份原版样本的上下两段都符合相同的半像素修正。在 1280 × 720 的完整画面裁剪坐标系中，`clip.x += clip.w / 1280`，`clip.y -= clip.w / 720`。与采样矩阵的最大系数误差约为 0.00000011，细节见 `raw-camera-to-full-surface.json`。
+
+当前 Godot 接收相机数据，实际棋盘仍使用已有的校准姿态。整屏各层的实时相机重投影，以及扫描线参数与同一更新的绑定，仍需接入。原版矩阵诊断、原始日志和复验回执位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-camera-binding`。
+
+```powershell
+python -B tools/verify_act13_camera_feed.py $WindowsHostStateDll --source-trace $OriginalCameraProbeLog --trace $HostedCameraFeedLog
+```

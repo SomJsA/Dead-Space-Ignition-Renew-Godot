@@ -28,8 +28,8 @@ class HleigAct13Feed final : public godot::RefCounted {
   }
 
   godot::PackedByteArray poll() {
-    HleigAct13BoardState event;
-    if (!session_ || !hleig_act13_read_board(revision_, &event) || event.state.session != session_) {
+    HleigAct13SceneState event;
+    if (!session_ || !hleig_act13_read_scene(revision_, &event) || event.state.session != session_) {
       return {};
     }
     godot::PackedByteArray payload;
@@ -43,6 +43,11 @@ class HleigAct13Feed final : public godot::RefCounted {
 
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
   bool publish_calibration_frame(const godot::PackedByteArray& packet) const {
+    if (session_ && packet.size() == sizeof(HleigAct13SceneState)) {
+      HleigAct13SceneState update;
+      std::memcpy(&update, packet.ptr(), sizeof(update));
+      return update.state.session == session_ && hleig_act13_publish_scene(&update);
+    }
     if (session_ && packet.size() == sizeof(HleigAct13BoardState)) {
       HleigAct13BoardState update;
       std::memcpy(&update, packet.ptr(), sizeof(update));

@@ -8,6 +8,7 @@ const CLOSED := 4
 const COMPLETION_REASON := 6
 const PACKET_SIZE := 1296
 const BOARD_PACKET_SIZE := 2592
+const CAMERA_PACKET_SIZE := 2720
 const BOARD_COLUMNS := 10
 const BOARD_ROWS := 8
 const CELL_SIZE := 16
@@ -37,7 +38,8 @@ func poll() -> Dictionary:
 	return decode(_native.poll())
 
 static func decode(packet: PackedByteArray) -> Dictionary:
-	var has_board := packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2
+	var has_camera := packet.size() == CAMERA_PACKET_SIZE and packet.decode_u32(0) == 3
+	var has_board := has_camera or (packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2)
 	if not has_board and (packet.size() != PACKET_SIZE or packet.decode_u32(0) != 1):
 		return {}
 	if packet.decode_u32(4) != packet.size():
@@ -82,8 +84,23 @@ static func decode(packet: PackedByteArray) -> Dictionary:
 			return {}
 		event["player"] = packet.decode_u32(PACKET_SIZE + 8)
 		event["latch"] = packet.decode_u32(PACKET_SIZE + 12)
-		event["board_cells"] = packet.slice(CELLS_OFFSET)
+		event["board_cells"] = packet.slice(CELLS_OFFSET, BOARD_PACKET_SIZE)
+	if has_camera:
+		event["camera"] = packet.slice(BOARD_PACKET_SIZE)
 	return event
+
+static func camera_clip(camera: PackedByteArray) -> Projection:
+	# The packet keeps the original row-vector arrays. Treating each row as a
+	# Godot column transposes the two matrices and reverses the product order.
+	return _camera_matrix(camera, 64) * _camera_matrix(camera, 0)
+
+static func _camera_matrix(packet: PackedByteArray, start: int) -> Projection:
+	var columns: Array[Vector4] = []
+	for index in range(4):
+		var offset := start + index * 16
+		columns.append(Vector4(packet.decode_float(offset), packet.decode_float(offset + 4),
+			packet.decode_float(offset + 8), packet.decode_float(offset + 12)))
+	return Projection(columns[0], columns[1], columns[2], columns[3])
 
 static func board_cell(cells: PackedByteArray, index: int) -> Dictionary:
 	var offset := index * CELL_SIZE

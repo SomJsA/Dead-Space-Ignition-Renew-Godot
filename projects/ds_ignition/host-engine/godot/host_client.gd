@@ -137,9 +137,12 @@ func _trace_original_board(event: Dictionary) -> void:
 		elif type in [4, 5, 6, 13, 14]:
 			receivers.append([index, type, cells[index * StateFeed.CELL_SIZE + 2] != 0])
 	_diagnostic_cells = cells
-	print("HLEIG_ACT13_BOARD " + JSON.stringify({
+	var trace := {
 		"generation": event.generation, "update": event.epoch, "mirrors": mirrors, "receivers": receivers,
-	}))
+	}
+	if event.has("camera"):
+		trace["camera"] = event.camera.hex_encode()
+	print("HLEIG_ACT13_BOARD " + JSON.stringify(trace))
 
 func _present_rays(event: Dictionary) -> void:
 	var previous := _rays.projected

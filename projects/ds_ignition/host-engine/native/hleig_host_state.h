@@ -19,6 +19,7 @@ extern "C" {
 enum {
   HLEIG_ACT13_SCHEMA = 1,
   HLEIG_ACT13_BOARD_SCHEMA = 2,
+  HLEIG_ACT13_SCENE_SCHEMA = 3,
   HLEIG_ACT13_EMITTERS = 2,
   HLEIG_ACT13_MAX_LEGS = 24,
   HLEIG_ACT13_TOOLS = 6,
@@ -88,6 +89,19 @@ typedef struct HleigAct13BoardState {
   HleigAct13Board board;
 } HleigAct13BoardState;
 
+typedef struct HleigAct13Camera {
+  // The original guest matrices, in row-vector order. View * projection
+  // produces the game's clip transform before the output-strip adjustment.
+  float view[16];
+  float projection[16];
+} HleigAct13Camera;
+
+typedef struct HleigAct13SceneState {
+  HleigAct13State state;
+  HleigAct13Board board;
+  HleigAct13Camera camera;
+} HleigAct13SceneState;
+
 // The host owns attachment. A second attachment returns zero.
 HLEIG_HOST_API uint64_t hleig_act13_attach(void);
 HLEIG_HOST_API uint64_t hleig_act13_active_session(void);
@@ -96,12 +110,16 @@ HLEIG_HOST_API int hleig_act13_publish(const HleigAct13State* source);
 HLEIG_HOST_API void hleig_act13_invalidate(uint64_t session, uint32_t reason, int retire);
 HLEIG_HOST_API int hleig_act13_read(uint64_t after_revision, HleigAct13State* destination);
 HLEIG_HOST_API int hleig_act13_publish_board(const HleigAct13BoardState* source);
+// A camera is published atomically with the board update that supplied it.
+HLEIG_HOST_API int hleig_act13_publish_scene(const HleigAct13SceneState* source);
 // Retain the last fully captured Act 13 frame and append the original completion step.
 HLEIG_HOST_API int hleig_act13_complete(uint64_t session, uint32_t generation,
                                       uint32_t owner, uint32_t scene, uint32_t update);
 // Returns schema 2 when a board is present and schema 1 for legacy frames and lifecycle events.
 // A completed board's final frame and retirement are read in revision order.
 HLEIG_HOST_API int hleig_act13_read_board(uint64_t after_revision, HleigAct13BoardState* destination);
+// Returns schema 3 for camera frames, retaining the existing schemas for other events.
+HLEIG_HOST_API int hleig_act13_read_scene(uint64_t after_revision, HleigAct13SceneState* destination);
 
 #ifdef __cplusplus
 }

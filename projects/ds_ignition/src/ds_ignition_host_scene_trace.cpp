@@ -67,13 +67,14 @@ uint64_t Act13HostSession() {
 
 #if defined(HLEIG_GODOT_STATE_BRIDGE)
 void PublishAct13HostState(uint64_t session, const HostHardwareCrackSnapshot& snapshot,
-                          const HostHardwareCrackAct13Frame& frame) {
+                          const HostHardwareCrackAct13Frame& frame,
+                          const HleigAct13Camera* camera) {
   static_assert(kHardwareCrackBeams == HLEIG_ACT13_EMITTERS);
   static_assert(kHardwareCrackBeamLegs == HLEIG_ACT13_MAX_LEGS);
   static_assert(kHardwareCrackToolSlotCount == HLEIG_ACT13_TOOLS);
-  HleigAct13BoardState packet{};
+  HleigAct13SceneState packet{};
   auto& state = packet.state;
-  state.schema = HLEIG_ACT13_BOARD_SCHEMA;
+  state.schema = HLEIG_ACT13_SCENE_SCHEMA;
   state.size = sizeof(packet);
   state.session = session;
   state.phase = HLEIG_ACT13_FRAME;
@@ -109,7 +110,16 @@ void PublishAct13HostState(uint64_t session, const HostHardwareCrackSnapshot& sn
         cell.active_89, cell.animating_30, cell.angle_40, cell.angle_38,
         {cell.flags_80, cell.flags_81, cell.flags_90, cell.flags_91}};
   }
-  hleig_act13_publish_board(&packet);
+  if (camera) {
+    packet.camera = *camera;
+    if (hleig_act13_publish_scene(&packet)) {
+      return;
+    }
+  }
+  state.schema = HLEIG_ACT13_BOARD_SCHEMA;
+  state.size = sizeof(HleigAct13BoardState);
+  const HleigAct13BoardState board_packet{state, board};
+  hleig_act13_publish_board(&board_packet);
 }
 #endif
 
@@ -196,6 +206,29 @@ u32 ReadGuestWord(const HostSceneMemoryReader& reader, u32 object, u32 offset) {
              ? value
              : 0;
 }
+
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+bool ReadAct13Camera(const RuntimeReader& reader, const HostHardwareCrackSnapshot& snapshot,
+                     HleigAct13Camera& camera) {
+  // The verified title's graphics globals at 0x8315AD90 hold the adjacent
+  // view and projection matrices at +0x120 and +0x160.
+  constexpr u32 kAct13ViewMatrix = 0x8315AEB0;
+  constexpr u32 kBoardUpdate = 0xC60;
+  std::array<u32, 32> words{};
+  std::array<u32, 32> witness{};
+  if (ReadGuestWord(reader, snapshot.owner, kBoardUpdate) != snapshot.guest_update_epoch ||
+      !reader.Read(kAct13ViewMatrix, words.data(), sizeof(words)) ||
+      !reader.Read(kAct13ViewMatrix, witness.data(), sizeof(witness)) || words != witness ||
+      ReadGuestWord(reader, snapshot.owner, kBoardUpdate) != snapshot.guest_update_epoch) {
+    return false;
+  }
+  for (size_t index = 0; index < 16; ++index) {
+    camera.view[index] = std::bit_cast<float>(rex::byte_swap(words[index]));
+    camera.projection[index] = std::bit_cast<float>(rex::byte_swap(words[index + 16]));
+  }
+  return true;
+}
+#endif
 
 u8 ReadGuestByte(const HostSceneMemoryReader& reader, u32 object, u32 offset) {
   u32 address = 0;
@@ -486,7 +519,11 @@ void HandleHardwareCrackStateEvent(const PPCContext& ctx, u8* base) {
     const bool read = ReadHardwareCrackShadow(reader, state, ctx.r30.u32,
         g_hardware_crack_sequence.load(std::memory_order_relaxed), snapshot, &diagnostics);
     const bool captured = read && g_act13_scene_capture.Finish(reader, snapshot, frame);
-    if (captured) PublishAct13HostState(session, snapshot, frame);
+    if (captured) {
+      HleigAct13Camera camera{};
+      const bool have_camera = ReadAct13Camera(reader, snapshot, camera);
+      PublishAct13HostState(session, snapshot, frame, have_camera ? &camera : nullptr);
+    }
     const auto& green = snapshot.cells[33];
     const auto& red = snapshot.cells[71];
     const bool retained = read && snapshot.width == HLEIG_ACT13_COLUMNS &&
@@ -1223,7 +1260,9 @@ REX_HOOK_RAW(sub_8247F4A8) {
           g_act13_scene_capture.Finish(reader, snapshot, act13_frame);
 #if defined(HLEIG_GODOT_STATE_BRIDGE)
       if (host_session && ticket_ready && has_scene) {
-        PublishAct13HostState(host_session, snapshot, act13_frame);
+        HleigAct13Camera camera{};
+        const bool have_camera = ReadAct13Camera(reader, snapshot, camera);
+        PublishAct13HostState(host_session, snapshot, act13_frame, have_camera ? &camera : nullptr);
       }
 #endif
     }
