@@ -104,3 +104,15 @@ Adreno 610 真机复跑了已有的 37 个输入。Godot 收到 `(7,4)` 的镜�
 原版随后完成 2,048 字节写入、同步关闭并重开存档。独立冷启动读取相同存档并继续到 `HardwareCrack/Hack_1_5.crack`。两轮原版进程都正常退出。包含双段基础贴图和实时光路的诊断画面在 50.15 秒的 SurfaceFlinger 有效采样中约为 89.78 FPS，p99 为 11.19 ms，原版逻辑约 60 步每秒。
 
 取证、复跑脚本和验证回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-board`。其中 `live-board-verification.json` 记录棋盘及完成事件，`godot-act13-save-and-cold-verification.json` 记录原版存档链，`desktop-board-verification.json` 记录 Windows 接口复核。测试后已恢复宿主 APK 和原存档并确认平板熄屏。动态镜片网格、接收器亮起材质和原版 HUD 仍待绑定到新状态，完整场景的 30 FPS 仍待验收。
+
+## 同一进程采集镜片姿态
+
+在既有双段输入诊断补丁上应用重采集补丁。原版观察脚本先核对场景身份和光标，随后读取镜片格的原版类型、所有者、当前角、目标角和动画标志。每个稳定姿态用递增的 `debug.hleig.board_paired_input_capture` 请求采集，原版逻辑继续执行。诊断采集器进入后续帧且此前实际记录的提交均退役后，才复用种子缓冲。每个 `HPD1` 仍需两段与原版普通 resolve 一起完成，并单独核验同帧的颜色、深度和模板。 [重采集补丁](../patches/rexglue-android-act13-paired-input-rearm.patch)
+
+真机诊断的第一轮确认了光标从 `(5,4)` 到 `(7,4)`，随后原版第 575 帧只完成上段读回。采集器拒绝写出缺少下段和普通 resolve 的成对证据。设备已回到原诊断 APK、原存档和默认调试属性。
+
+复测将光标保持在 `(5,4)`。在同一原版进程中取得空格、45° 和 135° 的第 553、604、631 帧。三帧分别通过原版 Vulkan 双段读回的颜色、深度和模板验证。45° 姿态经历两次下段缺失后成功重采。相邻格 `(5,5)` 已确认原版放置成功，但双段取证未完成。
+
+本地 `HardwareCrackSet.zif` 列出了中性、红色和绿色镜片的网格节点。用空格帧排除已有绘制后，45° 和 135° 两帧找到五条共同随镜片转动的原版网格流。五条网格在上下两段的顶点、索引和纹理描述符均通过对应核验。它们绕原版世界 Z 轴共用旋转中心。用 45° 的网格和该旋转中心预测 135° 的原版顶点投影，最大差值低于 0.00007 像素。两种姿态导出的网格库 SHA-256 一致，Windows Godot 已加载并校验库中 86 条原版网格流。
+
+本机目录 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-mirror-capture` 保留诊断构建、真机日志、原版资源索引与本地导入文件。`physical-mirror-third/mirror-capture-verification.json` 记录逐帧验证，`mirror-motion-verification.json` 记录旋转和中心拟合，`mirror-import-bindings.json` 记录网格与纹理对应。设备已恢复原 APK、六份存档和调试属性，并确认熄屏。其他格的位移校准和 Godot 实时呈现仍待验证。

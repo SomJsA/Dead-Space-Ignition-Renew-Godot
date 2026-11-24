@@ -1,0 +1,87 @@
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 94dcde9..4bd496d 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -581,7 +581,7 @@ struct VulkanRenderTargetCache::BoardWideShadow {
+     board_segment2_prefix::Input input;
+     VkViewport viewport;
+   };
+-  bool paired_inputs_requested = false;
++  u32 paired_input_request = 0;
+   std::array<std::vector<PairedInput>, 2> paired_inputs;
+   size_t segment_gap_start = 0;
+   VkFramebuffer guest_framebuffer = VK_NULL_HANDLE;
+@@ -6919,9 +6919,31 @@ bool VulkanRenderTargetCache::TryDirectResolve(const draw_state::ResolveRequest&
+ }
+ 
+ #if REX_PLATFORM_ANDROID
++static u32 BoardPairedInputRequest() {
++  char value[PROP_VALUE_MAX]{};
++  __system_property_get("debug.hleig.board_paired_input_capture", value);
++  return value[0] >= '1' && value[0] <= '9' && !value[1] ? u32(value[0] - '0') : 0;
++}
++
+ void VulkanRenderTargetCache::CaptureBoardMainStripSeed(u32 strip,
+                                                        const std::filesystem::path& directory) {
+   auto& capture = board_main_strip_capture_;
++  if (strip == 0 && capture.mode == 2 && board_wide_shadow_) {
++    const auto& previous = *board_wide_shadow_;
++    const u64 completed = command_processor_.GetCompletedSubmission();
++    if (previous.completed && previous.paired_input_request &&
++        previous.frame < command_processor_.GetCurrentFrame() &&
++        std::max({capture.last_submission, previous.submissions[0], previous.submissions[1]}) <= completed &&
++        BoardPairedInputRequest() > previous.paired_input_request) {
++      // Every recorded readback has retired, even if this frame omitted the
++      // lower strip or ordinary resolve. Keep the allocated seed staging buffer.
++      DestroyBoardWideShadow();
++      capture.completed = false;
++      capture.captured_strips = 0;
++      capture.witness_copied = false;
++      capture.lower_resolve_address = 0;
++    }
++  }
+   const bool positive = strip == 2;
+   if (capture.completed || strip > 2 || directory.empty() ||
+       capture.captured_strips != strip || !msaa_2x_attachments_supported_ ||
+@@ -7090,19 +7112,16 @@ void VulkanRenderTargetCache::ArmBoardWideShadow(u32 strip) {
+     board_wide_shadow_->mode = u32(mode[0] - '0');
+     board_wide_shadow_->frame = seed.frame;
+     if (board_wide_shadow_->mode == 1) {
+-      char paired[PROP_VALUE_MAX]{};
+-      __system_property_get("debug.hleig.board_paired_input_capture", paired);
+-      board_wide_shadow_->paired_inputs_requested =
+-          paired[0] == '1' && !paired[1];
+-      if (board_wide_shadow_->paired_inputs_requested) {
++      board_wide_shadow_->paired_input_request = BoardPairedInputRequest();
++      if (board_wide_shadow_->paired_input_request) {
+         for (auto& strip_inputs : board_wide_shadow_->paired_inputs) {
+           strip_inputs.reserve(board_segment2_prefix::kMaxDraws);
+         }
+       }
+       board_wide_shadow_->segment2_copy.requested =
+-          !board_wide_shadow_->paired_inputs_requested && BoardSegment2CopyRequested();
++          !board_wide_shadow_->paired_input_request && BoardSegment2CopyRequested();
+       auto& prefix = board_wide_shadow_->segment2_copy;
+-      prefix.prefix_requested = !board_wide_shadow_->paired_inputs_requested &&
++      prefix.prefix_requested = !board_wide_shadow_->paired_input_request &&
+                                 BoardSegment2PrefixRequested() && prefix_published_count < 2;
+       if (prefix.prefix_requested) {
+         const auto& origin = command_processor_.GetDrawPacketOrigin();
+@@ -7527,7 +7546,7 @@ void VulkanRenderTargetCache::RecordBoardWideDraw(const BoardLayerReplayDraw& dr
+   wide.offsets.push_back(offset);
+   ++wide.draw_count;
+   auto& prefix = wide.segment2_copy;
+-  if (wide.paired_inputs_requested && slot > 0 && slot <= board_segment2_prefix::kMaxDraws) {
++  if (wide.paired_input_request && slot > 0 && slot <= board_segment2_prefix::kMaxDraws) {
+     auto& row = wide.paired_inputs[wide.strip].emplace_back();
+     row.viewport = draw.viewport;
+     row.input.ordinal = slot + 1;
+@@ -8252,7 +8271,7 @@ void VulkanRenderTargetCache::ReadBoardWideShadow() {
+   }
+   const auto low = [](u64 value) { return static_cast<u32>(value); };
+   const auto high = [](u64 value) { return static_cast<u32>(value >> 32); };
+-  if (wide.paired_inputs_requested) {
++  if (wide.paired_input_request) {
+     for (const auto& strip : wide.paired_inputs) {
+       size_t bytes = 0;
+       for (const auto& row : strip) bytes += row.input.bytes.size();
