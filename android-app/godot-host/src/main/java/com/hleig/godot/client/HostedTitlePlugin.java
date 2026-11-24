@@ -1,7 +1,12 @@
 package com.hleig.godot.client;
 
+import android.app.Activity;
 import android.content.Context;
 import android.util.Log;
+import android.view.View;
+import android.widget.RelativeLayout;
+
+import com.hleig.xbox360.HostMovieBridge;
 
 import org.godotengine.godot.Godot;
 import org.godotengine.godot.plugin.GodotPlugin;
@@ -23,6 +28,15 @@ public final class HostedTitlePlugin extends GodotPlugin {
     @Override
     public String getPluginName() {
         return "HleigHostedTitle";
+    }
+
+    @Override
+    public View onMainCreate(Activity owner) {
+        RelativeLayout movieLayer = new RelativeLayout(owner);
+        HostMovieBridge.attach(owner, movieLayer, owner.getFilesDir());
+        HostMovieBridge.configure(true, true, "system",
+                owner.getResources().getConfiguration().getLocales().get(0).toLanguageTag());
+        return movieLayer;
     }
 
     @UsedByGodot
@@ -73,10 +87,17 @@ public final class HostedTitlePlugin extends GodotPlugin {
     @Override
     public void onMainPause() {
         setOriginalButtons(0);
+        HostMovieBridge.setPaused(getActivity(), true);
+    }
+
+    @Override
+    public void onMainResume() {
+        HostMovieBridge.setPaused(getActivity(), false);
     }
 
     @Override
     public void onMainDestroy() {
+        HostMovieBridge.detach(getActivity());
         stopOriginal();
     }
 

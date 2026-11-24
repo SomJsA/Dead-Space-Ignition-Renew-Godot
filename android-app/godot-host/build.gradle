@@ -3,6 +3,7 @@ plugins {
 }
 
 def godotStage = layout.buildDirectory.dir('generated/client')
+def movieSourceStage = layout.buildDirectory.dir('generated/movie-sources')
 def nativeStage = providers.gradleProperty('hleigGodotNative')
 def calibration = providers.gradleProperty('hleigAct13Fixture')
 def originalNative = providers.gradleProperty('hleigHostedTitleNative')
@@ -44,6 +45,7 @@ android {
         main {
             assets.srcDir(godotStage.map { it.dir('assets') })
             jniLibs.srcDir(godotStage.map { it.dir('jniLibs') })
+            java.srcDir(movieSourceStage)
         }
     }
 
@@ -116,8 +118,18 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     }
 }
 
+def stageMovieSources = tasks.register('stageMovieSources', Sync) {
+    from(rootProject.file('app/src/main/java')) {
+        include 'com/hleig/xbox360/HostMovieBridge.java',
+                'com/hleig/xbox360/HostMoviePolicy.java',
+                'com/hleig/xbox360/SubtitleTrack.java'
+    }
+    into(movieSourceStage)
+}
+
 tasks.named('preBuild').configure {
     dependsOn(stageGodotClient)
+    dependsOn(stageMovieSources)
 }
 
 dependencies {

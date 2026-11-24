@@ -13,6 +13,7 @@ import java.util.Set;
 
 /** Minimal external SRT track used by host movie playback. */
 final class SubtitleTrack {
+    static final String LANGUAGE_SYSTEM = "system";
     private final List<Cue> cues;
 
     private SubtitleTrack(List<Cue> cues) {
@@ -106,7 +107,7 @@ final class SubtitleTrack {
     private static boolean isUnset(String tag) {
         return tag == null
                 || tag.trim().isEmpty()
-                || LauncherPreferences.LANGUAGE_SYSTEM.equals(tag);
+                || LANGUAGE_SYSTEM.equals(tag);
     }
 
     private static List<Cue> parse(File file) throws Exception {

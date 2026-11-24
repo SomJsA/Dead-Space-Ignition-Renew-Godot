@@ -1,5 +1,6 @@
 package com.hleig.xbox360;
 
+import android.app.Activity;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
 import android.media.AudioAttributes;
@@ -17,7 +18,6 @@ import android.view.ViewGroup;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
 import java.io.File;
-import org.libsdl.app.SDLActivity;
 
 /** Host playback for pre-rendered Bink movies converted to MP4. */
 public final class HostMovieBridge {
@@ -30,28 +30,42 @@ public final class HostMovieBridge {
     private static final Object LOCK = new Object();
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
-    private static volatile DeadSpaceIgnitionActivity activity;
+    private static volatile Presentation presentation;
     private static TextureView movieView;
     private static TextView subtitleView;
     private static MediaPlayer mediaPlayer;
     private static Surface movieSurface;
-    private static SurfaceTexture movieSurfaceTexture;
     private static SubtitleTrack subtitleTrack;
     private static Runnable subtitleTicker;
     private static volatile int state = STATE_IDLE;
     private static int generation;
     private static volatile boolean hostMovieEnabled;
     private static volatile boolean subtitlesEnabled;
-    private static volatile String subtitleLanguage = LauncherPreferences.LANGUAGE_SYSTEM;
+    private static volatile String subtitleLanguage = SubtitleTrack.LANGUAGE_SYSTEM;
     private static volatile String deviceLanguageTag = "";
+    private static boolean ownerPaused;
+    private static boolean playerPrepared;
 
     private HostMovieBridge() {}
 
-    static void attach(DeadSpaceIgnitionActivity owner) {
-        activity = owner;
+    private static final class Presentation {
+        final Activity owner;
+        final RelativeLayout layer;
+        final File dataRoot;
+
+        Presentation(Activity owner, RelativeLayout layer, File dataRoot) {
+            this.owner = owner;
+            this.layer = layer;
+            this.dataRoot = dataRoot;
+        }
     }
 
-    static void configure(
+    public static void attach(Activity owner, RelativeLayout root, File dataRoot) {
+        ownerPaused = false;
+        presentation = new Presentation(owner, root, dataRoot);
+    }
+
+    public static void configure(
             boolean enableHostMovie,
             boolean enableSubtitles,
             String languageTag,
@@ -70,31 +84,47 @@ public final class HostMovieBridge {
         return state;
     }
 
-    static void detach(DeadSpaceIgnitionActivity owner) {
-        if (activity != owner) {
-            return;
-        }
+    public static void detach(Activity owner) {
         synchronized (LOCK) {
-            generation++;
-            state = STATE_ERROR;
-            LOCK.notifyAll();
+            if (presentation == null || presentation.owner != owner) return;
+            presentation = null;
+            stop();
         }
-        MAIN_HANDLER.post(HostMovieBridge::releasePlayer);
-        activity = null;
     }
 
     static void stop() {
+        final int token;
         synchronized (LOCK) {
-            generation++;
+            token = ++generation;
             state = STATE_ERROR;
             LOCK.notifyAll();
         }
-        MAIN_HANDLER.post(HostMovieBridge::releasePlayer);
+        releaseAfterFinish(token);
+    }
+
+    public static void setPaused(Activity owner, boolean paused) {
+        MAIN_HANDLER.post(() -> {
+            Presentation current = presentation;
+            if (current == null || current.owner != owner || ownerPaused == paused) return;
+            ownerPaused = paused;
+            final int token;
+            synchronized (LOCK) {
+                if (state != STATE_PLAYING || !playerPrepared || mediaPlayer == null) return;
+                token = generation;
+            }
+            if (paused) {
+                mediaPlayer.pause();
+                stopSubtitleTicker();
+            } else {
+                mediaPlayer.start();
+                startSubtitleTicker(token, mediaPlayer);
+            }
+        });
     }
 
     public static boolean start(String movieName) {
-        DeadSpaceIgnitionActivity owner = activity;
-        if (owner == null) {
+        Presentation current = presentation;
+        if (current == null) {
             return false;
         }
         if (HostMoviePolicy.requiresGuestCompositing(movieName)) {
@@ -103,7 +133,7 @@ public final class HostMovieBridge {
             return false;
         }
         String baseName = movieBaseName(movieName) + ".mp4";
-        File movie = findMovieFile(owner, baseName);
+        File movie = findMovieFile(current, baseName);
         if (movie == null) {
             Log.w(TAG, "Host movie not staged: " + baseName);
             return false;
@@ -111,11 +141,12 @@ public final class HostMovieBridge {
 
         final int token;
         synchronized (LOCK) {
+            if (presentation != current) return false;
             token = ++generation;
             state = STATE_PLAYING;
         }
         Log.i(TAG, "Staging " + movie + " token=" + token);
-        MAIN_HANDLER.post(() -> play(owner, movie, token));
+        MAIN_HANDLER.post(() -> play(current, movie, token));
         return true;
     }
 
@@ -153,8 +184,8 @@ public final class HostMovieBridge {
         return dot > 0 ? normalized.substring(0, dot) : normalized;
     }
 
-    private static File findMovieFile(DeadSpaceIgnitionActivity owner, String name) {
-        File bundledMovies = new File(GameDataPackage.root(owner), "host_movies");
+    private static File findMovieFile(Presentation current, String name) {
+        File bundledMovies = new File(current.dataRoot, "host_movies");
         File bundled = new File(bundledMovies, name);
         if (bundled.isFile()) {
             return bundled;
@@ -164,29 +195,30 @@ public final class HostMovieBridge {
         if (matches != null && matches.length == 1 && matches[0].isFile()) {
             return matches[0];
         }
-        File externalBase = owner.getExternalFilesDir(null);
+        File externalBase = current.owner.getExternalFilesDir(null);
         if (externalBase != null) {
             File external = new File(new File(externalBase, "host_movies"), name);
             if (external.isFile()) {
                 return external;
             }
         }
-        File privateMovie = new File(new File(owner.getFilesDir(), "host_movies"), name);
+        File privateMovie = new File(new File(current.owner.getFilesDir(), "host_movies"), name);
         return privateMovie.isFile() ? privateMovie : null;
     }
 
-    private static void play(DeadSpaceIgnitionActivity owner, File movie, int token) {
+    private static void play(Presentation current, File movie, int token) {
         synchronized (LOCK) {
             if (token != generation) {
                 return;
             }
         }
-        RelativeLayout root = (RelativeLayout) SDLActivity.getContentView();
-        if (root == null) {
-            finish(token, STATE_ERROR, "No SDL content view");
+        if (presentation != current) {
+            finish(token, STATE_ERROR, "No movie presentation view");
             return;
         }
 
+        Activity owner = current.owner;
+        RelativeLayout root = current.layer;
         releasePlayer();
         TextureView view = new TextureView(owner);
         view.setOpaque(true);
@@ -211,15 +243,12 @@ public final class HostMovieBridge {
             }
             return false;
         });
-        root.addView(view, new RelativeLayout.LayoutParams(
-                RelativeLayout.LayoutParams.MATCH_PARENT,
-                RelativeLayout.LayoutParams.MATCH_PARENT));
         movieView = view;
 
         TextView subtitles = new TextView(owner);
         subtitles.setTextColor(Color.WHITE);
         subtitles.setTextSize(18);
-        File storyFont = new File(GameDataPackage.root(owner),
+        File storyFont = new File(current.dataRoot,
                 "fonts/SweiShearSansCJKsc-Regular-story.ttf");
         if (storyFont.isFile()) {
             try {
@@ -230,7 +259,7 @@ public final class HostMovieBridge {
         }
         subtitles.setGravity(android.view.Gravity.CENTER);
         subtitles.setPadding(dp(owner, 16), dp(owner, 8), dp(owner, 16), dp(owner, 8));
-        subtitles.setBackgroundColor(Color.argb(180, 0, 0, 0));
+        subtitles.setShadowLayer(dp(owner, 3), 0, dp(owner, 1), Color.BLACK);
         subtitles.setVisibility(View.GONE);
         subtitles.setClickable(false);
         RelativeLayout.LayoutParams subtitleLayout = new RelativeLayout.LayoutParams(
@@ -240,14 +269,12 @@ public final class HostMovieBridge {
         subtitleLayout.setMargins(dp(owner, 42), 0, dp(owner, 42), dp(owner, 28));
         root.addView(subtitles, subtitleLayout);
         subtitleView = subtitles;
-        subtitles.bringToFront();
-        view.requestFocus();
 
         view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
             public void onSurfaceTextureAvailable(
                     SurfaceTexture texture, int width, int height) {
-                movieSurfaceTexture = texture;
+                if (movieView != view) return;
                 movieSurface = new Surface(texture);
                 preparePlayer(owner, movie, token, movieSurface);
             }
@@ -258,17 +285,22 @@ public final class HostMovieBridge {
 
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
-                releaseSurface();
+                if (movieView == view) releaseSurface();
                 return true;
             }
 
             @Override
             public void onSurfaceTextureUpdated(SurfaceTexture texture) {}
         });
+        root.addView(view, new RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.MATCH_PARENT,
+                RelativeLayout.LayoutParams.MATCH_PARENT));
+        subtitles.bringToFront();
+        view.requestFocus();
     }
 
     private static void preparePlayer(
-            DeadSpaceIgnitionActivity owner,
+            Activity owner,
             File movie,
             int token,
             Surface surface) {
@@ -279,6 +311,7 @@ public final class HostMovieBridge {
         }
         try {
             MediaPlayer player = new MediaPlayer();
+            mediaPlayer = player;
             player.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
@@ -301,9 +334,13 @@ public final class HostMovieBridge {
                         return;
                     }
                 }
-                prepared.start();
-                Log.i(TAG, "Playing token=" + token + " duration=" + prepared.getDuration());
-                startSubtitleTicker(token, prepared);
+                playerPrepared = true;
+                Log.i(TAG, "Prepared token=" + token + " duration=" + prepared.getDuration());
+                if (!ownerPaused) {
+                    prepared.start();
+                    Log.i(TAG, "Playing token=" + token + " duration=" + prepared.getDuration());
+                    startSubtitleTicker(token, prepared);
+                }
             });
             player.setOnCompletionListener(completed ->
                     finish(token, STATE_FINISHED, "completed"));
@@ -312,7 +349,6 @@ public final class HostMovieBridge {
                 finish(token, STATE_ERROR, "media error");
                 return true;
             });
-            mediaPlayer = player;
             player.prepareAsync();
         } catch (Exception error) {
             Log.e(TAG, "MediaPlayer setup failed", error);
@@ -329,19 +365,24 @@ public final class HostMovieBridge {
             LOCK.notifyAll();
         }
         Log.i(TAG, "Finished state=" + finalState + " reason=" + reason);
-        MAIN_HANDLER.post(HostMovieBridge::releasePlayer);
+        releaseAfterFinish(token);
+    }
+
+    private static void releaseAfterFinish(int token) {
+        MAIN_HANDLER.post(() -> {
+            synchronized (LOCK) {
+                if (token != generation) return;
+            }
+            releasePlayer();
+        });
     }
 
     private static void releasePlayer() {
         stopSubtitleTicker();
+        playerPrepared = false;
         MediaPlayer player = mediaPlayer;
         mediaPlayer = null;
         if (player != null) {
-            try {
-                player.stop();
-            } catch (Exception ignored) {
-            }
-            player.reset();
             player.release();
         }
         releaseSurface();
@@ -356,7 +397,7 @@ public final class HostMovieBridge {
         TextureView view = movieView;
         movieView = null;
         if (view != null) {
-            RelativeLayout root = (RelativeLayout) SDLActivity.getContentView();
+            ViewGroup root = (ViewGroup) view.getParent();
             if (root != null) {
                 root.removeView(view);
                 root.requestFocus();
@@ -417,13 +458,9 @@ public final class HostMovieBridge {
             movieSurface.release();
             movieSurface = null;
         }
-        if (movieSurfaceTexture != null) {
-            movieSurfaceTexture.release();
-            movieSurfaceTexture = null;
-        }
     }
 
-    private static int dp(DeadSpaceIgnitionActivity owner, int value) {
+    private static int dp(Activity owner, int value) {
         return Math.round(value * owner.getResources().getDisplayMetrics().density);
     }
 }

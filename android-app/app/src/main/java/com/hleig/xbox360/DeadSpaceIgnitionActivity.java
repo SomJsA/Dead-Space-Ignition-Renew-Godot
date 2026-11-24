@@ -191,7 +191,7 @@ public final class DeadSpaceIgnitionActivity extends SDLActivity {
             return;
         }
         Log.i("HLEIG", "DeadSpaceIgnitionActivity created");
-        HostMovieBridge.attach(this);
+        HostMovieBridge.attach(this, (RelativeLayout) mLayout, GameDataPackage.root(this));
         hostMovieAttached = true;
         HostMovieBridge.configure(
                 LauncherPreferences.hostMovieEnabled(this),
