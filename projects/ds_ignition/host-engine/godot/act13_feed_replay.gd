@@ -27,10 +27,10 @@ func verify(root: Window, path: String, present: bool) -> Dictionary:
 	var session: int = waiting.session
 	var source: Object = feed._native
 	var layer := RayLayer.new()
+	if not layer.configure_projection(fixture):
+		layer.free()
+		return {}
 	root.add_child(layer)
-	var camera: Array = fixture.camera
-	layer.camera = Projection(vector(camera[0]), vector(camera[1]), vector(camera[2]), vector(camera[3]))
-	layer.viewport_pixels = Vector2(fixture.viewport[0], fixture.viewport[1])
 	var label: Label
 	if present:
 		label = Label.new()
@@ -158,6 +158,3 @@ func packet(frame: Dictionary, session: int) -> PackedByteArray:
 			for component in range(6):
 				bytes.encode_float(offset + component * 4, ray[leg][component])
 	return bytes
-
-func vector(values: Array) -> Vector4:
-	return Vector4(values[0], values[1], values[2], values[3])

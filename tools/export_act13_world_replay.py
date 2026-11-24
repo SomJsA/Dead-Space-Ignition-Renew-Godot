@@ -122,8 +122,8 @@ def project(camera, frame):
     return frame
 
 
-def export(evidence, output, route_evidence, paired_log, milestones):
-    root = Path(__file__).resolve().parents[1] / 'out/performance-reset-20261121'
+def export(evidence, output, route_evidence, paired_log, milestones, camera_output=None, archive_root=None):
+    root = archive_root or Path(__file__).resolve().parents[1] / 'out/performance-reset-20261121'
     loader = runpy.run_path(str(root / 'android-board-segment2-tile-inputs-v2/verify-tile-coverage.py'))
     report = loader['load'](evidence / 'prefix-capture-report.json')
     estimates = []
@@ -152,6 +152,10 @@ def export(evidence, output, route_evidence, paired_log, milestones):
                'source': 'paired_binary32' if paired_log else 'sparse_log_3_decimal',
                'selected': selected, 'frames': [project(estimates[0], frame) for frame in frames]}
     output.write_text(json.dumps(receipt, separators=(',', ':')) + '\n', encoding='utf-8')
+    if camera_output:
+        projection = {key: receipt[key] for key in ('viewport', 'camera', 'camera_captures', 'maximum_camera_shift')}
+        projection['source'] = 'retired_draw_constants'
+        camera_output.write_text(json.dumps(projection, separators=(',', ':')) + '\n', encoding='utf-8')
     print(f"Camera from {len(cameras)} captures, {len(frames)} original updates, "
           f"{sum(all(frame['world']) for frame in frames)} full dual-ray updates")
 
@@ -164,7 +168,10 @@ if __name__ == '__main__':
     source.add_argument('--route-evidence', type=Path)
     source.add_argument('--paired-log', type=Path)
     parser.add_argument('--milestones', type=Path, help='Optional input-window receipt from paired route verification')
+    parser.add_argument('--camera-output', type=Path, help='Optional camera-only calibration for the live host')
+    parser.add_argument('--archive-root', type=Path, help='Local evidence archive containing the capture readers')
     args = parser.parse_args()
     if args.milestones and not args.paired_log:
         parser.error('--milestones requires --paired-log')
-    export(args.camera_evidence, args.output, args.route_evidence, args.paired_log, args.milestones)
+    export(args.camera_evidence, args.output, args.route_evidence, args.paired_log, args.milestones,
+           args.camera_output, args.archive_root)

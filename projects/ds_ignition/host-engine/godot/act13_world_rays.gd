@@ -13,6 +13,30 @@ var _epoch := 0
 var _owner := ""
 var _scene := ""
 
+func configure_projection(calibration: Dictionary) -> bool:
+	var columns = calibration.get("camera")
+	var viewport = calibration.get("viewport")
+	if not columns is Array or columns.size() != 4 or not viewport is Array or viewport.size() != 2:
+		return false
+	for value: Variant in viewport:
+		if (not value is float and not value is int) or not is_finite(value) or value <= 0 or value > 16384:
+			return false
+	var projection_columns: Array[Vector4] = []
+	for column: Variant in columns:
+		if not column is Array or column.size() != 4:
+			return false
+		for value: Variant in column:
+			if (not value is float and not value is int) or not is_finite(value):
+				return false
+		var vector := Vector4(column[0], column[1], column[2], column[3])
+		if not vector.is_finite():
+			return false
+		projection_columns.append(vector)
+	camera = Projection(projection_columns[0], projection_columns[1],
+		projection_columns[2], projection_columns[3])
+	viewport_pixels = Vector2(viewport[0], viewport[1])
+	return true
+
 func apply_update(frame: Dictionary, allow_sparse := false) -> bool:
 	if not frame.has_all(["generation", "epoch", "owner", "world"]):
 		return false
@@ -44,13 +68,14 @@ func apply_update(frame: Dictionary, allow_sparse := false) -> bool:
 				var ndc := Vector2(clip.x, -clip.y) / clip.w
 				ray_points.append((Vector2.ONE + ndc) * viewport_pixels * 0.5)
 		points.append(ray_points)
-	projected = points
+	if projected != points:
+		projected = points
+		queue_redraw()
 	_stream = stream
 	_generation = generation
 	_epoch = epoch
 	_owner = owner
 	_scene = scene
-	queue_redraw()
 	return true
 
 func update_from_native(event: Dictionary) -> bool:

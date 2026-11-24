@@ -6,6 +6,7 @@ def godotStage = layout.buildDirectory.dir('generated/client')
 def sharedSourceStage = layout.buildDirectory.dir('generated/shared-sources')
 def nativeStage = providers.gradleProperty('hleigGodotNative')
 def calibration = providers.gradleProperty('hleigAct13Fixture')
+def cameraCalibration = providers.gradleProperty('hleigAct13Camera')
 def originalNative = providers.gradleProperty('hleigHostedTitleNative')
 def projectFiles = rootProject.file('../projects/ds_ignition/host-engine/godot')
 def descriptor = rootProject.file('../projects/ds_ignition/host-engine/native/hleig_act13.gdextension')
@@ -91,6 +92,12 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
             into 'assets'
         }
     }
+    if (cameraCalibration.isPresent()) {
+        from({ file(cameraCalibration.get()) }) {
+            rename { 'act13_camera.json' }
+            into 'assets'
+        }
+    }
     doFirst {
         if (!nativeStage.isPresent() ||
                 arm64Libraries.any { !new File(file(nativeStage.get()), it).isFile() }) {
@@ -98,6 +105,10 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
         }
         if (calibration.isPresent() && !file(calibration.get()).isFile()) {
             throw new GradleException('hleigAct13Fixture must be a local paired_binary32 recall fixture')
+        }
+        if (cameraCalibration.isPresent() &&
+                (!originalNative.isPresent() || !file(cameraCalibration.get()).isFile())) {
+            throw new GradleException('hleigAct13Camera requires the hosted original and a local camera calibration')
         }
         if (originalNative.isPresent()) {
             if (calibration.isPresent()) {

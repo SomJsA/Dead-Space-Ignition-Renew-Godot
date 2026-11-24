@@ -1,6 +1,8 @@
 extends Node
 
 const StateFeed = preload("res://act13_state_feed.gd")
+const RayLayer = preload("res://act13_world_rays.gd")
+const ACT13_CAMERA := "res://act13_camera.json"
 const PAD_BUTTONS := {"Start": 0x10, "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000,
 	"Up": 0x01, "Down": 0x02, "Left": 0x04, "Right": 0x08}
 
@@ -11,6 +13,8 @@ var _status_elapsed := 0.0
 var _buttons := 0
 var _visible_generation := 0
 var _printed_cursor := Vector2i(-1, -1)
+var _rays: RayLayer
+var _ray_draw: Dictionary
 
 func _ready() -> void:
 	if not ClassDB.class_exists("HleigAct13Feed") and FileAccess.file_exists("res://hleig_act13.gdextension"):
@@ -20,6 +24,18 @@ func _ready() -> void:
 		set_process(false)
 		return
 	print("HLEIG_ACT13_FEED_ATTACHED")
+	if FileAccess.file_exists(ACT13_CAMERA):
+		var calibration = JSON.parse_string(FileAccess.get_file_as_string(ACT13_CAMERA))
+		var layer := RayLayer.new()
+		if (calibration is Dictionary and calibration.get("source") == "retired_draw_constants"
+				and layer.configure_projection(calibration)):
+			_rays = layer
+			add_child(_rays)
+			move_child(_rays, 0)
+			RenderingServer.frame_post_draw.connect(_ray_frame_drawn)
+		else:
+			layer.free()
+			printerr("Invalid Act 13 camera calibration")
 	if Engine.has_singleton("HleigHostedTitle"):
 		_original = Engine.get_singleton("HleigHostedTitle")
 		for name: String in PAD_BUTTONS:
@@ -41,6 +57,8 @@ func _process(delta: float) -> void:
 	var event := _feed.poll()
 	if event.is_empty():
 		return
+	if _rays != null:
+		_present_rays(event)
 	match event.phase:
 		StateFeed.WAITING:
 			if _original == null:
@@ -60,6 +78,29 @@ func _process(delta: float) -> void:
 			$State.text = "Act 13 paused"
 		StateFeed.RETIRED, StateFeed.CLOSED:
 			$State.text = "Original scene ended"
+
+func _present_rays(event: Dictionary) -> void:
+	var previous := _rays.projected
+	if not _rays.update_from_native(event):
+		return
+	if event.phase != StateFeed.FRAME:
+		_ray_draw.clear()
+		return
+	if previous == _rays.projected and _visible_generation == event.generation:
+		return
+	var projected_pixels := []
+	for beam: PackedVector2Array in _rays.projected:
+		var pixels := []
+		for point: Vector2 in beam:
+			pixels.append([point.x, point.y])
+		projected_pixels.append(pixels)
+	_ray_draw = {"generation": event.generation, "update": event.epoch,
+		"scene": event.scene, "owner": event.owner, "pixels": projected_pixels}
+
+func _ray_frame_drawn() -> void:
+	if not _ray_draw.is_empty():
+		print("HLEIG_ACT13_RAYS_DRAWN " + JSON.stringify(_ray_draw))
+		_ray_draw.clear()
 
 func _show_original_status(status: String) -> void:
 	if _original_status == status:
