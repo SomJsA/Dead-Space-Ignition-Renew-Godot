@@ -51,6 +51,8 @@ jclass GetBridgeClass(JNIEnv *env) {
   if (!g_bridge_class) {
     jclass local = env->FindClass(kBridgeClass);
     if (!local) {
+      // The independent Godot client does not install the legacy SDL movie class.
+      env->ExceptionClear();
       return nullptr;
     }
     g_bridge_class = static_cast<jclass>(env->NewGlobalRef(local));

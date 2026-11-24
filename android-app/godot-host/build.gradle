@@ -5,6 +5,7 @@ plugins {
 def godotStage = layout.buildDirectory.dir('generated/client')
 def nativeStage = providers.gradleProperty('hleigGodotNative')
 def calibration = providers.gradleProperty('hleigAct13Fixture')
+def originalNative = providers.gradleProperty('hleigHostedTitleNative')
 def projectFiles = rootProject.file('../projects/ds_ignition/host-engine/godot')
 def descriptor = rootProject.file('../projects/ds_ignition/host-engine/native/hleig_act13.gdextension')
 def arm64Libraries = ['libhleig_host_state.so', 'libhleig_act13_extension.so']
@@ -22,7 +23,10 @@ android {
         versionName '0.1'
         if (calibration.isPresent()) {
             applicationIdSuffix '.calibration'
+        } else if (originalNative.isPresent()) {
+            applicationIdSuffix '.hosted'
         }
+        buildConfigField 'boolean', 'HOSTED_ORIGINAL', originalNative.isPresent().toString()
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -72,6 +76,13 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
         include arm64Libraries
         into 'jniLibs/arm64-v8a'
     }
+    if (originalNative.isPresent()) {
+        from({ file(originalNative.get()) }) {
+            include 'libmain.so', 'librex*.so', 'libSDL3.so', 'libc++_shared.so', 'libTracyClient.so'
+            exclude 'librexgpu-xenos-vulkan.so', 'librexui-sdl3.so', 'librexapu-sdl3.so', 'librexhid-sdl3.so'
+            into 'jniLibs/arm64-v8a'
+        }
+    }
     if (calibration.isPresent()) {
         from({ file(calibration.get()) }) {
             rename { 'act13_fixture.json' }
@@ -85,6 +96,16 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
         }
         if (calibration.isPresent() && !file(calibration.get()).isFile()) {
             throw new GradleException('hleigAct13Fixture must be a local paired_binary32 recall fixture')
+        }
+        if (originalNative.isPresent()) {
+            if (calibration.isPresent()) {
+                throw new GradleException('The recorded fixture and hosted original modes are mutually exclusive')
+            }
+            ['libmain.so', 'librexapp.so', 'librexgpu-xenos-null.so'].each { library ->
+                if (!new File(file(originalNative.get()), library).isFile()) {
+                    throw new GradleException("The hosted runtime directory is missing ${library}")
+                }
+            }
         }
     }
     doLast {

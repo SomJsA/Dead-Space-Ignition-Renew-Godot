@@ -12,6 +12,11 @@ import android.os.PowerManager;
 import android.util.Log;
 
 import org.godotengine.godot.GodotActivity;
+import org.godotengine.godot.Godot;
+import org.godotengine.godot.plugin.GodotPlugin;
+
+import java.util.Collections;
+import java.util.Set;
 
 public final class GodotClientActivity extends GodotActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -46,6 +51,13 @@ public final class GodotClientActivity extends GodotActivity {
     @Override
     public void onGodotMainLoopStarted() {
         Log.i(HostSafety.TAG, "main_loop_started");
+    }
+
+    @Override
+    public Set<GodotPlugin> getHostPlugins(Godot godot) {
+        return BuildConfig.HOSTED_ORIGINAL
+                ? Collections.singleton(new HostedTitlePlugin(godot))
+                : super.getHostPlugins(godot);
     }
 
     @Override

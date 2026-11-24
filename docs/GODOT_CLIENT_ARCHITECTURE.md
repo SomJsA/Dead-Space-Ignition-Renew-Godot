@@ -16,4 +16,6 @@ Android 真机的双光路诊断已捕获 148 次更新。Windows Godot 从这�
 
 Windows Godot 已加载新的 GDExtension 并通过原生库复验上述 148 次输入。Android 的同进程状态库及原版发布钩子已编译。 [原生状态接口与复验方法](GODOT_ACT13_NATIVE_FEED.md)
 
-独立的 Android Godot 宿主已在原厂 Adreno 610 驱动上复验 148 次双光路更新的读回和绘制。校准包和原版应用各自保留应用 ID，原版发布钩子下一步接入独立宿主的实时运行时。
+独立的 Android Godot 宿主已在原厂 Adreno 610 驱动上复验 148 次双光路记录的读回和绘制，校准包和原版应用各自保留应用 ID。
+
+同进程宿主已在该平板启动真实原版运行时，并验证 Godot 按键到原版输入读取及正常退出。进入 Act 13 后的状态、画面接管与实显帧时间继续单独验收。 [同进程运行时](GODOT_HOSTED_ORIGINAL_RUNTIME.md)

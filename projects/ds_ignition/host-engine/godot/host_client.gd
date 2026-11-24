@@ -1,8 +1,14 @@
 extends Node
 
 const StateFeed = preload("res://act13_state_feed.gd")
+const PAD_BUTTONS := {"Start": 0x10, "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000,
+	"Up": 0x01, "Down": 0x02, "Left": 0x04, "Right": 0x08}
 
 var _feed := StateFeed.new()
+var _original: Object
+var _original_status := ""
+var _status_elapsed := 0.0
+var _buttons := 0
 
 func _ready() -> void:
 	if not ClassDB.class_exists("HleigAct13Feed") and FileAccess.file_exists("res://hleig_act13.gdextension"):
@@ -12,14 +18,31 @@ func _ready() -> void:
 		set_process(false)
 		return
 	print("HLEIG_ACT13_FEED_ATTACHED")
+	if Engine.has_singleton("HleigHostedTitle"):
+		_original = Engine.get_singleton("HleigHostedTitle")
+		for name: String in PAD_BUTTONS:
+			var button := Button.new()
+			button.text = name
+			button.custom_minimum_size = Vector2(80, 58)
+			button.focus_mode = Control.FOCUS_NONE
+			button.button_down.connect(_set_button.bind(PAD_BUTTONS[name], true))
+			button.button_up.connect(_set_button.bind(PAD_BUTTONS[name], false))
+			$Pad.add_child(button)
+		_show_original_status(_original.startOriginal())
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
+	if _original != null:
+		_status_elapsed += delta
+		if _status_elapsed >= 0.25:
+			_status_elapsed = 0.0
+			_show_original_status(_original.originalStatus())
 	var event := _feed.poll()
 	if event.is_empty():
 		return
 	match event.phase:
 		StateFeed.WAITING:
-			$State.text = "Waiting for the original runtime"
+			if _original == null:
+				$State.text = "Waiting for the original runtime"
 		StateFeed.FRAME:
 			$State.text = "Act 13 · Scene %d · Logic step %d" % [event.generation, event.epoch]
 		StateFeed.HIDDEN:
@@ -27,5 +50,47 @@ func _process(_delta: float) -> void:
 		StateFeed.RETIRED, StateFeed.CLOSED:
 			$State.text = "Original scene ended"
 
+func _show_original_status(status: String) -> void:
+	if _original_status == status:
+		return
+	_original_status = status
+	$Stop.visible = status == "starting" or status == "running"
+	$Pad.visible = status == "running"
+	match status:
+		"starting":
+			$State.text = "Starting the original runtime"
+		"running":
+			$State.text = "Original runtime active · Waiting for Act 13"
+		"stopped":
+			$State.text = "Original runtime stopped"
+		"data_missing":
+			$State.text = "Original game data is unavailable"
+		"failed":
+			$State.text = "Original runtime could not start"
+	print("HLEIG_HOSTED_STATE " + status)
+
+func _stop_original() -> void:
+	if _original != null:
+		_reset_buttons()
+		_original.stopOriginal()
+		$Stop.hide()
+		$Pad.hide()
+		$State.text = "Stopping the original runtime"
+
+func _set_button(mask: int, down: bool) -> void:
+	_buttons = _buttons | mask if down else _buttons & ~mask
+	_original.setOriginalButtons(_buttons)
+
+func _reset_buttons() -> void:
+	_buttons = 0
+	if _original != null:
+		_original.setOriginalButtons(0)
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
+		_reset_buttons()
+
 func _exit_tree() -> void:
+	if _original != null:
+		_original.stopOriginal()
 	_feed.detach()
