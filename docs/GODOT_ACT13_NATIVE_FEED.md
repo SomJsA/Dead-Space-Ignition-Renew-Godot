@@ -235,3 +235,17 @@ Windows 逐一使用四份原版采样的同帧相机姿态做像素校准。逐
 Android 真机加载了 28 笔工具栏绘制和 10 张原版图集，使用原版 Null Xenos 跑完 37 次输入。4,519 个 SurfaceFlinger 实显间隔覆盖 50.33 秒，实显约 89.78 FPS，p99 为 11.18 ms，原版逻辑约每秒 60 步。两个接收器已亮的第 4926 步完成出图，再处理第 4927 步退场。原版完成 2,048 字节写入并发布存档，独立冷启动读回同一份存档并再次选择 `HardwareCrack/Hack_1_5.crack`。测试后恢复了 APK 和用户存档，确认平板熄屏及游戏进程已退出。
 
 在工具栏诊断补丁之后应用 `patches/rexglue-android-act13-hud-optics.patch`。扩展采样使用 `tools/decode_act13_hud_draws.py` 的 `--optics` 选项，再用现有导出命令重建 28 笔工具栏。原版采样、像素对照 `same-camera-pixel-verification.json`、相机拟合和扫描线参数样本归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-hud-optics`。真机帧时间、存档及设备恢复回执位于其 `hosted-optics` 目录。
+
+## 柜体原版相机与扫描线采样
+
+原厂 Adreno 610 的 Godot 宿主通过 Null Xenos 在 CPU 侧读取原版柜体对应的顶点着色器寄存器。900 条采样的柜体模型矩阵和 UV 系数逐项等于原版第 546 帧的同一绘制，覆盖 359 份相机矩阵、402 种遮罩位移和 826 种扫描线位移。其中 167 份相机矩阵与第 546 帧逐值相同。采样钩子只读寄存器，原版绘制和拷贝仍由 Null Xenos 跳过。诊断包完成 37 次操作、写档和冷启动。实测 50.28 秒约 89.78 FPS，p99 为 11.18 ms。这一帧率对应真机采样包中的当前客户端画面。
+
+Windows Godot 用前述原版输入重放柜体边轨、带顶点 Alpha 的遮蔽层和双纹理扫描线。接入柜体后，第 546 帧柜体区域逐像素取 RGB 最大绝对差的平均值从 41.1 降到 20.8，p95 从 121 降到 82。两份相机矩阵相同、扫描线参数不同的真机样本重放后，柜体区域有 21,409 个像素发生超过两级的变化。当前完成的是原版寄存器采样和桌面回放。客户端还需将采样与同一玩法更新绑定，并处理刻度和辉光，才能做整屏真机像素验收。
+
+Android 采样补丁为 `patches/rexglue-android-act13-null-cabinet-probe.patch`，由 `debug.hleig.hwc_null_camera=1` 临时启用。结束后恢复调试属性、APK 与用户存档。原版采样和证据在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-cabinet`。
+
+```powershell
+python -B tools/export_act13_cabinet_calibration.py $TitleRoot $NativeLedger $NativeFrame $CabinetOutput
+python -B tools/verify_act13_null_cabinet.py "$CabinetOutput/cabinet.json" $AndroidLog $SampleReport --replay $ReplayJson
+& $Godot --path projects/ds_ignition/host-engine/godot --rendering-method gl_compatibility --script res://verify_act13_cabinet_calibration.gd -- $CabinetOutput $BackdropPng $RenderOutput $ReplayJson $HudOutput
+```

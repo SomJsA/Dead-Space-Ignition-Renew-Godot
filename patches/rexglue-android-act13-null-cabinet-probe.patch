@@ -1,0 +1,59 @@
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -6,6 +6,15 @@
+ #include <xxhash.h>
+ 
+ #include <rex/hash.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <array>
++#include <limits>
++#include <utility>
++#include <rex/xenos/register.h>
++#endif
+ 
+ namespace rex::gpu::null {
+ 
+@@ -36,7 +45,39 @@
+   return it->second.get();
+ }
+ 
+-bool NullCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, bool) {
++bool NullCommandProcessor::IssueDraw(xenos::PrimitiveType, u32 index_count, IndexBuffer*, bool) {
++#if REX_PLATFORM_ANDROID
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX]{};
++    return __system_property_get("debug.hleig.hwc_null_camera", value) == 1 && value[0] == '1';
++  }();
++  if (enabled && index_count && GetActiveVertexShader() && GetActivePixelShader() &&
++      GetActiveVertexShader()->GetUcodeDataHash() == 0x6445E968E1716F8Cull &&
++      GetActivePixelShader()->GetUcodeDataHash() == 0xCDE8CAF5A0104336ull) {
++    const auto& regs = *register_file_;
++    const auto top_left = regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL];
++    const auto bottom_right = regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR];
++    static thread_local u32 prior = std::numeric_limits<u32>::max();
++    static thread_local u32 samples = 0;
++    const auto counter = GetCounter();
++    if (top_left == 0 && counter != prior && samples < 900) {
++      prior = counter;
++      ++samples;
++      static constexpr char hex[] = "0123456789abcdef";
++      std::array<char, 385> constants{};
++      const auto first = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++      for (u32 index = 0; index < 48; ++index) {
++        const auto bits = u32(regs[first + index]);
++        for (u32 digit = 0; digit < 8; ++digit) {
++          constants[index * 8 + digit] = hex[(bits >> ((7 - digit) * 4)) & 15];
++        }
++      }
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-CAMERA",
++                          "null counter=%u draw=%u br=%08X constants=%s", counter, index_count,
++                          bottom_right, constants.data());
++    }
++  }
++#endif
+   return true;
+ }
+ 
