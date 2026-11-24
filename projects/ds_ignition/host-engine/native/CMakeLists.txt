@@ -32,6 +32,7 @@ set_target_properties(hleig_act13_extension PROPERTIES
   BUILD_RPATH_USE_ORIGIN ON
   INSTALL_RPATH "$ORIGIN")
 if (ANDROID)
+  target_link_libraries(hleig_act13_extension PRIVATE ${CMAKE_DL_LIBS})
   target_link_options(hleig_act13_extension PRIVATE "-Wl,--exclude-libs,ALL")
 endif ()
 if (HLEIG_HOST_STATE_TEST_SUPPORT)

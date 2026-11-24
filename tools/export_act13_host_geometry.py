@@ -50,9 +50,9 @@ def split_geometry(payload, stride):
     if INDEX_CONTRACT.unpack_from(payload, tail) != (0, 1, 4):
         return None
     matches = []
-    # The state section includes a variable-length texture-generation string.
-    # Both stream lengths and the footer stay four-byte aligned from the end.
-    for offset in range(len(payload) % 4, tail - VERTEX_FETCH.size, 4):
+    # The stream lengths and footer are even. A triangle list with an odd
+    # number of triangles can end on a two-byte boundary.
+    for offset in range(len(payload) % 2, tail - VERTEX_FETCH.size, 2):
         address, descriptor, vertex_bytes, index_bytes = VERTEX_FETCH.unpack_from(payload, offset)
         if (address & 3 != 3 or descriptor & 3 != 2
                 or vertex_bytes != ((descriptor >> 2) & 0xFFFFFF) * 4
@@ -237,6 +237,8 @@ def glb_bytes(meshes):
                      'indices': add_accessor(indices, 5123, 'SCALAR', 34963), 'mode': 4}
         if uv is not None:
             primitive['attributes']['TEXCOORD_0'] = add_accessor(uv, 5126, 'VEC2', 34962)
+        if 'colors' in row:
+            primitive['attributes']['COLOR_0'] = add_accessor(row['colors'], 5126, 'VEC4', 34962)
         document['meshes'].append({'name': row['mesh'], 'primitives': [primitive]})
         index = len(document['nodes'])
         document['nodes'].append({'name': row['mesh'], 'mesh': index})

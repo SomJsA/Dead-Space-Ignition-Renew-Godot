@@ -1,0 +1,59 @@
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -6,6 +6,21 @@
+ #include <xxhash.h>
+ 
+ #include <rex/hash.h>
++
++#if REX_PLATFORM_ANDROID
++#include <atomic>
++#include <utility>
++#include <rex/xenos/register.h>
++
++namespace {
++constexpr uint64_t kEmptyCabinetPhases = UINT64_C(0x7fc000007fc00000);
++std::atomic<uint64_t> cabinet_phases{kEmptyCabinetPhases};
++}
++
++extern "C" __attribute__((visibility("default"))) uint64_t hleig_act13_read_cabinet_phases() {
++  return cabinet_phases.load(std::memory_order_relaxed);
++}
++#endif
+ 
+ namespace rex::gpu::null {
+ 
+@@ -23,6 +38,9 @@
+ }
+ 
+ void NullCommandProcessor::ShutdownContext() {
++#if REX_PLATFORM_ANDROID
++  cabinet_phases.store(kEmptyCabinetPhases, std::memory_order_relaxed);
++#endif
+   shaders_.clear();
+ }
+ 
+@@ -36,7 +54,23 @@
+   return it->second.get();
+ }
+ 
+-bool NullCommandProcessor::IssueDraw(xenos::PrimitiveType, u32, IndexBuffer*, bool) {
++bool NullCommandProcessor::IssueDraw(xenos::PrimitiveType, u32 index_count, IndexBuffer*, bool) {
++#if REX_PLATFORM_ANDROID
++  const auto* vertex_shader = GetActiveVertexShader();
++  const auto* pixel_shader = GetActivePixelShader();
++  if (index_count && vertex_shader && pixel_shader) {
++    const auto vertex_hash = vertex_shader->GetUcodeDataHash();
++    const auto pixel_hash = pixel_shader->GetUcodeDataHash();
++    if (vertex_hash == 0x6445E968E1716F8Cull && pixel_hash == 0xCDE8CAF5A0104336ull &&
++        index_count == 72) {
++      const auto& regs = *register_file_;
++      const auto first = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++      const auto mask_x = u32(regs[first + 4 * 8 + 2]);
++      const auto stripes_y = u32(regs[first + 4 * 11 + 2]);
++      cabinet_phases.store(uint64_t(mask_x) | (uint64_t(stripes_y) << 32), std::memory_order_relaxed);
++    }
++  }
++#endif
+   return true;
+ }
+ 

@@ -79,7 +79,7 @@ var counts: Array[int] = []
 var _digits: Array[Dictionary] = [{}, {}, {}]
 
 func configure(path: String, board_capture: String, backdrop: Texture2D,
-		board: Texture2D = null, live_region := Rect2i()) -> bool:
+		board: Texture2D = null, live_region := Rect2i(), first_draw_priority := 0) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("hud-tools.json")))
 	var model := path.path_join("hud-tools.glb")
 	if not manifest is Dictionary or (manifest.get("schema") != 1 and manifest.get("schema") != 2) \
@@ -125,7 +125,7 @@ func configure(path: String, board_capture: String, backdrop: Texture2D,
 			shaders[shader_key] = shader
 		var material := ShaderMaterial.new()
 		material.shader = shaders[shader_key]
-		material.render_priority = materials.size()
+		material.render_priority = first_draw_priority + materials.size()
 		var matrix: Array = row.clip
 		material.set_shader_parameter("original_clip", Projection(
 			CapturedGeometry.vector4(matrix[0]), CapturedGeometry.vector4(matrix[1]),

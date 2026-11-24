@@ -19,6 +19,7 @@ const DRAW := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled, %s, shadows_disabled, blend_%s;
 #define CABINET_%s
+global uniform mat4 act13_camera_delta;
 uniform mat4 original_clip;
 uniform vec4 crop;
 uniform vec2 strip_y;
@@ -39,12 +40,13 @@ varying vec4 cabinet_uv;
 varying vec4 projected_clip;
 varying vec4 original_color;
 void vertex() {
-	vec4 clip = original_clip * vec4(VERTEX, 1.0);
+	vec4 reference_clip = original_clip * vec4(VERTEX, 1.0);
+	vec4 clip = act13_camera_delta * reference_clip;
 	vec2 size = vec2(1280.0, 720.0);
 	vec2 xy = (clip.xy * vec2(1.0, -1.0) * size +
 		clip.ww * (size - 2.0 * crop.xy - crop.zw)) / crop.zw;
 	POSITION = vec4(xy, clip.w - 2.0 * clip.z, clip.w);
-	projected_clip = clip;
+	projected_clip = reference_clip;
 	original_color = COLOR;
 #ifdef CABINET_scan
 	cabinet_uv = vec4(dot(UV, mask_x.xy) + mask_x.z,
@@ -75,12 +77,31 @@ void fragment() {
 var viewport: SubViewport
 var _layers: Array[Dictionary] = []
 var _clip_conversions: Array[Projection] = []
+var _scan_phases := Vector2.INF
 
 func configure(path: String, backdrop: Texture2D, region: Rect2i) -> bool:
+	if backdrop == null or not region.has_area():
+		return false
+	var target := SubViewport.new()
+	target.size = region.size
+	target.own_world_3d = true
+	var camera := Camera3D.new()
+	target.add_child(camera)
+	camera.current = true
+	viewport = target
+	_add_backdrop(backdrop, region)
+	if not attach(path, target, region):
+		target.free()
+		viewport = null
+		return false
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	return true
+
+func attach(path: String, target: SubViewport, region: Rect2i) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("cabinet.json")))
 	if not manifest is Dictionary or manifest.get("schema") != 1 \
 			or not manifest.get("layers") is Array or manifest.layers.size() != 6 \
-			or not manifest.get("textures") is Dictionary or backdrop == null or not region.has_area():
+			or not manifest.get("textures") is Dictionary:
 		return false
 	var textures := {}
 	for name in ["cabinet-mask.dds", "cabinet-stripes.dds"]:
@@ -93,14 +114,7 @@ func configure(path: String, backdrop: Texture2D, region: Rect2i) -> bool:
 			return false
 		textures[name] = texture
 
-	viewport = SubViewport.new()
-	viewport.size = region.size
-	viewport.own_world_3d = true
-	viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	var camera := Camera3D.new()
-	viewport.add_child(camera)
-	camera.current = true
-	_add_backdrop(backdrop, region)
+	var records: Array[Dictionary] = []
 	var shaders := {}
 	for row: Dictionary in manifest.layers:
 		var layer: String = row.layer
@@ -114,7 +128,7 @@ func configure(path: String, backdrop: Texture2D, region: Rect2i) -> bool:
 			shaders[layer] = shader
 		var material := ShaderMaterial.new()
 		material.shader = shaders[layer]
-		material.render_priority = _layers.size()
+		material.render_priority = records.size()
 		var clip := _projection(row.clip)
 		material.set_shader_parameter("original_clip", clip)
 		material.set_shader_parameter("crop", Vector4(region.position.x, region.position.y, region.size.x, region.size.y))
@@ -133,8 +147,26 @@ func configure(path: String, backdrop: Texture2D, region: Rect2i) -> bool:
 			material.set_shader_parameter("tint", Geometry.vector4(row.tint))
 			if layer == "rail":
 				material.set_shader_parameter("brightness", row.brightness)
-		_layers.append({"band": band, "scan": layer == "scan", "world": _projection(row.source_world), "material": material})
-		_add_mesh(_mesh(row), material)
+		records.append({"band": band, "scan": layer == "scan", "world": _projection(row.source_world),
+			"material": material, "mesh": _mesh(row), "uv_transform": row.get("uv_transform", [])})
+	viewport = target
+	_layers = records
+	for record: Dictionary in _layers:
+		_add_mesh(record.mesh, record.material)
+	return true
+
+func set_scan_phases(phases: Vector2) -> bool:
+	if phases == _scan_phases or not phases.is_finite():
+		return false
+	for layer: Dictionary in _layers:
+		if layer.scan:
+			var mask := Geometry.vector4(layer.uv_transform[0])
+			var stripes := Geometry.vector4(layer.uv_transform[3])
+			mask.z = phases.x
+			stripes.z = phases.y
+			layer.material.set_shader_parameter("mask_x", mask)
+			layer.material.set_shader_parameter("stripes_y", stripes)
+	_scan_phases = phases
 	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	return true
 

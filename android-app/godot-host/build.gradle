@@ -64,6 +64,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
         include 'project.godot', 'host_client.gd', 'host_client.tscn',
                 'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd',
                 'act13_mirrors.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
+                'act13_cabinet_calibration.gd', 'act13_board_backing.gd',
                 'act13_live_bloom.gd', 'act13_bloom_pass.gdshader',
                 'act13_composition.gdshader'
         if (calibration.isPresent()) {
@@ -107,9 +108,11 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
             include 'act13-original-geometry.glb', 'geometry-manifest.json',
                     'texture-manifest.json', 'fore_*.dds', 'original-backdrop.png', 'backdrop-manifest.json',
                     'bloom-manifest.json', 'camera-reference.json',
+                    'board-backing.json', 'board-backing.glb',
                     'receivers/receiver-optics.json', 'receivers/receiver-optics.glb',
                     'receivers/receiver_*.dds',
                     'hud/hud-tools.json', 'hud/hud-tools.glb', 'hud/hud_*.dds',
+                    'cabinet/cabinet.json', 'cabinet/cabinet-mask.dds', 'cabinet/cabinet-stripes.dds',
                     'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds'
             into 'assets/act13_capture'
         }

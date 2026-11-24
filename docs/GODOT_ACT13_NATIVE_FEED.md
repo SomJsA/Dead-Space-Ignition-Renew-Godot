@@ -279,3 +279,20 @@ python -B tools/export_act13_camera_reference.py $SceneCapture $PairedNativeDraw
 上述命令生成 `camera-reference.json`，Android 打包沿用 `-PhleigAct13SceneCapture`。Windows OpenGL Compatibility 用真实相机输入验证了棋盘和工具栏像素随姿态变化，以及 schema 2 回到校准姿态。Windows 探针还通过跨视口颜色采样核对了棋盘在工具栏裁切区域内的合成坐标。样本与命令输出归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-reprojection`。
 
 Adreno 610 原厂驱动关闭 Null Xenos 柜体诊断后，37 次操作完成通关和写档。第 5015 步完成出图，再处理第 5016 步退场。SurfaceFlinger 的 4,516 个间隔覆盖 50.30 秒，实显约 89.78 FPS，p99 帧时间 11.20 ms。原版每秒约 60 个逻辑步。25 次方向输入从原版读取到 Godot 光标变化的 p50 为 8 ms，p95 为 11 ms。两次冷启动都读回同一写后存档并请求 `HardwareCrack/Hack_1_5.crack`，关闭时在原版 `XamInputGetState` 的线程停止路径中止。设备已恢复原安装、用户存档和调试属性，进程已退出并熄屏。
+
+## 棋盘线路和道具扫描线
+
+棋盘采用原版的四笔全幅绘制，分别恢复暗色网格、外壳、下沿和 PCB。其网格、索引、UV、分段投影和贴图均来自原版第 545 帧及本地资源包。原版 PCB 线路纹理随棋盘投影移动。当前材质使用原版底色、定向光和高光贴图，环境反射仍使用固定强度。
+
+道具区将原版导轨、遮罩和双纹理扫描线放回工具栏合成视口。Android 的 Null Xenos 以原版着色器身份和索引数识别该笔绘制，从两个寄存器读取遮罩横向相位和扫描线纵向相位，再交给 Godot。旧 GPU 绘制和交换仍由 Null Xenos 跳过。Windows OpenGL Compatibility 的实画测试固定棋盘和相机，仅切换两份原版相位，工具区有 33,141 个像素变化超过两级，区域外未见相同量级的变化。Windows 原版进程接入仍待验收。
+
+```powershell
+# 在已导入原版棋盘和 HUD 的资源包中导出 PCB 与外壳。
+python -B tools/export_act13_board_surface.py $TitleRoot $PairedNativeDraws $WideParityJson $SceneCapture
+# 把已核验的柜体目录放到资源包的 cabinet/，再生成合成范围与绑定。
+python -B tools/export_act13_camera_reference.py $SceneCapture $PairedNativeDraws $WideParityJson "$SceneCapture/cabinet/cabinet.json" $HostedBoardCameraLog
+```
+
+用于 Android Godot 宿主的 RexGlue Null Xenos 构建应用 `patches/rexglue-android-act13-cabinet-phases.patch`。该补丁提供现场相位，原先的柜体寄存器诊断另用于取样。实画样本和内测构建归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-reprojection/tool-scanline`。
+
+合并版在 Adreno 610 原厂驱动上完成 37 步路线、通关写档和正常退出。SurfaceFlinger 的 4,517 个实显间隔覆盖 54.85 秒，实显为 82.35 FPS，p95 为 22.27 ms，p99 为 22.30 ms。原版逻辑为每秒 60.02 步。最终画面在第 5322 步出图，第 5323 步退场。证据和测试 APK 位于 `tool-scanline/combined`。测试结束后恢复了原 APK 和用户存档，测试进程退出，平板熄屏。

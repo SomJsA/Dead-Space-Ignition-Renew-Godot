@@ -89,14 +89,28 @@ def camera_poses(trace):
         yield view @ project @ HALF_PIXEL
 
 
-def hud_region(root, hud, reference, cameras):
+def screen_pixels(xyz, clip_columns, deltas):
+    homogeneous = np.column_stack((xyz, np.ones(len(xyz))))
+    clip = homogeneous @ clip_columns @ deltas
+    require((clip[..., 3] > 0).all() and np.isfinite(clip).all(), 'Geometry left the camera near plane')
+    return ((clip[..., :2] / clip[..., 3, None] * [1, -1] + 1) * [640, 360]).reshape(-1, 2)
+
+
+def padded_rect(pixels, original_rect):
+    # Round outwards and allow one alignment block for unsampled interpolation.
+    x, y, w, h = original_rect
+    minimum = np.maximum(np.floor(np.minimum(pixels.min(0), [x, y]) / 8) * 8 - 8, [0, 0])
+    maximum = np.minimum(np.ceil(np.maximum(pixels.max(0), [x + w, y + h]) / 8) * 8 + 8, [1280, 720])
+    return [int(value) for value in (*minimum, *(maximum - minimum))]
+
+
+def hud_region(root, hud, deltas):
     data = (root / 'hud/hud-tools.glb').read_bytes()
     require(digest(data) == hud['model_sha256'], 'HUD model differs from the receipt')
     json_size = struct.unpack_from('<I', data, 12)[0]
     document = json.loads(data[20:20 + json_size])
     binary = memoryview(data)[28 + json_size:]
     meshes = {mesh['name']: mesh for mesh in document['meshes']}
-    deltas = np.linalg.solve(reference, np.stack(cameras))
     pixels = []
     for draw in hud['draws']:
         accessor_id = meshes[draw['mesh']]['primitives'][0]['attributes']['POSITION']
@@ -105,17 +119,8 @@ def hud_region(root, hud, reference, cameras):
         xyz = np.ndarray((accessor['count'], 3), dtype='<f4', buffer=binary,
                          offset=view.get('byteOffset', 0) + accessor.get('byteOffset', 0),
                          strides=(view.get('byteStride', 12), 4))
-        homogeneous = np.column_stack((xyz, np.ones(len(xyz))))
-        clip = homogeneous @ draw['clip'] @ deltas
-        require((clip[..., 3] > 0).all() and np.isfinite(clip).all(), 'HUD left the camera near plane')
-        positions = (clip[..., :2] / clip[..., 3, None] * [1, -1] + 1) * [640, 360]
-        pixels.append(positions.reshape(-1, 2))
-    pixels = np.concatenate(pixels)
-    # Round outwards and allow one alignment block for unsampled interpolation.
-    x, y, w, h = hud['rect']
-    minimum = np.maximum(np.floor(np.minimum(pixels.min(0), [x, y]) / 8) * 8 - 8, [0, 0])
-    maximum = np.minimum(np.ceil(np.maximum(pixels.max(0), [x + w, y + h]) / 8) * 8 + 8, [1280, 720])
-    return [int(value) for value in (*minimum, *(maximum - minimum))]
+        pixels.append(screen_pixels(xyz, draw['clip'], deltas))
+    return padded_rect(np.concatenate(pixels), hud['rect'])
 
 
 def export(root, paired, parity, cabinet_path, trace):
@@ -139,11 +144,19 @@ def export(root, paired, parity, cabinet_path, trace):
             'The board, HUD and mirror reference cameras differ')
     ordinals, draw_count = wide_draws(capture, geometry, textures)
     cameras = [reference, *camera_poses(trace)]
+    deltas = np.linalg.solve(reference, np.stack(cameras))
+    hud_rect = hud_region(root, hud, deltas)
     receipt = {
         'schema': 1, 'sha256': {file: digest((root / file).read_bytes()) for file in FILES},
         'reference': reference.tolist(), 'wide_draw_ordinals': ordinals,
-        'hud_rect': hud_region(root, hud, reference, cameras),
+        'hud_rect': hud_rect,
     }
+    cabinet_file = root / 'cabinet/cabinet.json'
+    if cabinet_file.is_file():
+        require(read_json(cabinet_file) == cabinet, 'Packaged cabinet differs from the calibration')
+        pixels = [screen_pixels(np.asarray(layer['positions']), layer['clip'], deltas) for layer in cabinet['layers']]
+        receipt['cabinet_rect'] = padded_rect(np.concatenate(pixels), hud['rect'])
+        receipt['sha256']['cabinet/cabinet.json'] = digest(cabinet_file.read_bytes())
     (root / 'camera-reference.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     print(json.dumps({'native_frame': capture.frame, 'source_draws': draw_count, 'wide_draws': len(ordinals),
                       'camera_samples': len(cameras) - 1, 'hud_rect': receipt['hud_rect']}))

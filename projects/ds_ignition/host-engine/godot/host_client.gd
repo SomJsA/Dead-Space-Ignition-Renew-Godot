@@ -7,6 +7,8 @@ const MirrorLayer = preload("res://act13_mirrors.gd")
 const ReceiverLayer = preload("res://act13_receivers.gd")
 const HudTools = preload("res://act13_hud_tools.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
+const Cabinet = preload("res://act13_cabinet_calibration.gd")
+const BoardBacking = preload("res://act13_board_backing.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
 const CAPTURE_PAD_Y := 620.0
@@ -35,6 +37,8 @@ var _capture_dirty := false
 var _mirrors: MirrorLayer
 var _receivers: ReceiverLayer
 var _hud_tools: HudTools
+var _cabinet: Cabinet
+var _cabinet_animated := false
 var _bloom: LiveBloom
 var _mirror_draw: Dictionary
 var _receiver_draw: Dictionary
@@ -217,6 +221,9 @@ func _load_captured_geometry() -> void:
 		printerr("Invalid Act 13 draw capture")
 		return
 	var viewport: SubViewport = _capture.viewport
+	if _capture.region.size == CapturedGeometry.SIZE and FileAccess.file_exists(CAPTURE_ROOT + "board-backing.json"):
+		if not BoardBacking.attach(CAPTURE_ROOT, _capture):
+			printerr("Invalid Act 13 backing capture")
 	var mirror_path := CAPTURE_ROOT.path_join("mirror")
 	if FileAccess.file_exists(mirror_path.path_join("mirror-manifest.json")):
 		var mirror_layer := MirrorLayer.new()
@@ -274,10 +281,22 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	if FileAccess.file_exists(hud_path.path_join("hud-tools.json")):
 		var tools_layer := HudTools.new()
 		var live_region: Rect2i = _camera_reference.get("hud_rect", Rect2i())
+		var cabinet_path := CAPTURE_ROOT.path_join("cabinet")
+		var cabinet_calibrated := (_camera_reference.has("cabinet_rect")
+			and FileAccess.file_exists(cabinet_path.path_join("cabinet.json")))
+		if cabinet_calibrated:
+			live_region = live_region.merge(_camera_reference.cabinet_rect)
 		var live_board: SubViewport = board if live_region.has_area() else null
 		if tools_layer.configure(hud_path, _capture.capture_sha256, backdrop,
-				live_board.get_texture() if live_board != null else null, live_region):
+				live_board.get_texture() if live_board != null else null, live_region, 6 if cabinet_calibrated else 0):
 			_hud_tools = tools_layer
+			if cabinet_calibrated:
+				var cabinet := Cabinet.new()
+				if cabinet.attach(cabinet_path, _hud_tools.viewport, _hud_tools.region):
+					_cabinet = cabinet
+					print("HLEIG_ACT13_TOOL_SCANLINES_READY")
+				else:
+					printerr("Invalid Act 13 cabinet scanline capture")
 			_bloom.attach_hud(_hud_tools.viewport, _hud_tools.region, live_board)
 		else:
 			printerr("Invalid Act 13 tool HUD capture")
@@ -291,6 +310,10 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	var changed := _mirrors != null and _mirrors.update(event)
 	var receivers_changed := _receivers != null and _receivers.update(event)
 	var hud_changed := _hud_tools != null and _hud_tools.update(event)
+	var scan_changed := visible_frame and _cabinet != null and _cabinet.set_scan_phases(_feed.cabinet_scan_phases())
+	if scan_changed and not _cabinet_animated:
+		_cabinet_animated = true
+		print("HLEIG_ACT13_TOOL_SCANLINES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	if hud_changed:
 		_bloom.show_hud(not _hud_tools.counts.is_empty())
 	_capture_dirty = _capture_dirty or changed or receivers_changed
@@ -311,7 +334,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 			_hud_tools.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		_capture_dirty = false
 	if _bloom != null:
-		_bloom.update(_rays.projected, redraw or hud_changed)
+		_bloom.update(_rays.projected, redraw or hud_changed or scan_changed)
 	if not _capture_rendered:
 		_capture_rendered = true
 		RenderingServer.frame_post_draw.connect(_captured_geometry_drawn, CONNECT_ONE_SHOT)

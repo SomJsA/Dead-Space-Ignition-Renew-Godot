@@ -1,11 +1,18 @@
 #include "hleig_host_state.h"
 
+#include <bit>
 #include <cstring>
+#include <limits>
+
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/vector2.hpp>
 
 namespace {
 class HleigAct13Feed final : public godot::RefCounted {
@@ -25,6 +32,13 @@ class HleigAct13Feed final : public godot::RefCounted {
   void detach() {
     hleig_act13_detach(session_);
     session_ = 0;
+#if defined(__ANDROID__)
+    if (null_gpu_) {
+      dlclose(null_gpu_);
+      null_gpu_ = nullptr;
+      read_scan_phases_ = nullptr;
+    }
+#endif
   }
 
   godot::PackedByteArray poll() {
@@ -39,6 +53,25 @@ class HleigAct13Feed final : public godot::RefCounted {
     std::memcpy(payload.ptrw(), &event, event.state.size);
     revision_ = event.state.revision;
     return payload;
+  }
+
+  godot::Vector2 cabinet_scan_phases() {
+#if defined(__ANDROID__)
+    if (session_ && !null_gpu_) {
+      null_gpu_ = dlopen("librexgpu-xenos-null.so", RTLD_NOW | RTLD_NOLOAD);
+      if (null_gpu_) {
+        read_scan_phases_ = reinterpret_cast<uint64_t (*)()>(
+            dlsym(null_gpu_, "hleig_act13_read_cabinet_phases"));
+      }
+    }
+    if (session_ && read_scan_phases_) {
+      const uint64_t packed = read_scan_phases_();
+      return {std::bit_cast<float>(static_cast<uint32_t>(packed)),
+              std::bit_cast<float>(static_cast<uint32_t>(packed >> 32))};
+    }
+#endif
+    const float absent = std::numeric_limits<float>::infinity();
+    return {absent, absent};
   }
 
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
@@ -75,6 +108,7 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("attach"), &HleigAct13Feed::attach);
     ClassDB::bind_method(D_METHOD("detach"), &HleigAct13Feed::detach);
     ClassDB::bind_method(D_METHOD("poll"), &HleigAct13Feed::poll);
+    ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
     ClassDB::bind_method(D_METHOD("publish_calibration_frame", "packet"),
                          &HleigAct13Feed::publish_calibration_frame);
@@ -86,6 +120,10 @@ class HleigAct13Feed final : public godot::RefCounted {
  private:
   uint64_t session_ = 0;
   uint64_t revision_ = 0;
+#if defined(__ANDROID__)
+  void* null_gpu_ = nullptr;
+  uint64_t (*read_scan_phases_)() = nullptr;
+#endif
 };
 
 void InitAct13Extension(godot::ModuleInitializationLevel level) {

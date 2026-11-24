@@ -133,7 +133,14 @@ static func load_camera_reference(root: String) -> Dictionary:
 	var wide_draws := {}
 	for ordinal in draws:
 		wide_draws[int(ordinal)] = true
-	return {"inverse": reference.inverse(), "wide_draws": wide_draws, "hud_rect": hud_rect}
+	var result := {"inverse": reference.inverse(), "wide_draws": wide_draws, "hud_rect": hud_rect}
+	var cabinet_region = data.get("cabinet_rect")
+	if cabinet_region is Array and cabinet_region.size() == 4:
+		var cabinet := Rect2i(cabinet_region[0], cabinet_region[1], cabinet_region[2], cabinet_region[3])
+		if cabinet.has_area() and Rect2i(Vector2i.ZERO, SIZE).encloses(cabinet) \
+				and FileAccess.get_sha256(root.path_join("cabinet/cabinet.json")) == data.sha256.get("cabinet/cabinet.json", ""):
+			result["cabinet_rect"] = cabinet
+	return result
 
 static func build(glb_path: String, manifest_path: String, texture_path: String,
 		wide_draws: Dictionary = {}) -> Dictionary:
