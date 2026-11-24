@@ -62,7 +62,8 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     into(godotStage)
     from(projectFiles) {
         include 'project.godot', 'host_client.gd', 'host_client.tscn',
-                'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd'
+                'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd',
+                'act13_mirrors.gd'
         if (calibration.isPresent()) {
             include 'act13_feed_replay.gd', 'act13_mobile_calibration.gd',
                     'act13_mobile_calibration.tscn'
@@ -102,7 +103,8 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     if (sceneCapture.isPresent()) {
         from({ file(sceneCapture.get()) }) {
             include 'act13-original-geometry.glb', 'geometry-manifest.json',
-                    'texture-manifest.json', 'fore_*.dds'
+                    'texture-manifest.json', 'fore_*.dds',
+                    'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds'
             into 'assets/act13_capture'
         }
     }

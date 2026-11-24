@@ -10,9 +10,11 @@ uniform mat4 original_clip;
 uniform vec4 original_scissor;
 uniform sampler2D original_base : repeat_enable, filter_linear;
 uniform bool sample_base = false;
+uniform bool apply_model_matrix = false;
 varying vec4 projected_clip;
 void vertex() {
-	vec4 clip = original_clip * vec4(VERTEX, 1.0);
+	vec4 point = vec4(VERTEX, 1.0);
+	vec4 clip = original_clip * (apply_model_matrix ? MODEL_MATRIX * point : point);
 	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
 	projected_clip = clip;
 }
@@ -53,16 +55,7 @@ static func load_base_bindings(path: String, geometry: Dictionary) -> Dictionary
 		bindings[id] = resources[binding.texture]
 	return bindings
 
-static func build(glb_path: String, manifest_path: String, texture_path: String) -> Dictionary:
-	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
-	if not manifest is Dictionary or FileAccess.get_sha256(glb_path) != manifest.mesh_library_sha256:
-		printerr("Geometry manifest does not match GLB")
-		return {}
-	var bindings := {}
-	if not texture_path.is_empty():
-		bindings = load_base_bindings(texture_path, manifest)
-		if bindings.is_empty():
-			return {}
+static func import_meshes(glb_path: String) -> Dictionary:
 	var state := GLTFState.new()
 	var document := GLTFDocument.new()
 	if document.append_from_file(glb_path, state) != OK:
@@ -74,6 +67,28 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 	for node: MeshInstance3D in library.find_children("*", "MeshInstance3D", true, false):
 		meshes[String(node.name)] = node.mesh
 	library.free()
+	return meshes
+
+static func import_base_texture(path: String) -> ImageTexture:
+	var image := Image.new()
+	if (image.load_dds_from_buffer(FileAccess.get_file_as_bytes(path)) != OK
+			or (image.is_compressed() and image.decompress() != OK)):
+		return null
+	return ImageTexture.create_from_image(image)
+
+static func build(glb_path: String, manifest_path: String, texture_path: String) -> Dictionary:
+	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
+	if not manifest is Dictionary or FileAccess.get_sha256(glb_path) != manifest.mesh_library_sha256:
+		printerr("Geometry manifest does not match GLB")
+		return {}
+	var bindings := {}
+	if not texture_path.is_empty():
+		bindings = load_base_bindings(texture_path, manifest)
+		if bindings.is_empty():
+			return {}
+	var meshes := import_meshes(glb_path)
+	if meshes.is_empty():
+		return {}
 	var shader := Shader.new()
 	shader.code = CAPTURE_SHADER
 	var viewport := SubViewport.new()
@@ -121,12 +136,11 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 		if bindings.has(id):
 			var dds: String = bindings[id]
 			if not textures.has(dds):
-				var image := Image.new()
-				if (image.load_dds_from_buffer(FileAccess.get_file_as_bytes(dds)) != OK
-						or (image.is_compressed() and image.decompress() != OK)):
+				var texture := import_base_texture(dds)
+				if texture == null:
 					viewport.free()
 					return {}
-				textures[dds] = ImageTexture.create_from_image(image)
+				textures[dds] = texture
 			material.set_shader_parameter("original_base", textures[dds])
 		instance.material_override = material
 		materials.append(material)

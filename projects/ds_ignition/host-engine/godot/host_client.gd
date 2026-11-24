@@ -3,6 +3,7 @@ extends Node
 const StateFeed = preload("res://act13_state_feed.gd")
 const RayLayer = preload("res://act13_world_rays.gd")
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
+const MirrorLayer = preload("res://act13_mirrors.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
 const CAPTURE_PAD_Y := 620.0
@@ -21,6 +22,9 @@ var _ray_draw: Dictionary
 var _capture: Dictionary
 var _capture_layer: TextureRect
 var _capture_rendered := false
+var _capture_dirty := false
+var _mirrors: MirrorLayer
+var _mirror_draw: Dictionary
 var _diagnostic_cells := PackedByteArray()
 @onready var _pad_home_y: float = $Pad.position.y
 
@@ -70,7 +74,7 @@ func _process(delta: float) -> void:
 	if _rays != null:
 		_present_rays(event)
 	if _capture_layer != null:
-		_present_captured_geometry(event.phase == StateFeed.FRAME)
+		_present_captured_geometry(event)
 		_trace_original_board(event)
 	match event.phase:
 		StateFeed.WAITING:
@@ -151,6 +155,13 @@ func _load_captured_geometry() -> void:
 		return
 	var viewport: SubViewport = _capture.viewport
 	add_child(viewport)
+	var mirror_path := CAPTURE_ROOT.path_join("mirror")
+	if FileAccess.file_exists(mirror_path.path_join("mirror-manifest.json")):
+		var mirror_layer := MirrorLayer.new()
+		if _capture.region.size == CapturedGeometry.SIZE and mirror_layer.configure(mirror_path, viewport):
+			_mirrors = mirror_layer
+		else:
+			printerr("Invalid Act 13 mirror calibration")
 	for material: ShaderMaterial in _capture.materials:
 		material.set_shader_parameter("sample_base", true)
 	var atlas := AtlasTexture.new()
@@ -165,14 +176,32 @@ func _load_captured_geometry() -> void:
 	add_child(_capture_layer)
 	move_child(_capture_layer, 0)
 
-func _present_captured_geometry(visible_frame: bool) -> void:
+func _present_captured_geometry(event: Dictionary) -> void:
+	var visible_frame: bool = event.phase == StateFeed.FRAME
+	var changed := _mirrors != null and _mirrors.update(event)
+	_capture_dirty = _capture_dirty or changed
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y
-	if visible_frame and not _capture_rendered:
-		_capture_rendered = true
+	if not visible_frame:
+		_mirror_draw.clear()
+		return
+	if not _capture_rendered or _capture_dirty:
 		_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		_capture_dirty = false
+	if not _capture_rendered:
+		_capture_rendered = true
 		RenderingServer.frame_post_draw.connect(_captured_geometry_drawn, CONNECT_ONE_SHOT)
+	if changed:
+		_mirror_draw = {"session": event.session, "generation": event.generation, "update": event.epoch,
+			"poses": _mirrors.poses}
+		if not RenderingServer.frame_post_draw.is_connected(_mirror_frame_drawn):
+			RenderingServer.frame_post_draw.connect(_mirror_frame_drawn, CONNECT_ONE_SHOT)
+
+func _mirror_frame_drawn() -> void:
+	if not _mirror_draw.is_empty():
+		print("HLEIG_ACT13_MIRRORS_DRAWN " + JSON.stringify(_mirror_draw))
+		_mirror_draw.clear()
 
 func _captured_geometry_drawn() -> void:
 	_capture.viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED

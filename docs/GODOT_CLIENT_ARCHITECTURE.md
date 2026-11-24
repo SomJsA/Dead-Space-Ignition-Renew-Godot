@@ -1,6 +1,6 @@
 # Godot 客户端
 
-原版画质基线保存在旧仓库的 `legacy-stock-20261124` 标签，提交 `c6e8c9479378f9d345ca94f58449cf5aa9f682e1`。这个仓库从切分时的客户端源代码起步。Android 和 Windows 的旧启动路径供迁移期间对照。
+原版画质基线封存在本地 `HLEIG-Xbox360` 仓库的 `legacy-stock-20261124` 标签及 `codex/legacy-stock-20261124` 分支，提交 `c6e8c9479378f9d345ca94f58449cf5aa9f682e1`。该版本使用原版渲染路径，关闭实验性替代画质，未接入 Godot。后续客户端迁移提交进入独立本地仓库 `HLEIG-Godot` 的 `codex/godot-client`，对应同名私有远程。Android 和 Windows 的旧启动路径供迁移期间对照。 [Godot 客户端远程仓库](https://github.com/SomJsA/HLEIG-Godot)
 
 Godot 负责启动、菜单、触控和手柄界面、渲染、字幕、音频、剧情调度与联机大厅。Android 的固定剧情优先交给系统播放器解码，由客户端对接开始、跳过、字幕、结束回调与原版剧情交接。
 
@@ -19,3 +19,5 @@ Windows Godot 已加载新的 GDExtension 并通过原生库复验上述 148 次
 独立的 Android Godot 宿主已在原厂 Adreno 610 驱动上复验 148 次双光路记录的读回和绘制，校准包和原版应用各自保留应用 ID。
 
 同进程宿主已在该平板用旧存档进入 Act 13，实测了原版逻辑更新率和输入回传，并完成了原版通关、持久化和冷启动续玩。完整棋盘的画面接管和实显帧时间仍待验收。 [同进程运行时](GODOT_HOSTED_ORIGINAL_RUNTIME.md)
+
+Android 上的 Godot 宿主已通过系统播放器播放导入的 MP4，并按播放器时间轴显示 SRT。Act 13 续玩路线复验了剧情 `Comic1_3` 和教程 `HCManual1` 的字幕、跳过和原版交接。后续应由 Godot 菜单承接开始、续玩和剧情交互。Windows 的宿主玩法接入、正式菜单、音频和联机界面仍在迁移范围内。 [Android 播放及接续证据](GODOT_HOSTED_ORIGINAL_RUNTIME.md)

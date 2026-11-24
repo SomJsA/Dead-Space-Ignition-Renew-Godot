@@ -116,3 +116,15 @@ Adreno 610 真机复跑了已有的 37 个输入。Godot 收到 `(7,4)` 的镜�
 本地 `HardwareCrackSet.zif` 列出了中性、红色和绿色镜片的网格节点。用空格帧排除已有绘制后，45° 和 135° 两帧找到五条共同随镜片转动的原版网格流。五条网格在上下两段的顶点、索引和纹理描述符均通过对应核验。它们绕原版世界 Z 轴共用旋转中心。用 45° 的网格和该旋转中心预测 135° 的原版顶点投影，最大差值低于 0.00007 像素。两种姿态导出的网格库 SHA-256 一致，Windows Godot 已加载并校验库中 86 条原版网格流。
 
 本机目录 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-mirror-capture` 保留诊断构建、真机日志、原版资源索引与本地导入文件。`physical-mirror-third/mirror-capture-verification.json` 记录逐帧验证，`mirror-motion-verification.json` 记录旋转和中心拟合，`mirror-import-bindings.json` 记录网格与纹理对应。设备已恢复原 APK、六份存档和调试属性，并确认熄屏。其他格的位移校准和 Godot 实时呈现仍待验证。
+
+## 原版镜片的实时绘制
+
+`tools/export_act13_host_mirror.py` 从本机原版数据、上述三帧的核验目录、同源相机和已确认的基础贴图目录导出 `mirror/`。将它放入 `hleigAct13SceneCapture` 指向的双段导入目录。导出核对 33 个原版阻挡格的位移，得到世界格距 `(5.545887, -5.545884)`。五条网格流共用同一个相机，45° 和 135° 两个姿态在两段内的顶点投影与原版记录相差不到 0.00007 源像素。该差值衡量顶点投影。
+
+Godot 将五种网格与两张原版基础贴图绑定到五个实例批次。每个玩家 0 镜片的格坐标和当前角来自原版同一逻辑步，镜片姿态变化时刷新棋盘视口。Windows 图形验证确认放置、旋转和退役后清除。Adreno 610 的三张稳定帧与 Windows 用相同姿态得到的 Godot 合成画面对齐后，镜片变化区域至少 99.96% 的抽样像素在每通道 5 个色阶内，p95 差 1 个色阶。
+
+Adreno 610 真机的 37 个原版输入中，118 次 Godot 镜片绘制回执逐条匹配原版逻辑步与姿态。同场最多 8 个镜片，格 `(7,4)` 从 45° 连续旋到 135°，显示了 27 个中间姿态。SurfaceFlinger 的 4,514 个相邻实显间隔覆盖 50.28 秒，约 89.78 FPS，p99 为 11.18 ms。旋转期间相邻逻辑步的 100 个 Godot 绘制回执间隔 p99 为 23 ms。原版逻辑约每秒 60 步。原版 Vulkan 模块未进入该宿主包。
+
+两组接收器由原版激活，原版完成 Act 13 并提交 2,048 字节存档，独立冷启动读回同一存档并续到 `Hack_1_5.crack`。本机回执、脚本和图像在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-dynamic-mirror`，见 `mirror-presentation-verification.json`、`godot-act13-save-and-cold-verification.json` 和 `device-restoration.json`。已恢复设备上的宿主 APK 和存档，确认熄屏。原版完整材质、辉光、接收器外观、HUD 和结算画面仍待接入，这些性能数据对应当前实装的棋盘负载。
+
+同一代码用 `:godot-host:assembleDebug` 重新构建后，真机复跑也确认了 37 个输入和 111 次匹配原版逻辑步的镜片姿态。三张稳定画面的镜片像素对比结果相同。SurfaceFlinger 记录 4,506 个实显间隔，实显约 89.78 FPS，p99 为 11.18 ms。旋转中相邻逻辑步的绘制回执 p99 为 33.14 ms。Gradle 构建的单独测试回执存放在上述目录的 `gradle-physical`。
