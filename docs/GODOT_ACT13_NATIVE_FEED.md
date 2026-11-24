@@ -225,3 +225,13 @@ python -B tools/export_act13_hud_tools.py $TitleRoot $BoardGeometryManifest $Hud
 ```
 
 重建的七个文件和真机包使用的导入文件逐字节相同。原版采样、桌面像素对照与生成清单位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-hud`，真机出图、存档和恢复回执位于其 `hosted-hud-r1` 目录下的 `hud-route-verification.json`、`godot-act13-save-and-cold-verification.json` 和 `device-restoration.json`。
+
+## 三格道具图像和阴影
+
+原厂 Adreno 610 的原版第 546、598、660、693 帧确认了三格道具、槽位阴影及跨分段裁剪，共 11 笔。三个看似立体的道具来自各自的原版 BC3 贴图。Godot 用原版四边形、完整 mip 链和源 Alpha 混合绘出这批图像，并使用原版法线、方向光、点光、亮度和透明度。工具栏区域为 174 × 390，随库存变化重绘。旧版 17 笔清单仍可读取。
+
+Windows 逐一使用四份原版采样的同帧相机姿态做像素校准。逐像素取 RGB 最大绝对差后，镜片区域平均差从 54.1 至 58.2 降到 34.7 至 38.5。整块工具栏平均差从 54.8 至 57.1 降到 52.4 至 54.6。四份原版采样中道具模型矩阵一致，同帧可以用一套共同相机矩阵解释八笔上段绘制，投影范围随原版相机最多移动 18 像素。当前真机绘制仍使用第 546 帧的相机姿态。背景遮蔽、扫描线动画和侧边辉光已定位到原版绘制，仍需接入原版相机和动画状态后复验。
+
+Android 真机加载了 28 笔工具栏绘制和 10 张原版图集，使用原版 Null Xenos 跑完 37 次输入。4,519 个 SurfaceFlinger 实显间隔覆盖 50.33 秒，实显约 89.78 FPS，p99 为 11.18 ms，原版逻辑约每秒 60 步。两个接收器已亮的第 4926 步完成出图，再处理第 4927 步退场。原版完成 2,048 字节写入并发布存档，独立冷启动读回同一份存档并再次选择 `HardwareCrack/Hack_1_5.crack`。测试后恢复了 APK 和用户存档，确认平板熄屏及游戏进程已退出。
+
+在工具栏诊断补丁之后应用 `patches/rexglue-android-act13-hud-optics.patch`。扩展采样使用 `tools/decode_act13_hud_draws.py` 的 `--optics` 选项，再用现有导出命令重建 28 笔工具栏。原版采样、像素对照 `same-camera-pixel-verification.json`、相机拟合和扫描线参数样本归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-hud-optics`。真机帧时间、存档及设备恢复回执位于其 `hosted-optics` 目录。

@@ -1,0 +1,45 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4452,10 +4452,16 @@
+       primitive_processing_result.host_index_format == xenos::IndexFormat::kInt16 &&
+       primitive_processing_result.host_shader_index_endian == xenos::Endian::k8in16 &&
+       prim_type == xenos::PrimitiveType::kTriangleList) {
+-    const u32 hud = vertex_shader->GetUcodeDataHash() == 0x090437658DDE7F91ull;
++    const u64 vertex_hash = vertex_shader->GetUcodeDataHash();
++    const u32 hud = vertex_hash == 0x090437658DDE7F91ull;
+     const u64 pixel = pixel_shader->GetUcodeDataHash();
+-    if (hud && (pixel == 0x485F10AE3F050514ull || pixel == 0xD0B64BF6E55C9CDEull ||
+-                pixel == 0xDA0D1321EB8A6776ull)) {
++    const bool hud_optics = vertex_hash == 0x381F201BA0D29976ull ||
++                            vertex_hash == 0x6445E968E1716F8Cull ||
++                            vertex_hash == 0x9A67C55A42E9936Dull ||
++                            vertex_hash == 0xDCCEB8B01F337CF1ull;
++    if (hud_optics || (hud && (pixel == 0x485F10AE3F050514ull ||
++                               pixel == 0xD0B64BF6E55C9CDEull ||
++                               pixel == 0xDA0D1321EB8A6776ull))) {
+       char requested[PROP_VALUE_MAX]{};
+       __system_property_get("debug.hleig.hwc_composition_capture", requested);
+       const auto frame = GetCurrentFrame();
+@@ -4473,9 +4479,10 @@
+           VkRect2D bounds{};
+           const bool projected = TryCullBoardScissorDraw(
+               *vertex_shader, viewport_info, primitive_processing_result, nullptr, &bounds);
+-          if (count < 192 && projected && bounds.extent.width && bounds.extent.height &&
+-              bounds.extent.width <= 220 && bounds.offset.x < 415 &&
+-              bounds.offset.x + static_cast<int>(bounds.extent.width) > 105 && GatherBoardLayerStateKey(*vertex_shader, *pixel_shader,
++          const bool intersects_hud = projected && bounds.extent.width && bounds.extent.height &&
++              bounds.offset.x < 415 && bounds.offset.x + static_cast<int>(bounds.extent.width) > 75;
++          if (count < 192 && (intersects_hud || (hud_optics && !projected)) &&
++              GatherBoardLayerStateKey(*vertex_shader, *pixel_shader,
+                 primitive_processing_result, used_texture_mask, state, ranges) &&
+               state.size() + u64(ranges.vertex_bytes) + ranges.index_bytes <= 131020 &&
+               CheckBoardLayerGeometry(ranges, state, nullptr)) {
+@@ -4507,7 +4514,7 @@
+                 std::bit_cast<u32>(dynamic_viewport_.width), std::bit_cast<u32>(dynamic_viewport_.height),
+                 std::bit_cast<u32>(dynamic_viewport_.minDepth), std::bit_cast<u32>(dynamic_viewport_.maxDepth)};
+             const auto file = board_composition_.directory /
+-                std::format("hwc-hud-{}-{}-{}.bin", getpid(), request, frame);
++                std::format("hwc-hud-optics-{}-{}-{}.bin", getpid(), request, frame);
+             std::ofstream stream(file, std::ios::binary | std::ios::app);
+             stream.write(reinterpret_cast<const char*>(header), sizeof(header));
+             stream.write(reinterpret_cast<const char*>(state.data()), state.size());

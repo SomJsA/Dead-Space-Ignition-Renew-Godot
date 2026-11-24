@@ -14,7 +14,9 @@ from verify_act13_paired_draw_inputs import require
 
 PANEL_SHADER = 'D0B64BF6E55C9CDE'
 DIGIT_SHADER = 'DA0D1321EB8A6776'
+OPTIC_SHADERS = {'5BEE918AB66777E5', '8F600025B4827DE9', 'C3585DBFC394B605'}
 DIGIT_BASE = (0x221d0, 0x22dd0, 0x239d0)
+BLEND_MODES = {0x07060706: 'mix', 0x01060106: 'add'}
 
 
 def partition(rows):
@@ -26,12 +28,20 @@ def panel_states(rows):
             for row in rows if row['shader'] == PANEL_SHADER]
 
 
+def optic_states(rows):
+    return [
+        (row['band'], row['mesh'], row['shader'], row['texture'], row['blend'], row['depth'], row['normal_bits'],
+         {key: value for key, value in row['material'].items() if key != '10'})
+        for row in rows if row['shader'] in OPTIC_SHADERS
+    ]
+
+
 def fetch_texture(pack, metadata, row):
     fetch = row['fetch']
     first, gpu_base, size, sampler, levels, gpu_mips = fetch
     width = (size & 8191) + 1
     height = ((size >> 13) & 8191) + 1
-    require(width == height and width in (256, 512) and first == {256: 0x82000002, 512: 0x84000002}[width]
+    require(width == height and width in (128, 256, 512) and first == {128: 0x81000002, 256: 0x82000002, 512: 0x84000002}[width]
             and gpu_base & 0xfff == 0x54 and sampler == 0x00a80d10 and gpu_mips & 0xfff == 0xa00,
             'Expected the observed square tiled BC3 atlas, with repeat and trilinear sampling')
     max_level = width.bit_length() - 1
@@ -59,8 +69,9 @@ def original_geometry(row, pack):
     start = row['mesh']
     vertices = pack[start:start + row['vertex_bytes']]
     indices = bytes.fromhex(row['indices'])
+    index_start = start - (24 if start == 0x41FA0 else 16)
     require(digest(vertices) == row['vertex_sha256'] and digest(indices) == row['index_sha256']
-            and pack[start - 16:start - 16 + len(indices)] == indices, 'HUD mesh differs from the original FORE allocation')
+            and pack[index_start:index_start + len(indices)] == indices, 'HUD mesh differs from the original FORE allocation')
     return vertices, indices
 
 
@@ -90,6 +101,26 @@ def digit_offsets(row, pack, vertices, indices):
     return offsets
 
 
+def optics_lighting(row):
+    constants = row['material']
+    require(constants['4'][2:] == [0, 0], 'Original tool optics use an unsupported fog term')
+    packed = row['normal_bits']
+    signed = lambda word: (word & 511) - (word & 512)
+    normal = np.array([signed(packed >> shift) for shift in (0, 10, 20)], dtype=np.float64)
+    require(np.linalg.norm(normal) > 0, 'Original tool optic has a zero normal')
+    normal /= np.linalg.norm(normal)
+    color = np.array(constants['20'][:3], dtype=np.float64)
+    for direction, tint in zip(('56', '57', '58'), ('64', '65', '66')):
+        color += np.clip(np.dot(normal, constants[direction][:3]) * np.asarray(constants[tint][:3]), 0, 1)
+    color += constants.get('0', [0, 0])[1]
+    points = []
+    for position, tint, falloff in [('72', '80', '88'), ('73', '81', '89')]:
+        scale = constants[falloff]
+        points.append({'position': constants[position][:3], 'scale': scale[:3],
+                       'color': [component * scale[3] for component in constants[tint][:3]]})
+    return {'normal': normal.tolist(), 'ambient': color.tolist(), 'points': points}
+
+
 def export(title, geometry, states, output):
     title, output = title.resolve(strict=True), output.resolve()
     require(not output.exists() and not output.is_relative_to(title), 'Use a fresh folder outside the original title')
@@ -110,14 +141,25 @@ def export(title, geometry, states, output):
     static_panels = panel_states(rows)
     require(len(static_panels) == 14 and all(panel_states(pose['rows']) == static_panels for pose in receipts.values()),
             'Panel geometry, material or draw order changed during the original inventory route')
+    optics = optic_states(initial['rows'])
+    if optics:
+        require(len(optics) == 11 and len({row[:2] for row in optics}) == 11
+                and all(optic_states(pose['rows']) == optics for pose in receipts.values()),
+                'Original tool optic bindings do not agree across inventory samples')
+        rows = [row for row in initial['rows'] if row['shader'] in OPTIC_SHADERS | {PANEL_SHADER, DIGIT_SHADER}]
     meshes, records, textures, payloads = [], [], {}, {}
     bounds = [1280, 720, 0, 0]
     for row in rows:
         material = row['material']
         digit = row['shader'] == DIGIT_SHADER
-        require(material['0'][1] == 1 and material['4'][2:] == [0, 0]
-                and row['blend'] == (0x07060706 if digit else 0x01060106)
-                and row['depth'] == 0x708763, 'Original HUD shader varies from the supported blend or depth modes')
+        optic = row['shader'] in OPTIC_SHADERS
+        if optic:
+            require(row['blend'] == 0x07060706 and row['depth'] == 0x708763,
+                    'Original tool optic blend or depth mode is unsupported')
+        else:
+            require(material['0'][1] == 1 and material['4'][2:] == [0, 0]
+                    and row['blend'] == (0x07060706 if digit else 0x01060106)
+                    and row['depth'] == 0x708763, 'Original HUD shader varies from the supported blend or depth modes')
         key = row['texture']
         if key not in textures:
             image, hashes = fetch_texture(pack, metadata, row)
@@ -130,8 +172,10 @@ def export(title, geometry, states, output):
         meshes.append(({'mesh': name, 'bounds_xyz': [positions.min(axis=0).tolist(), positions.max(axis=0).tolist()]},
                        positions, triangles, uv_stream(vertices)))
         record = {'mesh': name, 'texture': textures[key]['file'], 'band': row['band'],
-                  'mode': 'mix' if digit else 'add', 'clip': row['clip'],
-                  'opacity': 1.0 if digit else material['176'][0]}
+                  'mode': BLEND_MODES[row['blend']], 'clip': row['clip'],
+                  'opacity': material.get('176', [1.0])[0]}
+        if optic:
+            record['lighting'] = optics_lighting(row)
         if digit:
             record.update(slot=row['tool'], offsets=digit_offsets(row, pack, vertices, indices))
         records.append(record)
@@ -146,7 +190,7 @@ def export(title, geometry, states, output):
         (output / name).write_bytes(data)
     (output / 'hud-tools.glb').write_bytes(model)
     (output / 'hud-tools.json').write_text(json.dumps({
-        'schema': 1, 'board_capture_sha256': board['capture_sha256'], 'native_frame': initial['frame'],
+        'schema': 2 if optics else 1, 'board_capture_sha256': board['capture_sha256'], 'native_frame': initial['frame'],
         'native_draw_sha256': initial['source_sha256'], 'model_sha256': digest(model),
         'rect': [bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]],
         'textures': list(textures.values()), 'draws': records,

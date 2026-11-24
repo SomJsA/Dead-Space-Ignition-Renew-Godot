@@ -131,9 +131,9 @@ def original_clip_matrix(payload, xyz, indices, projected, scissor):
     return matrix.tolist(), error
 
 
-def paired_clip_matrix(draw, xyz, indices, output_y):
+def paired_projection(draw, xyz, indices, output_y):
     cursor = vertex_constants_offset(draw.payload)
-    if cursor is None or cursor > len(draw.payload) - 64 or draw.projected is None:
+    if cursor is None or cursor > len(draw.payload) - 64:
         return None
     matrix = np.frombuffer(draw.payload, dtype='<f4', count=16, offset=cursor).reshape(4, 4)
     positions = xyz[np.unique(indices)]
@@ -150,10 +150,6 @@ def paired_clip_matrix(draw, xyz, indices, output_y):
     scissor_end = scissor_start + draw.scissor[2:4]
     minimum = np.clip(np.floor(xy.min(axis=0) - ORIGINAL_GUARD_PIXELS), scissor_start, scissor_end)
     maximum = np.clip(np.ceil(xy.max(axis=0) + ORIGINAL_GUARD_PIXELS), scissor_start, scissor_end)
-    left, top, width, height = draw.projected
-    if not np.array_equal(minimum, [left, top]) or not np.array_equal(maximum, [left + width, top + height]):
-        return None
-
     # Compose Vulkan's window-space transform into Godot's full-size clip coordinates.
     # Rebase after guarding in strip space so the overlap is clipped at the original seam.
     framebuffer_scale = viewport_size / OUTPUT_SIZE
@@ -161,7 +157,16 @@ def paired_clip_matrix(draw, xyz, indices, output_y):
     normalized = matrix.copy()
     normalized[:, :2] = (matrix[:, :2] * (scale * framebuffer_scale)
                         + matrix[:, 3, None] * (offset * framebuffer_scale + framebuffer_offset)) * [1, -1]
-    return normalized.tolist(), 0.0
+    return normalized.tolist(), (*map(int, minimum), *map(int, maximum - minimum))
+
+
+def paired_clip_matrix(draw, xyz, indices, output_y):
+    if draw.projected is None:
+        return None
+    projection = paired_projection(draw, xyz, indices, output_y)
+    if projection is None or projection[1] != draw.projected:
+        return None
+    return projection[0], 0.0
 
 
 def retired_draws(evidence, loader, capture_index=0, paired_parity=None):
