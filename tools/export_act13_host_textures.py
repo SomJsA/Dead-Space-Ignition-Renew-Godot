@@ -9,7 +9,7 @@ import struct
 
 import numpy as np
 
-from export_act13_host_geometry import VERTEX_STRIDES, digest, split_geometry, texture_state
+from export_act13_host_geometry import VERTEX_STRIDES, digest, retired_draws, split_geometry, texture_state
 from fore_asset_probe import decode_file
 from xenos_block_export import _column, _row
 
@@ -85,7 +85,7 @@ def dds_bytes(fourcc, width, height, blocks):
         0x1000, 0, 0, 0, 0) + blocks
 
 
-def export(title_root, evidence, output, loader, capture_index):
+def export(title_root, evidence, output, loader, capture_index, *, paired_parity=None):
     title_root = title_root.resolve(strict=True)
     output = output.resolve()
     if output.is_relative_to(title_root) or output.exists():
@@ -96,14 +96,13 @@ def export(title_root, evidence, output, loader, capture_index):
     if not metadata.startswith(b'FORE'):
         raise ValueError('Expected an original Xbox FORE manifest')
     source = decode_file(pack, 'xbox')
-    capture = loader['load'](evidence / 'prefix-capture-report.json')['captures'][capture_index]
-    draws = loader['load_draws'](evidence, capture)
-    base, anchors, anchor_draws = locate_pack(source, draws)
+    receipt, draws = retired_draws(evidence, loader, capture_index, paired_parity)
+    base, anchors, anchor_draws = locate_pack(source, (draw for _, _, draw in draws))
     textures = {}
     exported = {}
     bindings = []
     coverage = Counter()
-    for draw in draws:
+    for strip, _, draw in draws:
         state = texture_state(draw.payload)
         if state is None:
             coverage['missing_texture_state_draws'] += 1
@@ -115,7 +114,7 @@ def export(title_root, evidence, output, loader, capture_index):
             fmt = second & 63
             width, height = (size & 8191) + 1, ((size >> 13) & 8191) + 1
             pitch = ((first >> 22) & 511) * 32
-            row = {'draw_ordinal': draw.ordinal, 'slot': slot, 'fetch': fetch}
+            row = {'draw_ordinal': draw.ordinal, 'strip': strip, 'slot': slot, 'fetch': fetch}
             bindings.append(row)
             if not 0 <= offset < len(source):
                 status = 'outside_pack'
@@ -157,14 +156,13 @@ def export(title_root, evidence, output, loader, capture_index):
     output.mkdir(parents=True)
     for name, data in exported.items():
         (output / name).write_bytes(data)
-    receipt = {
+    receipt.update({
         'scope': 'Local original texture base levels and retired draw bindings',
         'pack_sha256': digest(pack.read_bytes()), 'metadata_sha256': digest(metadata_pack.read_bytes()),
-        'pid': capture['pid'], 'frame': capture['frame'], 'submission': capture['submission'],
         'pack_guest_base': base, 'unique_vertex_anchors': anchors, 'anchor_draws': anchor_draws,
         'coverage': coverage, 'textures': [row for row in textures.values() if row is not None],
         'bindings': bindings,
-    }
+    })
     (output / 'texture-manifest.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     return receipt
 
@@ -175,8 +173,12 @@ if __name__ == '__main__':
     parser.add_argument('evidence', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--capture-index', type=int, choices=(0, 1), default=0)
+    parser.add_argument('--paired-parity', type=Path,
+                        help='Use an HPD1 evidence file and its same-frame original pixel report')
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     verifier = root / 'out/performance-reset-20261121/android-board-segment2-tile-inputs-v2/verify-tile-coverage.py'
-    result = export(args.title_root, args.evidence, args.output, runpy.run_path(str(verifier)), args.capture_index)
+    loader = None if args.paired_parity else runpy.run_path(str(verifier))
+    result = export(args.title_root, args.evidence, args.output, loader, args.capture_index,
+                    paired_parity=args.paired_parity)
     print(json.dumps({k: v for k, v in result.items() if k not in ('textures', 'bindings')}, indent=2))

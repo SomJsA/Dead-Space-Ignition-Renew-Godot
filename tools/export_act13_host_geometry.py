@@ -16,6 +16,7 @@ import struct
 import numpy as np
 
 from fore_asset_probe import decode_file
+from verify_act13_paired_draw_inputs import read_capture, verify_parity
 
 
 VERTEX_STRIDES = {
@@ -30,6 +31,11 @@ INDEX_CONTRACT = struct.Struct('<3I')
 GLB_HEADER = struct.Struct('<4sII')
 GLB_CHUNK = struct.Struct('<I4s')
 BASE_UV_SHADER = 0x0098C512876ECECD
+OUTPUT_SIZE = (1280, 720)
+# HPD1 contains two Vulkan handles followed by the std140 translator system constants.
+NDC_SCALE_OFFSET = 16 + 144
+NDC_OFFSET_OFFSET = 16 + 160
+ORIGINAL_GUARD_PIXELS = 2
 
 
 def digest(data):
@@ -60,6 +66,7 @@ def split_geometry(payload, stride):
     return matches[0] if len(matches) == 1 else None
 
 def texture_state(payload):
+    payload = bytes(payload)
     marker = b' complete=1 generations='
     start = payload.find(marker)
     if start < 4 or payload.find(marker, start + len(marker)) >= 0:
@@ -122,6 +129,56 @@ def original_clip_matrix(payload, xyz, indices, projected, scissor):
     if error > 3.1:
         return None
     return matrix.tolist(), error
+
+
+def paired_clip_matrix(draw, xyz, indices, output_y):
+    cursor = vertex_constants_offset(draw.payload)
+    if cursor is None or cursor > len(draw.payload) - 64 or draw.projected is None:
+        return None
+    matrix = np.frombuffer(draw.payload, dtype='<f4', count=16, offset=cursor).reshape(4, 4)
+    positions = xyz[np.unique(indices)]
+    clip = np.column_stack((positions, np.ones(len(positions), dtype=np.float32))) @ matrix
+    if not np.isfinite(clip).all() or (clip[:, 3] <= 0.01).any():
+        return None
+    scale = np.array(struct.unpack_from('<2f', draw.payload, NDC_SCALE_OFFSET))
+    offset = np.array(struct.unpack_from('<2f', draw.payload, NDC_OFFSET_OFFSET))
+    viewport_origin, viewport_size = np.asarray(draw.viewport[:2]), np.asarray(draw.viewport[2:4])
+    xy = viewport_origin + ((clip[:, :2] / clip[:, 3, None] * scale + offset) * .5 + .5) * viewport_size
+    if not np.isfinite(xy).all():
+        return None
+    scissor_start = np.asarray(draw.scissor[:2])
+    scissor_end = scissor_start + draw.scissor[2:4]
+    minimum = np.clip(np.floor(xy.min(axis=0) - ORIGINAL_GUARD_PIXELS), scissor_start, scissor_end)
+    maximum = np.clip(np.ceil(xy.max(axis=0) + ORIGINAL_GUARD_PIXELS), scissor_start, scissor_end)
+    left, top, width, height = draw.projected
+    if not np.array_equal(minimum, [left, top]) or not np.array_equal(maximum, [left + width, top + height]):
+        return None
+
+    # Compose Vulkan's window-space transform into Godot's full-size clip coordinates.
+    # Rebase after guarding in strip space so the overlap is clipped at the original seam.
+    framebuffer_scale = viewport_size / OUTPUT_SIZE
+    framebuffer_offset = 2 * (viewport_origin + [0, output_y]) / OUTPUT_SIZE + framebuffer_scale - 1
+    normalized = matrix.copy()
+    normalized[:, :2] = (matrix[:, :2] * (scale * framebuffer_scale)
+                        + matrix[:, 3, None] * (offset * framebuffer_scale + framebuffer_offset)) * [1, -1]
+    return normalized.tolist(), 0.0
+
+
+def retired_draws(evidence, loader, capture_index=0, paired_parity=None):
+    if paired_parity is not None:
+        capture, raw = read_capture(evidence)
+        verify_parity(capture, json.loads(paired_parity.read_text(encoding='utf-8-sig')))
+        receipt = {'pid': capture.pid, 'frame': capture.frame, 'submissions': [capture.upper, capture.lower],
+                   'capture_sha256': digest(raw)}
+        rows = [(strip, offset, draw)
+                for strip, offset in enumerate((0, capture.lower_offset))
+                for draw in capture.strips[strip]]
+        return receipt, rows
+
+    report = loader['load'](evidence / 'prefix-capture-report.json')
+    reference = report['captures'][capture_index]
+    receipt = {field: reference[field] for field in ('pid', 'frame', 'submission')}
+    return receipt, [(0, 0, draw) for draw in loader['load_draws'](evidence, reference)]
 
 
 def decode_asset_mesh(vertex_stream, index_stream, stride):
@@ -189,7 +246,7 @@ def glb_bytes(meshes):
             + GLB_CHUNK.pack(len(blob), b'BIN\0') + blob)
 
 
-def export(title_root, evidence, output, loader):
+def export(title_root, evidence, output, loader, *, paired_parity=None):
     title_root = title_root.resolve(strict=True)
     output = output.resolve()
     if output.is_relative_to(title_root) or output.exists():
@@ -199,13 +256,11 @@ def export(title_root, evidence, output, loader):
     if not decode_file(metadata_pack, 'xbox').startswith(b'FORE'):
         raise ValueError('Expected an original Xbox FORE manifest')
     source = decode_file(pack, 'xbox')
-    report = loader['load'](evidence / 'prefix-capture-report.json')
-    reference = report['captures'][0]
-    draws = loader['load_draws'](evidence, reference)
+    reference, draws = retired_draws(evidence, loader, paired_parity=paired_parity)
     unique = {}
     instances = []
     counts = Counter()
-    for draw in draws:
+    for strip, offset_y, draw in draws:
         stride = VERTEX_STRIDES.get(draw.shaders[0])
         geometry = split_geometry(draw.payload, stride) if stride else None
         if geometry is None:
@@ -228,13 +283,18 @@ def export(title_root, evidence, output, loader):
         if uv_hash is not None:
             name += f'_uv_{uv_hash[:12]}'
             counts['original_uv_draws'] += 1
-        projection = original_clip_matrix(draw.payload, xyz, index_array, draw.projected, draw.scissor)
+        projection = (paired_clip_matrix(draw, xyz, index_array, offset_y) if paired_parity
+                      else original_clip_matrix(draw.payload, xyz, index_array, draw.projected, draw.scissor))
         if projection is not None:
             matrix, error = projection
-            instances.append({'mesh': name, 'draw_ordinal': draw.ordinal,
-                              'clip_columns': matrix, 'projected_xywh': draw.projected,
-                              'scissor_xywh': draw.scissor,
-                              'distance_to_guard_edge_px': round(error, 4)})
+            counts['guard_verified'] += 1
+            bx, by, bw, bh = draw.projected
+            sx, sy, sw, sh = draw.scissor
+            if bw and bh:
+                instances.append({'mesh': name, 'draw_ordinal': draw.ordinal, 'strip': strip,
+                                  'clip_columns': matrix, 'projected_xywh': [bx, by + offset_y, bw, bh],
+                                  'scissor_xywh': [sx, sy + offset_y, sw, sh],
+                                  'distance_to_guard_edge_px': round(error, 4)})
         if key in unique:
             unique[key][0]['draw_ordinals'].append(draw.ordinal)
             continue
@@ -256,10 +316,10 @@ def export(title_root, evidence, output, loader):
     (output / 'act13-original-geometry.glb').write_bytes(model)
     receipt = {'pack_sha256': digest(pack.read_bytes()), 'metadata_sha256': digest(metadata_pack.read_bytes()),
                'mesh_library_sha256': digest(model),
-               'pid': reference['pid'], 'frame': reference['frame'], 'submission': reference['submission'],
+               **reference,
                'total_draws': len(draws), 'coverage': counts, 'mesh_count': len(unique),
                'meshes': [entry[0] for entry in unique.values()], 'instances': instances,
-               'scope': 'Original positions, indices, selected UVs and verified clip transforms from one upper-band draw segment.'}
+               'scope': 'Local original positions, indices, selected UVs and guarded clip transforms.'}
     (output / 'geometry-manifest.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
     return receipt
 
@@ -269,8 +329,11 @@ if __name__ == '__main__':
     parser.add_argument('title_root', type=Path)
     parser.add_argument('evidence', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--paired-parity', type=Path,
+                        help='Use an HPD1 evidence file and its same-frame original pixel report')
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     verifier = root / 'out/performance-reset-20261121/android-board-segment2-tile-inputs-v2/verify-tile-coverage.py'
-    result = export(args.title_root, args.evidence, args.output, runpy.run_path(str(verifier)))
+    loader = None if args.paired_parity else runpy.run_path(str(verifier))
+    result = export(args.title_root, args.evidence, args.output, loader, paired_parity=args.paired_parity)
     print(json.dumps({k: v for k, v in result.items() if k not in ('meshes', 'instances')}, indent=2))

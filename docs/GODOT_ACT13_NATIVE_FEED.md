@@ -79,3 +79,18 @@ python tools/verify_act13_paired_draw_inputs.py $PairedDrawCapture --parity $Wid
 Adreno 610 真机重新进入 Act 13 后，进程 11277 的第 545 帧在提交 4101 和 4102 中分别退役。上下两段含种子各 351 笔绘制。两段共 921,600 个原版像素的颜色、深度和模板值均与独立原版回读一致。每段 339 笔成功读到输入，另 11 笔未能读取原始输入。339 对成功记录的纹理 fetch 描述符相同，其中 275 对确认顶点和索引流逐字节相同，可以复用网格缓冲。两段仍需各自的视口、裁剪和绘制状态。
 
 原始证据和重放工具留在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-paired-capture`。真机目录 `physical-paired` 含 `paired-verification.json`、`wide-parity.json`、原始文件和恢复回执。测试后原诊断 APK、六份存档及调试属性均通过恢复核对，平板已熄屏。本次取得完整的原版校准参考，Godot 的完整场景呈现与稳定 30 FPS 仍待测量。
+
+## Godot 上下两段合成
+
+由相同的 `HPD1` 和原版像素回执导出本地网格及纹理。导入时用每笔原版 Vulkan 视口与着色器 NDC 参数计算局部窗口坐标，对照原版带 2 像素保护边的裁剪矩形后，再转换到同一个 1280×720 视口。下半屏保留原版裁剪线。网格缓冲按本机素材中的原始顶点、索引和已解码 UV 复用。每段独立保留绘制变换和纹理绑定。两份清单均绑定同一 `HPD1` 哈希及提交编号。
+
+```powershell
+python tools/export_act13_host_geometry.py $TitleRoot $PairedDrawCapture $LocalGeometry --paired-parity $WideParityReport
+python tools/export_act13_host_textures.py $TitleRoot $PairedDrawCapture $LocalTextures --paired-parity $WideParityReport
+```
+
+将两份导出内容合到一个本地目录，用上文的摄像机与 `hleigAct13SceneCapture` 组装宿主。第 545 帧共 550 笔绘制与本机素材字节及原版裁剪边界匹配，合为 79 个网格资源。Windows 和 Adreno 610 都在一次离屏绘制内呈现了可验证基础贴图的上部 67 笔、下部 49 笔，17 个网格在两段间共用。Android 真机确认了原版的前 12 个输入，包括放置和旋转镜片，两束光随原版逻辑更新。三个稳定状态逐段与 Windows 的同一 Godot 导入合成对照，每段有至少 99.99% 的采样像素在 5 个色阶范围内，p95 通道误差均为 0。
+
+在这次基础贴图和实时光路负载下，SurfaceFlinger 的 1,375 个相邻实显间隔覆盖 15.31 秒，约 89.79 FPS，p99 为 11.19 ms。原版逻辑约每秒 60 步。截图中仍能看见缺失的棋盘区域。动态镜片外观、原版混合和辉光、HUD、结算以及完整场景的 30 FPS 尚未验收。
+
+本机证据位于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-paired-import`。其中 `paired-windows.json` 为 PC 投影回执，`physical-composition.json` 为双端像素、实时光路和实显统计，`physical-hosted-act13-paired-import/verification.json` 为 Android 路线回执。宿主和原版 APK、宿主原存档均已核对，平板已熄屏。旧版仅含上部的校准包用新脚本重跑后，输出图像 SHA-256 与原回执一致。

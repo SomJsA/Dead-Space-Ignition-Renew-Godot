@@ -1,19 +1,26 @@
 extends RefCounted
 
 const SIZE := Vector2i(1280, 720)
-const ORIGINAL_SCISSOR := Rect2i(0, 0, 1280, 368)
+const STRIP_SCISSORS := [Rect2i(0, 0, 1280, 368), Rect2i(0, 368, 1280, 352)]
 
 const CAPTURE_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled;
 uniform mat4 original_clip;
+uniform vec4 original_scissor;
 uniform sampler2D original_base : repeat_enable, filter_linear;
 uniform bool sample_base = false;
+varying vec4 projected_clip;
 void vertex() {
 	vec4 clip = original_clip * vec4(VERTEX, 1.0);
 	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
+	projected_clip = clip;
 }
 void fragment() {
+	vec2 pixel = (projected_clip.xy / projected_clip.w * vec2(0.5, -0.5) + 0.5) * vec2(1280.0, 720.0);
+	if (any(lessThan(pixel, original_scissor.xy)) || any(greaterThanEqual(pixel, original_scissor.zw))) {
+		discard;
+	}
 	ALBEDO = sample_base ? texture(original_base, UV).rgb : vec3(0.92, 0.69, 0.30);
 }
 """
@@ -21,7 +28,10 @@ void fragment() {
 static func load_base_bindings(path: String, geometry: Dictionary) -> Dictionary:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not manifest is Dictionary or manifest.frame != geometry.frame or manifest.pid != geometry.pid \
-			or manifest.submission != geometry.submission or manifest.pack_sha256 != geometry.pack_sha256:
+			or manifest.pack_sha256 != geometry.pack_sha256 \
+			or manifest.get("submission") != geometry.get("submission") \
+			or manifest.get("submissions") != geometry.get("submissions") \
+			or manifest.get("capture_sha256") != geometry.get("capture_sha256"):
 		printerr("Texture and geometry receipts do not describe the same source draw segment")
 		return {}
 	var resources := {}
@@ -39,7 +49,8 @@ static func load_base_bindings(path: String, geometry: Dictionary) -> Dictionary
 		# Unsigned channels, identity swizzle and repeat wrapping.
 		if int(fetch[0]) & 0xffffc != 0 or (int(fetch[3]) >> 1) & 0xfff != 0x688:
 			continue
-		bindings[int(binding.draw_ordinal)] = resources[binding.texture]
+		var id := Vector2i(int(binding.get("strip", 0)), int(binding.draw_ordinal))
+		bindings[id] = resources[binding.texture]
 	return bindings
 
 static func build(glb_path: String, manifest_path: String, texture_path: String) -> Dictionary:
@@ -74,19 +85,27 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 	viewport.add_child(camera)
 	camera.current = true
 	var bounds: Array[Rect2i] = []
+	var strips_drawn := [0, 0]
+	var strip_meshes := [{}, {}]
+	var paired: bool = manifest.has("submissions")
 	var materials: Array[ShaderMaterial] = []
 	var textures := {}
 	for record: Dictionary in manifest.instances:
-		var draw := int(record.draw_ordinal)
+		var strip := int(record.get("strip", 0))
+		var id := Vector2i(strip, int(record.draw_ordinal))
 		var mesh: Mesh = meshes.get(record.mesh)
 		if mesh == null:
 			viewport.free()
 			return {}
-		if not bindings.is_empty() and (not bindings.has(draw)
+		if not bindings.is_empty() and (not bindings.has(id)
 				or not (mesh.surface_get_format(0) & Mesh.ARRAY_FORMAT_TEX_UV)):
 			continue
 		var scissor: Array = record.scissor_xywh
-		if Rect2i(scissor[0], scissor[1], scissor[2], scissor[3]) != ORIGINAL_SCISSOR:
+		var clip := Rect2i(scissor[0], scissor[1], scissor[2], scissor[3])
+		var rect: Array = record.projected_xywh
+		var bound := Rect2i(rect[0], rect[1], rect[2], rect[3])
+		if strip < 0 or strip > int(paired) or clip != STRIP_SCISSORS[strip] \
+				or not bound.has_area() or not clip.encloses(bound):
 			viewport.free()
 			return {}
 		var instance := MeshInstance3D.new()
@@ -98,8 +117,9 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 		var columns: Array = record.clip_columns
 		material.set_shader_parameter("original_clip", Projection(
 			vector4(columns[0]), vector4(columns[1]), vector4(columns[2]), vector4(columns[3])))
-		if bindings.has(draw):
-			var dds: String = bindings[draw]
+		material.set_shader_parameter("original_scissor", Vector4(clip.position.x, clip.position.y, clip.end.x, clip.end.y))
+		if bindings.has(id):
+			var dds: String = bindings[id]
 			if not textures.has(dds):
 				var image := Image.new()
 				if (image.load_dds_from_buffer(FileAccess.get_file_as_bytes(dds)) != OK
@@ -110,12 +130,18 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 			material.set_shader_parameter("original_base", textures[dds])
 		instance.material_override = material
 		materials.append(material)
-		var rect: Array = record.projected_xywh
-		bounds.append(Rect2i(rect[0], rect[1], rect[2], rect[3]))
-	if materials.is_empty():
+		bounds.append(bound)
+		strips_drawn[strip] += 1
+		strip_meshes[strip][record.mesh] = true
+	if strips_drawn[0] == 0 or (paired and strips_drawn[1] == 0):
 		viewport.free()
 		return {}
+	var shared_meshes := 0
+	for name: String in strip_meshes[0]:
+		shared_meshes += int(strip_meshes[1].has(name))
 	return {"viewport": viewport, "materials": materials, "bounds": bounds,
+		"region": Rect2i(Vector2i.ZERO, SIZE) if paired else STRIP_SCISSORS[0],
+		"strips_drawn": strips_drawn, "shared_meshes": shared_meshes,
 		"texture_count": textures.size(), "source_frame": int(manifest.frame)}
 
 static func vector4(values: Array) -> Vector4:

@@ -143,7 +143,7 @@ def compare_mesh_inputs(capture):
     return counts
 
 
-def summarize(path, parity, analyze_mesh_inputs=False):
+def read_capture(path):
     limit = HEADER.size + 2 * (MAX_DRAWS * ROW.size + MAX_STRIP_BYTES)
     with path.open('rb') as source:
         data = source.read(limit + 1)
@@ -151,6 +151,11 @@ def summarize(path, parity, analyze_mesh_inputs=False):
     capture = load_capture(data)
     require(path.name == f'hwc-paired-inputs-{capture.pid}-{capture.frame}.hpd',
             'Capture filename disagrees with its frame identity')
+    return capture, data
+
+
+def summarize(path, parity, analyze_mesh_inputs=False):
+    capture, data = read_capture(path)
     if parity:
         verify_parity(capture, json.loads(parity.read_text(encoding='utf-8-sig')))
     report = {

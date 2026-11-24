@@ -125,7 +125,7 @@ func _load_captured_geometry() -> void:
 		material.set_shader_parameter("sample_base", true)
 	var atlas := AtlasTexture.new()
 	atlas.atlas = viewport.get_texture()
-	atlas.region = Rect2(CapturedGeometry.ORIGINAL_SCISSOR)
+	atlas.region = Rect2(_capture.region)
 	atlas.filter_clip = true
 	_capture_layer = TextureRect.new()
 	_capture_layer.texture = atlas
@@ -148,6 +148,7 @@ func _captured_geometry_drawn() -> void:
 	_capture.viewport.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	print("HLEIG_ACT13_GEOMETRY_DRAWN " + JSON.stringify({
 		"source_frame": _capture.source_frame, "scissored_draws": _capture.materials.size(),
+		"strips_drawn": _capture.strips_drawn, "shared_meshes": _capture.shared_meshes,
 		"textures": _capture.texture_count, "viewport_updates": 1,
 	}))
 

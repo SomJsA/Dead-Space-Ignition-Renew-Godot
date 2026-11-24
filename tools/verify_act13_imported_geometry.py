@@ -12,12 +12,13 @@ from PIL import Image
 from verify_act13_live_rays import DIAGNOSTIC_RGB, verify as verify_rays
 
 
-def compare_material_pixels(reference, screenshot, viewport):
+def compare_material_pixels(reference, screenshot, viewport, row_start=0):
     image = np.asarray(Image.open(screenshot).convert("RGB"), dtype=np.int16)
     scale, (left, top) = viewport
     ys, xs = np.where(reference[:, :, 3] == 255)
     expected = reference[ys, xs, :3]
-    actual = image[(top + (ys + 0.5) * scale).astype(int), (left + (xs + 0.5) * scale).astype(int)]
+    actual = image[(top + (ys + row_start + 0.5) * scale).astype(int),
+                   (left + (xs + 0.5) * scale).astype(int)]
     occluded_by_rays = np.any([np.all(actual == color, axis=1) for color in DIAGNOSTIC_RGB], axis=0)
     errors = np.max(np.abs(actual[~occluded_by_rays] - expected[~occluded_by_rays]), axis=1)
     if len(errors) < 2000 or np.mean(errors <= 5) < 0.975:
@@ -76,25 +77,37 @@ def measure_presentation(route, log):
 
 def verify(route, camera, baseline, baseline_report):
     reference = np.asarray(Image.open(baseline).convert("RGBA"), dtype=np.int16)
-    if reference.shape != (368, 1280, 4):
-        raise ValueError("Expected the original draw segment scissor")
     expected = json.loads(baseline_report.read_text(encoding="utf-8"))
+    projection = expected["render_projection"]
+    projected_by_strip = projection.get("projected_draws_by_strip")
+    paired = projected_by_strip is not None and projected_by_strip[1] > 0
+    if reference.shape != (720 if paired else 368, 1280, 4):
+        raise ValueError("Desktop image does not match the verified original scissor size")
     log = (route / "logcat.txt").read_text(encoding="utf-8", errors="replace")
     marker = "HLEIG_ACT13_GEOMETRY_DRAWN "
     draws = [json.loads(line.split(marker, 1)[1]) for line in log.splitlines() if marker in line]
     if len(draws) != 1:
         raise ValueError("Expected one rasterization of the imported draw segment")
     source = draws[0]
-    projection = expected["render_projection"]
     if (source["source_frame"], source["scissored_draws"], source["textures"], source["viewport_updates"]) != (
             expected["source_frame"], projection["projected_draws"], projection["bound_textures"], 1):
         raise ValueError("The device did not present the same captured draws as the desktop comparison")
+    if paired and (source["strips_drawn"] != projected_by_strip
+                   or source["shared_meshes"] != projection["shared_meshes_between_strips"]):
+        raise ValueError("Device and desktop drew different strips or shared different meshes")
     rays = verify_rays(route, camera, exact_palette=True)
     material_pixels = {}
     for name, result in rays["samples"].items():
         viewport = result["physical_viewport_scale"], result["physical_viewport_offset"]
-        material_pixels[name] = compare_material_pixels(reference, route / f"{name}.png", viewport)
-    return {"scope": "Imported base textures in one original scissor, with live ray geometry",
+        screenshot = route / f"{name}.png"
+        if paired:
+            material_pixels[name] = {
+                "upper": compare_material_pixels(reference[:368], screenshot, viewport),
+                "lower": compare_material_pixels(reference[368:], screenshot, viewport, row_start=368),
+            }
+        else:
+            material_pixels[name] = compare_material_pixels(reference, screenshot, viewport)
+    return {"scope": "Imported base textures in surface strips, with live ray geometry",
             "captured_draw_segment": source, "material_pixels": material_pixels,
             "rays": rays, "presentation": measure_presentation(route, log)}
 

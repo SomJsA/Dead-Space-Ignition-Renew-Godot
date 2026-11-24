@@ -119,7 +119,7 @@ func render_projection(glb_path: String, manifest_path: String, output: String, 
 	root.add_child(target)
 	target.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	var expected := Rect2i()
-	var region := CapturedGeometry.ORIGINAL_SCISSOR
+	var region: Rect2i = capture.region
 	var allowed := Image.create_empty(region.size.x, region.size.y, false, Image.FORMAT_L8)
 	for draw_bounds: Rect2i in capture.bounds:
 		expected = expected.merge(draw_bounds) if expected.has_area() else draw_bounds
@@ -132,22 +132,27 @@ func render_projection(glb_path: String, manifest_path: String, output: String, 
 	var actual := Rect2i()
 	var pixels := 0
 	var outside := 0
+	var pixels_by_strip := [0, 0]
 	for y in range(image.get_height()):
 		for x in range(image.get_width()):
 			var color := image.get_pixel(x, y)
 			if color.r > 0.6 and color.r > color.b + 0.3:
 				actual = actual.merge(Rect2i(x, y, 1, 1)) if pixels else Rect2i(x, y, 1, 1)
 				pixels += 1
+				pixels_by_strip[int(y >= CapturedGeometry.STRIP_SCISSORS[1].position.y)] += 1
 				if allowed.get_pixel(x, y).r == 0.0:
 					outside += 1
 	var min_delta := (actual.position - expected.position).abs()
 	var max_delta := (actual.end - expected.end).abs()
-	if pixels < 2000 or not expected.encloses(actual) or outside != 0:
+	var paired: bool = capture.strips_drawn[1] > 0
+	if pixels < 2000 or not expected.encloses(actual) or outside != 0 \
+			or pixels_by_strip[0] == 0 or (paired and pixels_by_strip[1] == 0):
 		printerr("Projection range differs. Actual ", actual, ", original bounds ", expected, ", pixels ", pixels, ", outside ", outside)
 		target.queue_free()
 		return {}
 	var texture_changes := 0
 	var texture_outside := 0
+	var texture_changes_by_strip := [0, 0]
 	if capture.texture_count > 0:
 		for material in materials:
 			material.set_shader_parameter("sample_base", true)
@@ -159,9 +164,11 @@ func render_projection(glb_path: String, manifest_path: String, output: String, 
 			for x in range(image.get_width()):
 				if image.get_pixel(x, y) != neutral.get_pixel(x, y):
 					texture_changes += 1
+					texture_changes_by_strip[int(y >= CapturedGeometry.STRIP_SCISSORS[1].position.y)] += 1
 					if allowed.get_pixel(x, y).r == 0.0:
 						texture_outside += 1
-		if texture_changes < 2000 or texture_outside != 0:
+		if texture_changes < 2000 or texture_outside != 0 or texture_changes_by_strip[0] == 0 \
+				or (paired and texture_changes_by_strip[1] == 0):
 			printerr("Unexpected texture sampling footprint: ", texture_changes, ", outside: ", texture_outside)
 			target.queue_free()
 			return {}
@@ -171,10 +178,13 @@ func render_projection(glb_path: String, manifest_path: String, output: String, 
 		return {}
 	target.queue_free()
 	return {"projected_draws": materials.size(), "covered_pixels": pixels,
+		"projected_draws_by_strip": capture.strips_drawn, "covered_pixels_by_strip": pixels_by_strip,
+		"shared_meshes_between_strips": capture.shared_meshes,
+		"texture_changes_by_strip": texture_changes_by_strip,
 		"out_of_original_guard_pixels": outside,
 		"guard_edge_delta_ltrb_px": [min_delta.x, min_delta.y, max_delta.x, max_delta.y],
 		"observed_bounds_xywh": [actual.position.x, actual.position.y, actual.size.x, actual.size.y],
 		"archive_bounds_xywh": [expected.position.x, expected.position.y, expected.size.x, expected.size.y],
 		"bound_textures": capture.texture_count, "texturing_changed_pixels": texture_changes,
 		"texturing_out_of_original_guard_pixels": texture_outside,
-		"scope": "Original clip transforms and optional base texture sampling, upper 368 rows"}
+		"scope": "Verified clip transforms and optional original base texture sampling"}
