@@ -6,6 +6,7 @@ const STRIP_SCISSORS := [Rect2i(0, 0, 1280, 368), Rect2i(0, 368, 1280, 352)]
 const CAPTURE_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled;
+global uniform mat4 act13_camera_delta;
 uniform mat4 original_clip;
 uniform vec4 original_scissor;
 uniform sampler2D original_base : repeat_enable, filter_linear;
@@ -14,7 +15,7 @@ uniform bool apply_model_matrix = false;
 varying vec4 projected_clip;
 void vertex() {
 	vec4 point = vec4(VERTEX, 1.0);
-	vec4 clip = original_clip * (apply_model_matrix ? MODEL_MATRIX * point : point);
+	vec4 clip = act13_camera_delta * (original_clip * (apply_model_matrix ? MODEL_MATRIX * point : point));
 	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
 	projected_clip = clip;
 }
@@ -97,7 +98,45 @@ static func load_backdrop(path: String) -> Dictionary:
 	backdrop.show_behind_parent = true
 	return {"node": backdrop, "frame": int(manifest.frame)}
 
-static func build(glb_path: String, manifest_path: String, texture_path: String) -> Dictionary:
+static func load_camera_reference(root: String) -> Dictionary:
+	var path := root.path_join("camera-reference.json")
+	if not FileAccess.file_exists(path):
+		return {}
+	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if not data is Dictionary or data.get("schema") != 1 or not data.get("sha256") is Dictionary:
+		return {}
+	for file in ["geometry-manifest.json", "texture-manifest.json", "mirror/mirror-manifest.json",
+			"receivers/receiver-optics.json", "hud/hud-tools.json"]:
+		var expected: String = data.sha256.get(file, "")
+		if expected.length() != 64 or FileAccess.get_sha256(root.path_join(file)) != expected:
+			return {}
+	var columns = data.get("reference")
+	if not columns is Array or columns.size() != 4:
+		return {}
+	for column in columns:
+		if not column is Array or column.size() != 4:
+			return {}
+		for value in column:
+			if not (value is float or value is int) or not is_finite(value):
+				return {}
+	var reference := Projection(vector4(columns[0]), vector4(columns[1]),
+		vector4(columns[2]), vector4(columns[3]))
+	if absf(reference.determinant()) < 0.000001:
+		return {}
+	var draws = data.get("wide_draw_ordinals")
+	var rect = data.get("hud_rect")
+	if not draws is Array or draws.is_empty() or not rect is Array or rect.size() != 4:
+		return {}
+	var hud_rect := Rect2i(rect[0], rect[1], rect[2], rect[3])
+	if not hud_rect.has_area() or not Rect2i(Vector2i.ZERO, SIZE).encloses(hud_rect):
+		return {}
+	var wide_draws := {}
+	for ordinal in draws:
+		wide_draws[int(ordinal)] = true
+	return {"inverse": reference.inverse(), "wide_draws": wide_draws, "hud_rect": hud_rect}
+
+static func build(glb_path: String, manifest_path: String, texture_path: String,
+		wide_draws: Dictionary = {}) -> Dictionary:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
 	if not manifest is Dictionary or FileAccess.get_sha256(glb_path) != manifest.mesh_library_sha256:
 		printerr("Geometry manifest does not match GLB")
@@ -126,6 +165,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 	var paired: bool = manifest.has("submissions")
 	var materials: Array[ShaderMaterial] = []
 	var textures := {}
+	var submitted_wide := {}
 	for record: Dictionary in manifest.instances:
 		var strip := int(record.get("strip", 0))
 		var id := Vector2i(strip, int(record.draw_ordinal))
@@ -144,6 +184,14 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 				or not bound.has_area() or not clip.encloses(bound):
 			viewport.free()
 			return {}
+		bounds.append(bound)
+		strips_drawn[strip] += 1
+		strip_meshes[strip][record.mesh] = true
+		if wide_draws.has(id.y):
+			if submitted_wide.has(id.y):
+				continue
+			submitted_wide[id.y] = true
+			clip = Rect2i(Vector2i.ZERO, SIZE)
 		var instance := MeshInstance3D.new()
 		viewport.add_child(instance)
 		instance.mesh = mesh
@@ -165,9 +213,6 @@ static func build(glb_path: String, manifest_path: String, texture_path: String)
 			material.set_shader_parameter("original_base", textures[dds])
 		instance.material_override = material
 		materials.append(material)
-		bounds.append(bound)
-		strips_drawn[strip] += 1
-		strip_meshes[strip][record.mesh] = true
 	if strips_drawn[0] == 0 or (paired and strips_drawn[1] == 0):
 		viewport.free()
 		return {}

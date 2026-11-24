@@ -69,8 +69,11 @@ func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D)
 	_add_quad(output, compositor)
 	return true
 
-func attach_hud(viewport: SubViewport, region: Rect2i) -> void:
+func attach_hud(viewport: SubViewport, region: Rect2i, board: SubViewport = null) -> void:
 	output.add_child(viewport)
+	if board != null:
+		# The HUD blends over the board from this render pass.
+		board.reparent(viewport)
 	var origin := Vector2(region.position) / Vector2(SIZE)
 	var dimensions := Vector2(region.size) / Vector2(SIZE)
 	_compositor.set_shader_parameter("hud_tools", viewport.get_texture())

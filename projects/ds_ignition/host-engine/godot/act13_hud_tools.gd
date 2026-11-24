@@ -7,19 +7,28 @@ const BACKGROUND := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled, depth_draw_never, shadows_disabled;
 uniform sampler2D backdrop : repeat_disable, filter_nearest;
+uniform sampler2D board : repeat_disable, filter_nearest;
+uniform bool layer_board = false;
 uniform vec4 crop_uv;
 void vertex() {
 	POSITION = vec4(VERTEX.xy, -0.999, 1.0);
 }
 void fragment() {
 	vec2 image_uv = vec2(UV.x, 1.0 - UV.y);
-	ALBEDO = texture(backdrop, crop_uv.xy + image_uv * crop_uv.zw).rgb;
+	vec2 coordinate = crop_uv.xy + image_uv * crop_uv.zw;
+	vec3 base = texture(backdrop, coordinate).rgb;
+	if (layer_board) {
+		vec4 surface = texture(board, coordinate);
+		base = mix(base, surface.rgb, surface.a);
+	}
+	ALBEDO = base;
 }
 """
 const TOOL := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled, depth_draw_never, shadows_disabled, blend_%s;
 %s
+global uniform mat4 act13_camera_delta;
 uniform mat4 original_clip;
 uniform vec4 crop;
 uniform vec2 strip_y;
@@ -41,12 +50,13 @@ vec3 tool_light(int index) {
 }
 #endif
 void vertex() {
-	vec4 clip = original_clip * vec4(VERTEX, 1.0);
+	vec4 reference_clip = original_clip * vec4(VERTEX, 1.0);
+	vec4 clip = act13_camera_delta * reference_clip;
 	vec2 extent = vec2(1280.0, 720.0);
 	vec2 xy = (clip.xy * vec2(1.0, -1.0) * extent +
 		clip.ww * (extent - 2.0 * crop.xy - crop.zw)) / crop.zw;
 	POSITION = vec4(xy, clip.w - 2.0 * clip.z, clip.w);
-	projected_clip = clip;
+	projected_clip = reference_clip;
 #ifdef TOOL_LIGHTING
 	original_position = VERTEX;
 #endif
@@ -68,7 +78,8 @@ var region: Rect2i
 var counts: Array[int] = []
 var _digits: Array[Dictionary] = [{}, {}, {}]
 
-func configure(path: String, board_capture: String, backdrop: Texture2D) -> bool:
+func configure(path: String, board_capture: String, backdrop: Texture2D,
+		board: Texture2D = null, live_region := Rect2i()) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("hud-tools.json")))
 	var model := path.path_join("hud-tools.glb")
 	if not manifest is Dictionary or (manifest.get("schema") != 1 and manifest.get("schema") != 2) \
@@ -86,6 +97,10 @@ func configure(path: String, board_capture: String, backdrop: Texture2D) -> bool
 	region = Rect2i(limits[0], limits[1], limits[2], limits[3])
 	if not region.has_area() or not Rect2i(Vector2i.ZERO, Vector2i(DESIGN)).encloses(region):
 		return false
+	if live_region.has_area():
+		if not live_region.encloses(region):
+			return false
+		region = live_region
 	var textures := {}
 	for row: Dictionary in manifest.textures:
 		var leaf: String = row.file
@@ -138,7 +153,7 @@ func configure(path: String, board_capture: String, backdrop: Texture2D) -> bool
 	var camera := Camera3D.new()
 	viewport.add_child(camera)
 	camera.current = true
-	_add_background(backdrop)
+	_add_background(backdrop, board)
 	for index in materials.size():
 		_add_mesh(meshes[manifest.draws[index].mesh], materials[index])
 	print("HLEIG_ACT13_HUD_TOOLS_READY draws=%d textures=%d" % [materials.size(), textures.size()])
@@ -161,12 +176,15 @@ func _set_lighting(material: ShaderMaterial, lighting: Dictionary) -> void:
 static func _vector3(values: Array) -> Vector3:
 	return Vector3(values[0], values[1], values[2])
 
-func _add_background(backdrop: Texture2D) -> void:
+func _add_background(backdrop: Texture2D, board: Texture2D) -> void:
 	var shader := Shader.new()
 	shader.code = BACKGROUND
 	var material := ShaderMaterial.new()
 	material.shader = shader
 	material.set_shader_parameter("backdrop", backdrop)
+	if board != null:
+		material.set_shader_parameter("board", board)
+		material.set_shader_parameter("layer_board", true)
 	var origin := Vector2(region.position) / DESIGN
 	var dimensions := Vector2(region.size) / DESIGN
 	material.set_shader_parameter("crop_uv", Vector4(origin.x, origin.y, dimensions.x, dimensions.y))

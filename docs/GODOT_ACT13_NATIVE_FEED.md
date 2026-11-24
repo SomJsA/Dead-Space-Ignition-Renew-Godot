@@ -260,8 +260,22 @@ Adreno 610 实机在原厂驱动与原版 Null Xenos 下核对了 37 次操作�
 
 四份原版样本的上下两段都符合相同的半像素修正。在 1280 × 720 的完整画面裁剪坐标系中，`clip.x += clip.w / 1280`，`clip.y -= clip.w / 720`。与采样矩阵的最大系数误差约为 0.00000011，细节见 `raw-camera-to-full-surface.json`。
 
-当前 Godot 接收相机数据，实际棋盘仍使用已有的校准姿态。整屏各层的实时相机重投影，以及扫描线参数与同一更新的绑定，仍需接入。原版矩阵诊断、原始日志和复验回执位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-camera-binding`。
+该轮画面仍采用已有的校准姿态。原版矩阵诊断、原始日志和复验回执位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-camera-binding`。
 
 ```powershell
 python -B tools/verify_act13_camera_feed.py $WindowsHostStateDll --source-trace $OriginalCameraProbeLog --trace $HostedCameraFeedLog
 ```
+
+## Act 13 实时相机进入 Godot 渲染
+
+Godot 在处理同一份棋盘事件时，把原版相机用于光路投影，并更新棋盘、镜片、接收器和工具栏共享的裁剪空间变换。没有随步相机数据时回到校准姿态。校准文件记录各分层清单的哈希，加载失败时保持原有呈现路径。
+
+原版第 545 帧上下段的输入确认了 98 笔独立棋盘绘制。相同网格、索引、纹理、绘制状态和对应相机的上下段复用同一次全幅绘制，棋盘提交由 116 减至 98。工具栏及接收器仍以原版校准坐标应用段边界，实时姿态变化时两段交界随几何一起移动。工具栏的局部视口范围由 14 份真实相机姿态校准，混合时使用同次渲染的棋盘。静态柜体背景仍采用原版截图。扫描线还需要绑定连续的原版参数，整屏逐像素验收仍待完成。
+
+```powershell
+python -B tools/export_act13_camera_reference.py $SceneCapture $PairedNativeDraws $WideParityJson $HudCabinetJson $HostedBoardCameraLog
+```
+
+上述命令生成 `camera-reference.json`，Android 打包沿用 `-PhleigAct13SceneCapture`。Windows OpenGL Compatibility 用真实相机输入验证了棋盘和工具栏像素随姿态变化，以及 schema 2 回到校准姿态。Windows 探针还通过跨视口颜色采样核对了棋盘在工具栏裁切区域内的合成坐标。样本与命令输出归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-reprojection`。
+
+Adreno 610 原厂驱动关闭 Null Xenos 柜体诊断后，37 次操作完成通关和写档。第 5015 步完成出图，再处理第 5016 步退场。SurfaceFlinger 的 4,516 个间隔覆盖 50.30 秒，实显约 89.78 FPS，p99 帧时间 11.20 ms。原版每秒约 60 个逻辑步。25 次方向输入从原版读取到 Godot 光标变化的 p50 为 8 ms，p95 为 11 ms。两次冷启动都读回同一写后存档并请求 `HardwareCrack/Hack_1_5.crack`，关闭时在原版 `XamInputGetState` 的线程停止路径中止。设备已恢复原安装、用户存档和调试属性，进程已退出并熄屏。

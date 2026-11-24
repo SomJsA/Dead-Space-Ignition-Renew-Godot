@@ -10,6 +10,8 @@ const LiveBloom = preload("res://act13_live_bloom.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
 const CAPTURE_PAD_Y := 620.0
+const HALF_PIXEL := Projection(Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0),
+	Vector4(0, 0, 1, 0), Vector4(1.0 / 1280.0, -1.0 / 720.0, 0, 1))
 const PAD_BUTTONS := {"Start": 0x10, "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000,
 	"Up": 0x01, "Down": 0x02, "Left": 0x04, "Right": 0x08}
 
@@ -21,6 +23,10 @@ var _buttons := 0
 var _visible_generation := 0
 var _printed_cursor := Vector2i(-1, -1)
 var _rays: RayLayer
+var _ray_reference: Projection
+var _camera_reference: Dictionary
+var _camera_packet := PackedByteArray()
+var _camera_draw: Dictionary
 var _ray_draw: Dictionary
 var _capture: Dictionary
 var _capture_layer: TextureRect
@@ -51,6 +57,7 @@ func _ready() -> void:
 		if (calibration is Dictionary and calibration.get("source") == "retired_draw_constants"
 				and layer.configure_projection(calibration)):
 			_rays = layer
+			_ray_reference = layer.camera
 			add_child(_rays)
 			move_child(_rays, 0)
 			RenderingServer.frame_post_draw.connect(_ray_frame_drawn)
@@ -86,6 +93,7 @@ func _process(delta: float) -> void:
 	if event.is_empty():
 		return
 	if _rays != null:
+		_present_camera(event)
 		_present_rays(event)
 	if _capture_layer != null:
 		_present_captured_geometry(event)
@@ -144,6 +152,33 @@ func _trace_original_board(event: Dictionary) -> void:
 		trace["camera"] = event.camera.hex_encode()
 	print("HLEIG_ACT13_BOARD " + JSON.stringify(trace))
 
+func _present_camera(event: Dictionary) -> void:
+	if _camera_reference.is_empty():
+		return
+	var packet: PackedByteArray = event.get("camera", PackedByteArray()) if event.phase == StateFeed.FRAME \
+		else PackedByteArray()
+	if _camera_packet == packet:
+		return
+	var delta := Projection.IDENTITY
+	var live := _ray_reference
+	if not packet.is_empty():
+		live = HALF_PIXEL * StateFeed.camera_clip(packet)
+		delta = live * _camera_reference.inverse
+	_camera_packet = packet
+	_rays.camera = live
+	RenderingServer.global_shader_parameter_set("act13_camera_delta", delta)
+	_capture_dirty = true
+	if not packet.is_empty():
+		_camera_draw = {"generation": event.generation, "update": event.epoch, "pose": live.w}
+		if not RenderingServer.frame_post_draw.is_connected(_camera_frame_drawn):
+			RenderingServer.frame_post_draw.connect(_camera_frame_drawn, CONNECT_ONE_SHOT)
+
+func _camera_frame_drawn() -> void:
+	var translation: Vector4 = _camera_draw.pose
+	print("HLEIG_ACT13_CAMERA_DRAWN generation=%d update=%d clip_translation=%s" %
+		[_camera_draw.generation, _camera_draw.update, translation])
+	_camera_draw.clear()
+
 func _present_rays(event: Dictionary) -> void:
 	var previous := _rays.projected
 	if not _rays.update_from_native(event):
@@ -170,9 +205,15 @@ func _ray_frame_drawn() -> void:
 		_ray_draw.clear()
 
 func _load_captured_geometry() -> void:
+	var camera_path := CAPTURE_ROOT.path_join("camera-reference.json")
+	_camera_reference = CapturedGeometry.load_camera_reference(CAPTURE_ROOT)
+	if _camera_reference.is_empty() and FileAccess.file_exists(camera_path):
+		printerr("Invalid Act 13 live camera reference")
 	_capture = CapturedGeometry.build(CAPTURE_ROOT + "act13-original-geometry.glb",
-		CAPTURE_ROOT + "geometry-manifest.json", CAPTURE_ROOT + "texture-manifest.json")
+		CAPTURE_ROOT + "geometry-manifest.json", CAPTURE_ROOT + "texture-manifest.json",
+		_camera_reference.get("wide_draws", {}))
 	if _capture.is_empty():
+		_camera_reference.clear()
 		printerr("Invalid Act 13 draw capture")
 		return
 	var viewport: SubViewport = _capture.viewport
@@ -216,6 +257,8 @@ func _load_captured_geometry() -> void:
 				_capture_layer.add_child(backdrop_node)
 	if _bloom == null:
 		add_child(viewport)
+	if _mirrors == null or _receivers == null or _hud_tools == null:
+		_camera_reference.clear()
 
 func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	var path := CAPTURE_ROOT + "bloom-manifest.json"
@@ -230,9 +273,12 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	var hud_path := CAPTURE_ROOT.path_join("hud")
 	if FileAccess.file_exists(hud_path.path_join("hud-tools.json")):
 		var tools_layer := HudTools.new()
-		if tools_layer.configure(hud_path, _capture.capture_sha256, backdrop):
+		var live_region: Rect2i = _camera_reference.get("hud_rect", Rect2i())
+		var live_board: SubViewport = board if live_region.has_area() else null
+		if tools_layer.configure(hud_path, _capture.capture_sha256, backdrop,
+				live_board.get_texture() if live_board != null else null, live_region):
 			_hud_tools = tools_layer
-			_bloom.attach_hud(_hud_tools.viewport, _hud_tools.region)
+			_bloom.attach_hud(_hud_tools.viewport, _hud_tools.region, live_board)
 		else:
 			printerr("Invalid Act 13 tool HUD capture")
 	add_child(_bloom.output)
@@ -261,6 +307,8 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	var redraw := not _capture_rendered or _capture_dirty
 	if redraw:
 		_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+		if not _camera_reference.is_empty() and _hud_tools != null and not _hud_tools.counts.is_empty():
+			_hud_tools.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		_capture_dirty = false
 	if _bloom != null:
 		_bloom.update(_rays.projected, redraw or hud_changed)
@@ -306,6 +354,7 @@ func _captured_geometry_drawn() -> void:
 		"source_frame": _capture.source_frame, "scissored_draws": _capture.materials.size(),
 		"strips_drawn": _capture.strips_drawn, "shared_meshes": _capture.shared_meshes,
 		"textures": _capture.texture_count, "viewport_updates": 1,
+		"live_camera": not _camera_reference.is_empty(),
 	}))
 	if _capture.has("backdrop_frame"):
 		print("HLEIG_ACT13_BACKDROP_DRAWN frame=%d generation=%d" %
@@ -352,6 +401,8 @@ func _notification(what: int) -> void:
 		_reset_buttons()
 
 func _exit_tree() -> void:
+	if not _camera_packet.is_empty():
+		RenderingServer.global_shader_parameter_set("act13_camera_delta", Projection.IDENTITY)
 	if _original != null:
 		_original.stopOriginal()
 	_feed.detach()

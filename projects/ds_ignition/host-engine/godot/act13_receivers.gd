@@ -5,6 +5,7 @@ const StateFeed = preload("res://act13_state_feed.gd")
 const OPTIC_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled;
+global uniform mat4 act13_camera_delta;
 uniform mat4 original_clip;
 uniform vec4 original_scissor;
 uniform sampler2D original_base : repeat_enable, filter_linear_mipmap;
@@ -12,9 +13,10 @@ uniform float original_v_shift = 0.0;
 varying vec4 projected_clip;
 
 void vertex() {
-	vec4 clip = original_clip * vec4(VERTEX, 1.0);
+	vec4 original_position = original_clip * vec4(VERTEX, 1.0);
+	vec4 clip = act13_camera_delta * original_position;
 	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
-	projected_clip = clip;
+	projected_clip = original_position;
 }
 
 void fragment() {

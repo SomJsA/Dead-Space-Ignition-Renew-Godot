@@ -106,7 +106,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
         from({ file(sceneCapture.get()) }) {
             include 'act13-original-geometry.glb', 'geometry-manifest.json',
                     'texture-manifest.json', 'fore_*.dds', 'original-backdrop.png', 'backdrop-manifest.json',
-                    'bloom-manifest.json',
+                    'bloom-manifest.json', 'camera-reference.json',
                     'receivers/receiver-optics.json', 'receivers/receiver-optics.glb',
                     'receivers/receiver_*.dds',
                     'hud/hud-tools.json', 'hud/hud-tools.glb', 'hud/hud_*.dds',
