@@ -103,10 +103,14 @@ def verify_act13_world_rays(evidence: str = "godot-act13-world-rays-1124") -> di
 
 
 def main():
-    global GODOT
+    global GODOT, EVIDENCE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot", type=Path, required=True)
-    GODOT = parser.parse_args().godot.resolve(strict=True)
+    parser.add_argument("--evidence-root", type=Path, default=EVIDENCE,
+                        help="Keep local calibration artifacts outside the Godot repository")
+    args = parser.parse_args()
+    GODOT = args.godot.resolve(strict=True)
+    EVIDENCE = args.evidence_root.resolve()
     SERVER.run(transport="stdio")
 
 

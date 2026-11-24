@@ -1,4 +1,10 @@
-# Xbox 360 recompilation workspace
+# HLEIG Godot client
+
+This repository develops the Godot-led Windows and Android client. The original
+runtime remains the authority for gameplay, synchronized updates and saves.
+[Client architecture and stock checkpoint](docs/GODOT_CLIENT_ARCHITECTURE.md)
+
+## Native reference during the migration
 
 This repository is an independent feasibility and implementation branch for a native PC/Android port of **Dead Space Ignition** from the Xbox 360/XBLA release.
 

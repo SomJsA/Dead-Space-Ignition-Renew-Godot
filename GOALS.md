@@ -1,5 +1,11 @@
 # Release target
 
+Godot owns the client lifecycle, presentation and interfaces. The original
+gameplay runtime remains authoritative. Use the native build described below
+as the visual and gameplay reference during integration. The Godot build must
+meet the same Windows and Android performance targets. See the
+[Godot client architecture](docs/GODOT_CLIENT_ARCHITECTURE.md).
+
 This branch now has one product target: a playable native **Windows PC** build
 and a playable native **Android** build of the Xbox 360/XBLA version of Dead
 Space Ignition.
