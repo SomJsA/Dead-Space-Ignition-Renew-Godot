@@ -65,3 +65,17 @@ python tools/verify_act13_imported_geometry.py $LiveRouteEvidence $CameraFile $D
 Adreno 610 真机在同一进程呈现了 24 次已核对的导入绘制及两束原版实时光路。初始与旋转前后的三张截图各采样了 12,050 个纹理像素，与 Windows 上同一导入片段的对应颜色比较，最大逐像素通道误差均在验收的 5 个色阶内，p95 为 0。SurfaceFlinger 保留的 1,373 个相邻实显间隔覆盖 15.29 秒，实显约 89.78 FPS，p99 为 11.18 ms，原版逻辑约 60.00 步每秒。统计覆盖该上部片段和诊断光路。完整棋盘、HUD、辉光、结算合成和 30 FPS 验收继续进行。
 
 本机像素与帧时间回执为 `out/host-engine/act13-imported-capture/physical-composition.json`，真机逐帧和截图归档为 `out/host-engine/physical-hosted-act13-geometry-b`。验证结束后恢复了宿主 APK 和已通关存档，并核对了原版 APK 哈希与熄屏状态。
+
+## 同帧的原版绘制输入
+
+现有上部绘制输入和旧版上下两段的像素回读来自不同的原版进程。帧号恰巧相同，仍需重新采集。诊断补丁以原版 Android 源码归档 `out/performance-reset-20261121/android-board-segment2-tile-inputs-v2/src` 为基线，沿用该归档的 NDK 编译和链接记录。它只在原版诊断进程同时设置 `debug.hleig.board_paired_input_capture=1`、棋盘种子采集模式 2 和双段回放模式 1 时采集。 [Android 诊断补丁](../patches/rexglue-android-act13-paired-input-capture.patch)
+
+原版 Vulkan 继续绘制两段。两个提交和原版普通 resolve 退役后，一次写出包含两段的 `HPD1`。每笔绘制保留原版物理 viewport、scissor、着色器顺序、输入字节和读取失败原因。下部原版局部行 `[16, 368)` 对应输出行 `[368, 720)`。文件跳过每段用于建立像素回读的种子绘制。先用旧仓库的 `android-wide-strip-verifier/verify-wide-parity.py` 核验同轮原版像素，再检查新文件是否与该回执指向同一进程、帧和提交。
+
+```powershell
+python tools/verify_act13_paired_draw_inputs.py $PairedDrawCapture --parity $WideParityReport --analyze-mesh-inputs
+```
+
+Adreno 610 真机重新进入 Act 13 后，进程 11277 的第 545 帧在提交 4101 和 4102 中分别退役。上下两段含种子各 351 笔绘制。两段共 921,600 个原版像素的颜色、深度和模板值均与独立原版回读一致。每段 339 笔成功读到输入，另 11 笔未能读取原始输入。339 对成功记录的纹理 fetch 描述符相同，其中 275 对确认顶点和索引流逐字节相同，可以复用网格缓冲。两段仍需各自的视口、裁剪和绘制状态。
+
+原始证据和重放工具留在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-paired-capture`。真机目录 `physical-paired` 含 `paired-verification.json`、`wide-parity.json`、原始文件和恢复回执。测试后原诊断 APK、六份存档及调试属性均通过恢复核对，平板已熄屏。本次取得完整的原版校准参考，Godot 的完整场景呈现与稳定 30 FPS 仍待测量。

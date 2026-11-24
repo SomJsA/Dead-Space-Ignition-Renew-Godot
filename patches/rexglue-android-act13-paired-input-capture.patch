@@ -1,0 +1,125 @@
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 1eb0b86..94dcde9 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -577,6 +577,12 @@ struct VulkanRenderTargetCache::BoardWideShadow {
+   std::vector<DrawKey> upper_keys;
+   std::vector<BoardLayerReplayDraw> draws;
+   std::vector<size_t> offsets;
++  struct PairedInput {
++    board_segment2_prefix::Input input;
++    VkViewport viewport;
++  };
++  bool paired_inputs_requested = false;
++  std::array<std::vector<PairedInput>, 2> paired_inputs;
+   size_t segment_gap_start = 0;
+   VkFramebuffer guest_framebuffer = VK_NULL_HANDLE;
+   VkExtent2D guest_extent{};
+@@ -7084,9 +7090,20 @@ void VulkanRenderTargetCache::ArmBoardWideShadow(u32 strip) {
+     board_wide_shadow_->mode = u32(mode[0] - '0');
+     board_wide_shadow_->frame = seed.frame;
+     if (board_wide_shadow_->mode == 1) {
+-      board_wide_shadow_->segment2_copy.requested = BoardSegment2CopyRequested();
++      char paired[PROP_VALUE_MAX]{};
++      __system_property_get("debug.hleig.board_paired_input_capture", paired);
++      board_wide_shadow_->paired_inputs_requested =
++          paired[0] == '1' && !paired[1];
++      if (board_wide_shadow_->paired_inputs_requested) {
++        for (auto& strip_inputs : board_wide_shadow_->paired_inputs) {
++          strip_inputs.reserve(board_segment2_prefix::kMaxDraws);
++        }
++      }
++      board_wide_shadow_->segment2_copy.requested =
++          !board_wide_shadow_->paired_inputs_requested && BoardSegment2CopyRequested();
+       auto& prefix = board_wide_shadow_->segment2_copy;
+-      prefix.prefix_requested = BoardSegment2PrefixRequested() && prefix_published_count < 2;
++      prefix.prefix_requested = !board_wide_shadow_->paired_inputs_requested &&
++                                BoardSegment2PrefixRequested() && prefix_published_count < 2;
+       if (prefix.prefix_requested) {
+         const auto& origin = command_processor_.GetDrawPacketOrigin();
+         prefix.root = origin.root_buffer;
+@@ -7510,6 +7527,17 @@ void VulkanRenderTargetCache::RecordBoardWideDraw(const BoardLayerReplayDraw& dr
+   wide.offsets.push_back(offset);
+   ++wide.draw_count;
+   auto& prefix = wide.segment2_copy;
++  if (wide.paired_inputs_requested && slot > 0 && slot <= board_segment2_prefix::kMaxDraws) {
++    auto& row = wide.paired_inputs[wide.strip].emplace_back();
++    row.viewport = draw.viewport;
++    row.input.ordinal = slot + 1;
++    row.input.scissor = {draw.scissor.offset.x, draw.scissor.offset.y,
++                         i32(draw.scissor.extent.width), i32(draw.scissor.extent.height)};
++    row.input.vertex_shader = vertex_hash;
++    row.input.pixel_shader = pixel_hash;
++    board_segment2_prefix::pending_input = &row.input;
++    return;
++  }
+   if (prefix.prefix_requested && prefix.entry_recorded && !wide.strip && wide.segment_count == 1 &&
+       slot >= 1 && slot <= board_segment2_prefix::kMaxDraws &&
+       (slot > board_segment2_prefix::kDrawCount ||
+@@ -8224,6 +8252,66 @@ void VulkanRenderTargetCache::ReadBoardWideShadow() {
+   }
+   const auto low = [](u64 value) { return static_cast<u32>(value); };
+   const auto high = [](u64 value) { return static_cast<u32>(value >> 32); };
++  if (wide.paired_inputs_requested) {
++    for (const auto& strip : wide.paired_inputs) {
++      size_t bytes = 0;
++      for (const auto& row : strip) bytes += row.input.bytes.size();
++      if (strip.size() + 1 != wide.upper_count || bytes > board_segment2_prefix::kMaxCapturedBytes) {
++        AbandonBoardWideShadow("incomplete paired draw input");
++        return;
++      }
++    }
++    // Store both retired strips with the same frame identity and native viewport.
++    const std::array<u32, 19> paired_header{
++        UINT32_C(0x31445048), 1, static_cast<u32>(getpid()),
++        kBoardSeedWidth, kBoardSeedHeight, wide.kWideHeight, wide.kLowerGuard,
++        static_cast<u32>(wide.paired_inputs[0].size()), static_cast<u32>(wide.paired_inputs[1].size()),
++        low(wide.frame), high(wide.frame), low(wide.submissions[0]), high(wide.submissions[0]),
++        low(wide.submissions[1]), high(wide.submissions[1]), low(seed.last_submission), high(seed.last_submission),
++        low(completed), high(completed)};
++    const auto ledger = seed.directory / std::format("hwc-paired-inputs-{}-{}.hpd", getpid(), wide.frame);
++    auto temporary = ledger;
++    temporary += ".tmp";
++    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
++    const auto write = [&out](const auto& words) {
++      out.write(reinterpret_cast<const char*>(words.data()), sizeof(words));
++    };
++    write(paired_header);
++    size_t bytes = sizeof(paired_header);
++    for (const auto& strip : wide.paired_inputs) {
++      for (const auto& paired : strip) {
++        const auto& input = paired.input;
++        const auto& v = paired.viewport;
++        const std::array<u32, 22> row{
++            input.ordinal, static_cast<u32>(input.bytes.size()), input.failure, u32(input.bounds_known),
++            u32(input.bounds[0]), u32(input.bounds[1]), u32(input.bounds[2]), u32(input.bounds[3]),
++            u32(input.scissor[0]), u32(input.scissor[1]), u32(input.scissor[2]), u32(input.scissor[3]),
++            low(input.vertex_shader), high(input.vertex_shader), low(input.pixel_shader), high(input.pixel_shader),
++            std::bit_cast<u32>(v.x), std::bit_cast<u32>(v.y), std::bit_cast<u32>(v.width),
++            std::bit_cast<u32>(v.height), std::bit_cast<u32>(v.minDepth), std::bit_cast<u32>(v.maxDepth)};
++        write(row);
++        if (!input.bytes.empty()) {
++          out.write(reinterpret_cast<const char*>(input.bytes.data()), input.bytes.size());
++        }
++        bytes += sizeof(row) + input.bytes.size();
++      }
++    }
++    out.close();
++    std::error_code error;
++    if (out) std::filesystem::rename(temporary, ledger, error);
++    if (!out || error) {
++      std::error_code ignored;
++      std::filesystem::remove(temporary, ignored);
++      AbandonBoardWideShadow("paired draw input publication failed");
++      return;
++    }
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-PAIRED",
++        "written frame=%llu upper=%llu lower=%llu completed=%llu bytes=%zu path=%s",
++        static_cast<unsigned long long>(wide.frame),
++        static_cast<unsigned long long>(wide.submissions[0]),
++        static_cast<unsigned long long>(wide.submissions[1]),
++        static_cast<unsigned long long>(completed), bytes, ledger.string().c_str());
++  }
+   const u64 shadow_color = std::bit_cast<u64>(static_cast<const VulkanRenderTarget&>(*wide.color).GetImage());
+   const u64 shadow_depth = std::bit_cast<u64>(static_cast<const VulkanRenderTarget&>(*wide.depth).GetImage());
+   const u64 guest_color = std::bit_cast<u64>(seed.color_image);
