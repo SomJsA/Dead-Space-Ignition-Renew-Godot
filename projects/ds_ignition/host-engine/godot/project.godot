@@ -1,7 +1,13 @@
 config_version=5
 
 [application]
-config/name="HLEIG host scene calibration"
+config/name="HLEIG Godot"
+run/main_scene="res://host_client.tscn"
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
 
 [rendering]
 renderer/rendering_method="gl_compatibility"

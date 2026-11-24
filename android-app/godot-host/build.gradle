@@ -1,0 +1,105 @@
+plugins {
+    id 'com.android.application'
+}
+
+def godotStage = layout.buildDirectory.dir('generated/client')
+def nativeStage = providers.gradleProperty('hleigGodotNative')
+def calibration = providers.gradleProperty('hleigAct13Fixture')
+def projectFiles = rootProject.file('../projects/ds_ignition/host-engine/godot')
+def descriptor = rootProject.file('../projects/ds_ignition/host-engine/native/hleig_act13.gdextension')
+def arm64Libraries = ['libhleig_host_state.so', 'libhleig_act13_extension.so']
+
+android {
+    namespace = 'com.hleig.godot.client'
+    compileSdkVersion 35
+    ndkVersion = '29.0.14206865'
+
+    defaultConfig {
+        applicationId = 'com.hleig.godot.client'
+        minSdkVersion 26
+        targetSdkVersion 35
+        versionCode 1
+        versionName '0.1'
+        if (calibration.isPresent()) {
+            applicationIdSuffix '.calibration'
+        }
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    androidResources {
+        ignoreAssetsPattern '!.svn:!.git:!.gitignore:!.ds_store:!*.scc:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
+
+    sourceSets {
+        main {
+            assets.srcDir(godotStage.map { it.dir('assets') })
+            jniLibs.srcDir(godotStage.map { it.dir('jniLibs') })
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+def stageGodotClient = tasks.register('stageGodotClient', Sync) {
+    into(godotStage)
+    from(projectFiles) {
+        include 'project.godot', 'host_client.gd', 'host_client.tscn',
+                'act13_state_feed.gd', 'act13_world_rays.gd'
+        if (calibration.isPresent()) {
+            include 'act13_feed_replay.gd', 'act13_mobile_calibration.gd',
+                    'act13_mobile_calibration.tscn'
+            filesMatching('project.godot') {
+                filter { line ->
+                    line.startsWith('run/main_scene=') ?
+                            'run/main_scene="res://act13_mobile_calibration.tscn"' : line
+                }
+            }
+        }
+        into 'assets'
+    }
+    from(descriptor) { into 'assets' }
+    from({ file(nativeStage.getOrElse('missing-native-stage')) }) {
+        include arm64Libraries
+        into 'jniLibs/arm64-v8a'
+    }
+    if (calibration.isPresent()) {
+        from({ file(calibration.get()) }) {
+            rename { 'act13_fixture.json' }
+            into 'assets'
+        }
+    }
+    doFirst {
+        if (!nativeStage.isPresent() ||
+                arm64Libraries.any { !new File(file(nativeStage.get()), it).isFile() }) {
+            throw new GradleException('Set hleigGodotNative to the Android ARM64 CMake install bin directory')
+        }
+        if (calibration.isPresent() && !file(calibration.get()).isFile()) {
+            throw new GradleException('hleigAct13Fixture must be a local paired_binary32 recall fixture')
+        }
+    }
+    doLast {
+        // These staged scripts use explicit preloads and declare no global classes.
+        def classCache = godotStage.get().file('assets/.godot/global_script_class_cache.cfg').asFile
+        classCache.parentFile.mkdirs()
+        classCache.setText('list=[]\n', 'UTF-8')
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn(stageGodotClient)
+}
+
+dependencies {
+    implementation 'org.godotengine:godot:4.7.2.stable'
+    implementation 'androidx.fragment:fragment:1.8.6'
+}
