@@ -220,6 +220,7 @@ Java_com_hleig_godot_client_HostedTitlePlugin_nativeRun(
 extern "C" JNIEXPORT void JNICALL
 Java_com_hleig_godot_client_HostedTitlePlugin_nativeStop(JNIEnv*, jclass) {
   ds_ignition::SetHostedPadButtons(0);
+  ds_ignition::ResetHostedMovieConfirm();
   hosted_stop_requested.store(true);
   const auto phase = hosted_phase.load();
   if (phase == HostedPhase::kStarting || phase == HostedPhase::kRunning) {

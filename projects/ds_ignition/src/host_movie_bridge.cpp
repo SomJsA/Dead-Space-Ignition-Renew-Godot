@@ -23,6 +23,9 @@ jmethodID g_start_method = nullptr;
 jmethodID g_start_async_method = nullptr;
 jmethodID g_enabled_method = nullptr;
 jmethodID g_state_method = nullptr;
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+jmethodID g_finish_skip_method = nullptr;
+#endif
 
 bool ReadBooleanProperty(const char *name) {
   char value[PROP_VALUE_MAX]{};
@@ -109,6 +112,10 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
         g_enabled_method = nullptr;
         g_state_method = nullptr;
       }
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+      g_finish_skip_method = env->GetStaticMethodID(bridge, "finishSkipForNative", "()V");
+      if (!g_finish_skip_method) env->ExceptionClear();
+#endif
     }
   }
   return JNI_VERSION_1_6;
@@ -211,6 +218,20 @@ int HostMoviePollState() {
   }
   return static_cast<int>(state);
 }
+
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+void HostMovieFinishSkip() {
+  JNIEnv *env = GetJniEnv();
+  jclass bridge = env ? GetBridgeClass(env) : nullptr;
+  if (bridge && g_finish_skip_method) {
+    env->CallStaticVoidMethod(bridge, g_finish_skip_method);
+    if (env->ExceptionCheck()) {
+      env->ExceptionDescribe();
+      env->ExceptionClear();
+    }
+  }
+}
+#endif
 
 void* HostMovieJniEnv() {
   return GetJniEnv();

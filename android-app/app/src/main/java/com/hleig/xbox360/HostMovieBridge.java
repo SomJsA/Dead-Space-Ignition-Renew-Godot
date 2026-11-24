@@ -25,6 +25,7 @@ public final class HostMovieBridge {
     private static final int STATE_IDLE = 0;
     private static final int STATE_PLAYING = 1;
     private static final int STATE_FINISHED = 2;
+    private static final int STATE_SKIP_REQUESTED = 3;
     private static final int STATE_ERROR = -1;
 
     private static final Object LOCK = new Object();
@@ -32,6 +33,7 @@ public final class HostMovieBridge {
 
     private static volatile Presentation presentation;
     private static PendingMovie pendingMovie;
+    private static String pendingSkip;
     private static TextureView movieView;
     private static TextView subtitleView;
     private static MediaPlayer mediaPlayer;
@@ -83,6 +85,7 @@ public final class HostMovieBridge {
         synchronized (LOCK) {
             ownerPaused = false;
             pendingMovie = null;
+            pendingSkip = null;
             presentation = new Presentation(owner, root, dataRoot, hostSchedulesPlayback);
         }
     }
@@ -134,7 +137,15 @@ public final class HostMovieBridge {
     }
 
     public static int getStateForNative() {
-        return state;
+        synchronized (LOCK) {
+            return pendingSkip == null ? state : STATE_SKIP_REQUESTED;
+        }
+    }
+
+    public static void finishSkipForNative() {
+        synchronized (LOCK) {
+            if (pendingSkip != null) finish(generation, STATE_FINISHED, pendingSkip);
+        }
     }
 
     public static void detach(Activity owner) {
@@ -150,6 +161,7 @@ public final class HostMovieBridge {
         synchronized (LOCK) {
             token = ++generation;
             pendingMovie = null;
+            pendingSkip = null;
             state = STATE_ERROR;
             LOCK.notifyAll();
         }
@@ -197,6 +209,7 @@ public final class HostMovieBridge {
         synchronized (LOCK) {
             if (presentation != current) return false;
             token = ++generation;
+            pendingSkip = null;
             state = STATE_PLAYING;
             Log.i(TAG, "Staging " + movie + " token=" + token);
             if (current.hostSchedulesPlayback) {
@@ -284,7 +297,7 @@ public final class HostMovieBridge {
         view.setFocusableInTouchMode(true);
         view.setOnTouchListener((unused, event) -> {
             if (event.getAction() == MotionEvent.ACTION_UP) {
-                finish(token, STATE_FINISHED, "touch skip");
+                requestSkip(current, token, "touch skip");
             }
             return true;
         });
@@ -296,7 +309,7 @@ public final class HostMovieBridge {
                     || keyCode == KeyEvent.KEYCODE_DPAD_CENTER
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_SPACE) {
-                finish(token, STATE_FINISHED, "key skip");
+                requestSkip(current, token, "key skip");
                 return true;
             }
             return false;
@@ -414,11 +427,25 @@ public final class HostMovieBridge {
         }
     }
 
+    private static void requestSkip(Presentation current, int token, String reason) {
+        if (!current.hostSchedulesPlayback) {
+            finish(token, STATE_FINISHED, reason);
+            return;
+        }
+        synchronized (LOCK) {
+            if (token == generation && state == STATE_PLAYING && pendingSkip == null) {
+                pendingSkip = reason;
+                Log.i(TAG, "Skip requested token=" + token + " reason=" + reason);
+            }
+        }
+    }
+
     private static void finish(int token, int finalState, String reason) {
         synchronized (LOCK) {
-            if (token != generation) {
+            if (token != generation || state != STATE_PLAYING) {
                 return;
             }
+            pendingSkip = null;
             state = finalState;
             LOCK.notifyAll();
         }

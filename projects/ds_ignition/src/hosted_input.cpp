@@ -18,12 +18,17 @@ constexpr PadDeviceID kHostedPad{1};
 constexpr uint16_t kButtons = kPadDPadUp | kPadDPadDown | kPadDPadLeft | kPadDPadRight |
     kPadStart | kPadBack | kPadA | kPadB | kPadX | kPadY;
 std::atomic<uint16_t> pressed{0};
+enum class MovieConfirm { kIdle, kPress, kRelease, kAcknowledged };
+std::atomic<MovieConfirm> movie_confirm{MovieConfirm::kIdle};
 
 class HostedPadDriver final : public IInputDriver {
  public:
   std::string_view GetName() const override { return "hleig-hosted"; }
   Result<void> Initialize(IDriverContext&) override { return Ok(); }
-  void Shutdown() override { pressed.store(0, std::memory_order_relaxed); }
+  void Shutdown() override {
+    pressed.store(0, std::memory_order_relaxed);
+    ResetHostedMovieConfirm();
+  }
   u64 GetDeviceRevision() const override { return 1; }
 
   void EnumerateDevices(std::vector<PadDevice>& out) override {
@@ -35,7 +40,8 @@ class HostedPadDriver final : public IInputDriver {
 
   Result<PadState> GetDeviceState(PadDeviceID id) override {
     if (id != kHostedPad) return Err<PadState>(ErrorCategory::kNotFound, "Unknown hosted pad");
-    const uint16_t buttons = pressed.load(std::memory_order_relaxed);
+    uint16_t buttons = pressed.load(std::memory_order_relaxed);
+    if (movie_confirm.load() == MovieConfirm::kPress) buttons |= kPadA;
     if (buttons != last_read_) {
       last_read_ = buttons;
       __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED", "original_pad_read buttons=%04x",
@@ -85,5 +91,22 @@ rex::IModule& HostedInputModule() {
 
 void SetHostedPadButtons(uint32_t buttons) {
   pressed.store(static_cast<uint16_t>(buttons) & kButtons, std::memory_order_relaxed);
+}
+
+bool AdvanceHostedMovieConfirm() {
+  auto idle = MovieConfirm::kIdle;
+  movie_confirm.compare_exchange_strong(idle, MovieConfirm::kPress);
+  return movie_confirm.load() == MovieConfirm::kAcknowledged;
+}
+
+void ObserveHostedMovieButtons(uint16_t buttons) {
+  const bool confirm = (buttons & kPadA) != 0;
+  auto expected = confirm ? MovieConfirm::kPress : MovieConfirm::kRelease;
+  movie_confirm.compare_exchange_strong(
+      expected, confirm ? MovieConfirm::kRelease : MovieConfirm::kAcknowledged);
+}
+
+void ResetHostedMovieConfirm() {
+  movie_confirm.store(MovieConfirm::kIdle);
 }
 }  // namespace ds_ignition

@@ -20,6 +20,10 @@
 #include "host_movie_bridge.h"
 #include "runtime_script_probe.h"
 
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#include "hosted_input.h"
+#endif
+
 #if REX_PLATFORM_ANDROID
 #include <android/log.h>
 #include <sys/system_properties.h>
@@ -1022,6 +1026,10 @@ REX_HOOK_RAW(sub_824C1E58) {
 }
 
 REX_HOOK_RAW(sub_824C19C8) {
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+  const bool observe_movie_buttons = ctx.r4.u32 && host_movie_active.load();
+  const u16 movie_buttons = observe_movie_buttons ? ReadGuestU16(base, ctx.r4.u32 + 4) : 0;
+#endif
   if (MovieTraceEnabled() && ctx.r4.u32) {
     const u16 buttons = ReadGuestU16(base, ctx.r4.u32 + 4);
     static std::atomic<u16> last_a_buttons{0};
@@ -1034,6 +1042,9 @@ REX_HOOK_RAW(sub_824C19C8) {
     }
   }
   __imp__sub_824C19C8(ctx, base);
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+  if (observe_movie_buttons) ds_ignition::ObserveHostedMovieButtons(movie_buttons);
+#endif
 }
 
 REX_HOOK_RAW(sub_8243DE28) {
@@ -1137,6 +1148,9 @@ REX_HOOK_RAW(sub_824AE9B8) {
   EndPcSubtitleClock();
 #endif
   host_movie_active = false;
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+  ds_ignition::ResetHostedMovieConfirm();
+#endif
   host_movie_splash_relay_pending = false;
   host_movie_splash_relay_sent = false;
   host_movie_splash_relay_eligible = false;
@@ -1249,7 +1263,16 @@ REX_HOOK_RAW(sub_824E5D08) {
   UpdatePcSubtitleClock(base, handle);
 #endif
   if (host_movie_active.load()) {
-    const int state = HostMoviePollState();
+    int state = HostMoviePollState();
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+    if (state == kHostMovieSkipRequested &&
+        (host_movie_splash_relay_eligible.load() || ds_ignition::AdvanceHostedMovieConfirm())) {
+      // Keep the platform movie active until the original input handler has
+      // seen the button press and release. Splash uses its existing callback.
+      HostMovieFinishSkip();
+      state = HostMoviePollState();
+    }
+#endif
     static int last_state = -2;
     if (MovieTraceEnabled() &&
         (state == 2 || state == -1 || state != last_state)) {
@@ -1258,6 +1281,9 @@ REX_HOOK_RAW(sub_824E5D08) {
     last_state = state;
     if (state == 2 || state == -1) {
       host_movie_active = false;
+#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+      ds_ignition::ResetHostedMovieConfirm();
+#endif
       if (MovieTraceEnabled()) {
         MovieTrace("host asynchronous playback ended state=%d handle=0x%08X",
                    state, handle);
