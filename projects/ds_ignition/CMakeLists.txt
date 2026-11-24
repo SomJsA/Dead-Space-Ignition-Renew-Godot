@@ -14,6 +14,7 @@ option(
   HLEIG_LEADERBOARD_TRACE_TEST_ONLY
   "Build the default-off leaderboard request trace hooks"
   OFF)
+option(HLEIG_GODOT_STATE_BRIDGE "Publish original Act 13 updates to an attached Godot client" OFF)
 
 if (REXSDK_DIR)
   add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
@@ -67,6 +68,11 @@ if (HLEIG_LEADERBOARD_TRACE_TEST_ONLY)
 endif()
 rexglue_setup_host_library(ds_ignition_common)
 target_include_directories(ds_ignition_common PRIVATE src)
+if (ANDROID AND HLEIG_GODOT_STATE_BRIDGE)
+  add_subdirectory(host-engine/native)
+  target_compile_definitions(ds_ignition_common PRIVATE HLEIG_GODOT_STATE_BRIDGE=1)
+  target_link_libraries(ds_ignition_common PUBLIC hleig_host_state)
+endif ()
 if (ANDROID)
   target_link_libraries(ds_ignition_common PUBLIC SDL3::SDL3-shared)
 endif ()

@@ -2,6 +2,10 @@
 #include "host_scene_draw_lease.h"
 #include "host_scene_hardware_crack.h"
 
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+#include "hleig_host_state.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -52,6 +56,49 @@ bool HardwareCrackHostEngineEnabled() {
   }();
   return enabled;
 }
+
+uint64_t Act13HostSession() {
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+  return hleig_act13_active_session();
+#else
+  return 0;
+#endif
+}
+
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+void PublishAct13HostState(uint64_t session, const HostHardwareCrackSnapshot& snapshot,
+                          const HostHardwareCrackAct13Frame& frame) {
+  static_assert(kHardwareCrackBeams == HLEIG_ACT13_EMITTERS);
+  static_assert(kHardwareCrackBeamLegs == HLEIG_ACT13_MAX_LEGS);
+  static_assert(kHardwareCrackToolSlotCount == HLEIG_ACT13_TOOLS);
+  HleigAct13State state{};
+  state.schema = HLEIG_ACT13_SCHEMA;
+  state.size = sizeof(state);
+  state.session = session;
+  state.phase = HLEIG_ACT13_FRAME;
+  state.generation = frame.generation;
+  state.update = frame.guest_update_epoch;
+  state.owner = snapshot.owner;
+  state.scene = snapshot.scene;
+  state.scene_timer = snapshot.scene_timer;
+  state.latch_timer = snapshot.latch_timer;
+  state.cursor_column = snapshot.cursor_column;
+  state.cursor_row = snapshot.cursor_row;
+  for (size_t index = 0; index < frame.inventory.size(); ++index) {
+    const auto& tool = frame.inventory[index];
+    state.tools[index] = {tool.available, tool.limit, tool.locked ? 1u : 0u};
+  }
+  for (size_t index = 0; index < frame.world_beams.size(); ++index) {
+    const auto& beam = frame.world_beams[index];
+    state.leg_count[index] = static_cast<uint32_t>(beam.count);
+    for (size_t leg = 0; leg < beam.count; ++leg) {
+      std::ranges::copy(beam.legs[leg].start, state.legs[index][leg]);
+      std::ranges::copy(beam.legs[leg].end, state.legs[index][leg] + 3);
+    }
+  }
+  hleig_act13_publish(&state);
+}
+#endif
 
 void TraceAct13WorldRays(const HostHardwareCrackSnapshot& snapshot,
                          const HostHardwareCrackAct13Frame& frame) {
@@ -309,6 +356,13 @@ thread_local HardwareCrackRecordingScope* g_hardware_crack_recording = nullptr;
 std::atomic<u64> g_hardware_crack_recording_ids{1};
 
 void RevokeHardwareCrackTicketLocked(HostHardwareCrackRevokeReason reason) {
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+  if (const auto session = Act13HostSession(); session && reason != HostHardwareCrackRevokeReason::kNone) {
+    const bool retire = reason != HostHardwareCrackRevokeReason::kFocusLost &&
+                        reason != HostHardwareCrackRevokeReason::kSnapshotInvalid;
+    hleig_act13_invalidate(session, static_cast<uint32_t>(reason), retire);
+  }
+#endif
   g_hardware_crack_ticket_publisher.Revoke(
       reason, g_hardware_crack_state.lifecycle.completion_epoch);
   ResetHardwareCrackDrawShadow();
@@ -491,7 +545,7 @@ void HostSceneHardwareCrackFrameCommitted(uint64_t ticket_sequence, uint64_t lea
 
 void HostSceneHardwareCrackWindowPaused() {
   std::lock_guard lock(g_hardware_crack_mutex);
-  if (g_hardware_crack_last_view_offer) {
+  if (g_hardware_crack_last_view_offer || Act13HostSession()) {
     constexpr auto reason = HostHardwareCrackRevokeReason::kFocusLost;
     InvalidateHardwareCrackLease(g_hardware_crack_state, reason);
     RevokeHardwareCrackTicketLocked(reason);
@@ -984,8 +1038,7 @@ REX_EXTERN(__imp__sub_82467A48);
 // Capture the original emitter update and its raycast calls. These hooks use
 // the original function arguments; they do not depend on a generated stack layout.
 REX_HOOK_RAW(sub_82469850) {
-  const bool capture = HardwareCrackHostEngineEnabled() &&
-      g_act13_scene_capture.BeginEmitter(RuntimeReader(base), ctx.r3.u32);
+  const bool capture = g_act13_scene_capture.BeginEmitter(RuntimeReader(base), ctx.r3.u32);
   __imp__sub_82469850(ctx, base);
   if (capture) g_act13_scene_capture.EndEmitter();
 }
@@ -1009,23 +1062,26 @@ REX_HOOK_RAW(sub_8247F4A8) {
   const u32 owner = ctx.r3.u32;
   const auto caller = ctx.lr;
   if (!ds_ignition::room::BeforeHardwareRoomUpdate(ctx, base)) return;
-  const bool host_engine = HardwareCrackHostEngineEnabled() && HostSceneHardwareCrackProbeEnabled();
+  const auto host_session = Act13HostSession();
+  const bool probe = host_session || HostSceneHardwareCrackProbeEnabled();
+  const bool diagnostic_capture = HardwareCrackHostEngineEnabled();
+  const bool host_engine = host_session || (diagnostic_capture && probe);
   if (host_engine) g_act13_scene_capture.BeginUpdate(owner);
   __imp__sub_8247F4A8(ctx, base);
   ds_ignition::room::AfterHardwareRoomUpdate(owner, caller);
-  if (HostSceneHardwareCrackProbeEnabled()) {
+  if (probe) {
     static thread_local auto next_overlay_publish =
         std::chrono::steady_clock::time_point{};
     static thread_local auto next_diagnostic_log =
         std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
-    const bool overlay_enabled = HostSceneHardwareCrackOverlayEnabled();
+    const bool overlay_enabled = !host_session && HostSceneHardwareCrackOverlayEnabled();
     const bool publish_overlay = now >= next_overlay_publish;
     if (publish_overlay) {
       next_overlay_publish = now + (overlay_enabled ? kHardwareCrackOverlayPublishInterval
                                                      : kHardwareCrackDiagnosticInterval);
     }
-    const bool trace_update = now >= next_diagnostic_log;
+    const bool trace_update = (!host_session || diagnostic_capture) && now >= next_diagnostic_log;
     if (trace_update) {
       next_diagnostic_log = now + kHardwareCrackDiagnosticInterval;
     }
@@ -1041,6 +1097,9 @@ REX_HOOK_RAW(sub_8247F4A8) {
         HostHardwareCrackRevokeReason::kSnapshotInvalid;
     bool rearmed_from_fallback = false;
     bool revoke_published = false;
+    HostHardwareCrackAct13Frame act13_frame{};
+    bool has_scene = false;
+    const RuntimeReader scene_reader(base);
     {
       RuntimeReader reader(base);
       std::lock_guard lock(g_hardware_crack_mutex);
@@ -1114,14 +1173,17 @@ REX_HOOK_RAW(sub_8247F4A8) {
       valid_ticket_streak =
           g_hardware_crack_state.lifecycle.valid_ticket_streak;
       phase = g_hardware_crack_state.lifecycle.phase;
+      if (host_engine && !read_valid) g_act13_scene_capture = {};
+      has_scene = host_engine && read_valid &&
+          g_act13_scene_capture.Finish(reader, snapshot, act13_frame);
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+      if (host_session && ticket_ready && has_scene) {
+        PublishAct13HostState(host_session, snapshot, act13_frame);
+      }
+#endif
     }
-    HostHardwareCrackAct13Frame act13_frame{};
-    const RuntimeReader scene_reader(base);
-    if (host_engine && !read_valid) g_act13_scene_capture = {};
-    const bool has_scene = host_engine && read_valid &&
-        g_act13_scene_capture.Finish(scene_reader, snapshot, act13_frame);
     if (ticket_ready) {
-      if (publish_overlay) {
+      if (publish_overlay && !host_session) {
         HostHardwareCrackToolInventory inventory{};
         const bool has_inventory = !has_scene && overlay_enabled &&
             ReadHardwareCrackTools(scene_reader, snapshot, inventory);

@@ -1,4 +1,8 @@
 #include "host_scene_bridge.h"
+
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+#include "hleig_host_state.h"
+#endif
 #include "host_movie_bridge.h"
 
 #include <rex/platform.h>
@@ -113,6 +117,11 @@ void HostScenePublishOverridePreview(std::span<const std::byte> snapshot,
 }
 
 bool HostSceneHardwareCrackProbeEnabled() {
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+  if (hleig_act13_active_session()) {
+    return true;
+  }
+#endif
   static const bool enabled = [] {
     char value[PROP_VALUE_MAX] = {};
     const bool sampled =
