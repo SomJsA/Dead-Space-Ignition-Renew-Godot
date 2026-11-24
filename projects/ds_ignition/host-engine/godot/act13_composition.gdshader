@@ -1,0 +1,51 @@
+shader_type canvas_item;
+render_mode unshaded, blend_disabled;
+
+uniform sampler2D board : repeat_disable, filter_linear;
+uniform sampler2D distortion : repeat_disable, filter_linear;
+uniform sampler2D glow0 : repeat_disable, filter_linear;
+uniform sampler2D glow1 : repeat_disable, filter_linear;
+uniform sampler2D glow2 : repeat_disable, filter_linear;
+
+uniform vec2 uv_origin;
+uniform vec2 uv_horizontal = vec2(1.0, 0.0);
+uniform vec2 uv_vertical = vec2(0.0, 1.0);
+
+uniform vec3 glow0_weight = vec3(1.0);
+uniform vec3 glow1_weight = vec3(1.0);
+uniform vec3 glow2_weight = vec3(1.0);
+uniform vec3 scene_scale = vec3(1.0);
+uniform vec3 scene_bias = vec3(0.0);
+uniform vec2 saturation = vec2(1.0);
+uniform vec3 position_and_board = vec3(0.0, 2.0, 0.0);
+uniform vec4 luma_and_brightness = vec4(0.114, 0.299, 0.587, 0.5);
+uniform bool flat_composition = false;
+
+vec3 read_glow(sampler2D image, vec2 coordinate) {
+	return texture(image, coordinate + 0.5 / vec2(textureSize(image, 0))).rgb;
+}
+
+vec3 adjust_saturation(vec3 rgb, float scale) {
+	float gray = dot(rgb, luma_and_brightness.yzx);
+	return (rgb - vec3(gray)) * scale + vec3(gray);
+}
+
+void fragment() {
+	vec2 uv = uv_origin + UV.x * uv_horizontal + UV.y * uv_vertical;
+	vec4 base = texture(board, uv);
+	vec3 glow = read_glow(glow2, uv);
+	vec3 middle_glow = read_glow(glow1, uv);
+	vec3 fine_glow = read_glow(glow0, uv);
+	if (flat_composition) {
+		COLOR = vec4(base.rgb + (glow + middle_glow + fine_glow), base.a);
+	} else {
+		vec3 shift_data = texture(distortion, uv).rgb;
+		vec2 displaced = uv + (shift_data.xy * position_and_board.z + position_and_board.x) * shift_data.z;
+		float weight = texture(distortion, displaced).a;
+		base += (texture(board, displaced) - base) * (weight * weight);
+		glow = glow * glow2_weight + middle_glow * glow1_weight + fine_glow * glow0_weight;
+		glow = adjust_saturation(glow, saturation.x);
+		vec3 rgb = (2.0 * glow + base.rgb * position_and_board.y) * scene_scale + scene_bias;
+		COLOR = vec4(adjust_saturation(rgb, saturation.y) * luma_and_brightness.w, base.a);
+	}
+}

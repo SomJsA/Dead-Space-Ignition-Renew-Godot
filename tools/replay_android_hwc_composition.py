@@ -31,7 +31,7 @@ def f32(word):
     return struct.unpack("<f", struct.pack("<I", word))[0]
 
 
-def parse(path):
+def parse(path, *, write_metadata=True):
     raw = path.read_bytes()
     header_length, = struct.unpack_from("<I", raw)
     header = raw[4:4 + header_length].decode("ascii")
@@ -87,7 +87,8 @@ def parse(path):
             rgb[..., c] if c < 4 else np.full((height, width), 0 if c == 4 else 255, dtype=np.uint8)
             for c in channel
         ], axis=-1)
-    path.with_suffix(".metadata.txt").write_text(header, encoding="ascii")
+    if write_metadata:
+        path.with_suffix(".metadata.txt").write_text(header, encoding="ascii")
     return vertices, registers, fetch, constants, images, reference
 
 
@@ -138,7 +139,7 @@ def texture_sample(image, fetch, uv, half_texel=0.0):
     return top + (bottom - top) * wy
 
 
-def output_uvs(inputs, correction):
+def texture_coordinate_affine(inputs):
     vertices, regs, _, _, _, reference = inputs
     flags = regs[0x2206]
     scales = [f32(regs[reg]) if flags & (1 << bit) else 1.0
@@ -146,11 +147,15 @@ def output_uvs(inputs, correction):
     offsets = [f32(regs[reg]) if flags & (1 << bit) else 0.0
                for reg, bit in ((0x2110, 1), (0x2112, 3))]
     positions = vertices[:, :2] * scales + offsets
-    affine = np.linalg.solve(np.column_stack([positions, np.ones(3)]), vertices[:, 2:])
+    return np.linalg.solve(np.column_stack([positions, np.ones(3)]), vertices[:, 2:]).astype(np.float32)
+
+
+def output_uvs(inputs, correction):
+    affine = texture_coordinate_affine(inputs)
+    reference = inputs[-1]
     height, width, _ = reference.shape
     x = np.arange(width, dtype=np.float32)[None, :, None] + 0.5 - correction
     y = np.arange(height, dtype=np.float32)[:, None, None] + 0.5 - correction
-    affine = affine.astype(np.float32)
     return x * affine[0] + y * affine[1] + affine[2]
 
 

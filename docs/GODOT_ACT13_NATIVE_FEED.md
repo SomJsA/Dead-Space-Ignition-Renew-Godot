@@ -140,3 +140,19 @@ Act 13 的原版环境在两段棋盘前景绘制之前已经分离。取证目�
 在 Adreno 610 的 Gradle 调试包中，三张实时镜片状态不同的截图各抽样 204,160 个环境像素。按真机视口对齐后均逐通道匹配原版背景。37 个原版输入覆盖 4,516 个 SurfaceFlinger 相邻实显间隔，约 89.78 FPS，p99 为 11.20 ms。原版逻辑约每秒 60 步。采样负载包括原版环境、当前导入的棋盘前景、实时镜片和光路校准层。通关后原版完成 2,048 字节写入、关闭并重新打开存档。独立冷启动读回同一存档与头部，并续到 `Hack_1_5.crack`。测试后已恢复宿主应用、原档并熄屏。
 
 桌面回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-receivers/desktop-backdrop-verification.json`，Android 回执在同一目录的 `hosted-backdrop`。原版接收器采集边界记录在 `physical-receivers/receiver-capture-boundary.json`。棋盘柜、接收器亮起材质、原版 HUD 和结算画面仍需继续验证。
+
+## 双端复验原版最终合成
+
+接收器取证改在原版最终合成绘制处读回。每次请求保存该绘制实际采样的五张原版纹理、顶点与像素常量，并等待原版输出 resolve 的提交退役。这样可以直接以最终合成的输入和输出做对照。原版同一进程与场景采得红灯熄灭／亮起的第 788／837 帧、绿灯熄灭／亮起的第 1007／1059 帧。每次采集前后的原版逻辑样本都确认同一个接收器状态。采完红灯后转开一面镜片，再运行绿灯路线，使两种亮起状态可以各自稳定呈现。
+
+`tools/export_act13_compositor_capture.py` 解码原版纹理及采样坐标。Godot 着色器用相同的线性夹边采样、辉光半像素偏移、色调和畸变权重。四帧的畸变遮罩为零且色调系数满足等价条件，实际走棋盘加三张辉光纹理的简化计算。保留畸变与加权色调的分支，并用独立标量计算复验。
+
+```powershell
+python -B tools/export_act13_compositor_capture.py $OriginalCapture $LocalFixture
+& $Godot --path projects/ds_ignition/host-engine/godot --rendering-method gl_compatibility `
+    --script res://act13_composition_replay.gd -- "$LocalFixture/composition.json" $GodotOutput
+```
+
+Windows OpenGL 与原厂 Adreno 610 的 Godot OpenGL ES 对相同输入渲染，四帧各比较 921,600 个 RGBA 像素。两端八次比较的最大通道差均为 1。窗口内红、绿接收器点亮前后的棋盘输入像素均有变化，三张辉光纹理也都有变化。原始读回、场景回执、Windows 与 Android 像素对照和安装还原回执保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-receiver-composition`，见 `godot-compositor-cross-platform.json`。原版应用、六份原档与调试属性已恢复，独立 Godot 复验包已卸载，设备已熄屏。
+
+这组证据覆盖最终合成。接收器亮起的实时绘制及三层辉光的生成仍需绑定到原版状态，完整画面的 30 FPS 仍需以实战验收。
