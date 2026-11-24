@@ -1,0 +1,95 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -70,6 +70,18 @@
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
+ 
+ namespace rex::gpu::vulkan {
++
++#if REX_PLATFORM_ANDROID
++namespace {
++struct BoardReflectionFetches {
++  u64 frame = 0;
++  u32 request = 0;
++  std::array<xenos::TextureFetch, 3> fetches{};
++  std::array<u64, 3> submissions{};
++};
++thread_local BoardReflectionFetches board_reflections;
++}
++#endif
+ 
+ namespace {
+ 
+@@ -4522,6 +4534,37 @@
+       }
+     }
+   }
++
++  if (pixel_shader && (used_texture_mask & (UINT32_C(1) << 15))) {
++    const auto vertex_hash = vertex_shader->GetUcodeDataHash();
++    const auto pixel_hash = pixel_shader->GetUcodeDataHash();
++    const bool pcb = vertex_hash == 0xA12796ADB963C98Cull && pixel_hash == 0x1AE9F37F50FD9333ull &&
++                     index_count == 2376;
++    const bool shell = vertex_hash == 0x5A0221CF9CEC23AFull && pixel_hash == 0x7A2260DD3B876C94ull &&
++                       index_count == 6531;
++    const bool component = vertex_hash == 0x0098C512876ECECDull &&
++                           pixel_hash == 0x9C0E10E9D9B88F8Bull;
++    if (pcb || shell || component) {
++      char mode[PROP_VALUE_MAX]{};
++      __system_property_get("debug.hleig.hwc_composition_capture", mode);
++      if (mode[0] >= '1' && mode[0] <= '4' && !mode[1]) {
++        const auto request = static_cast<u32>(mode[0] - '0');
++        if (board_reflections.frame != frame_current_ || board_reflections.request != request) {
++          board_reflections = {};
++          board_reflections.frame = frame_current_;
++          board_reflections.request = request;
++        }
++        const auto fetch = register_file_->GetTextureFetch(15);
++        if (fetch.dword_0 == 0x80824802 && fetch.dword_2 == 0x1407e03f &&
++            (fetch.dword_1 & 0xfff) == 0x086 && fetch.dword_3 == 0x01280c14 &&
++            fetch.dword_4 == 3 && fetch.dword_5 == 0x600) {
++          const size_t kind = pcb ? 0 : (shell ? 1 : 2);
++          board_reflections.fetches[kind] = fetch;
++          board_reflections.submissions[kind] = GetCurrentSubmission();
++        }
++      }
++    }
++  }
+   CaptureBoardComposition(*vertex_shader, pixel_shader, used_texture_mask, prim_type, index_count);
+ #endif
+   // Barriers submit after all commands that may dispatch or copy, then the render pass resumes.
+@@ -5886,7 +5929,7 @@
+   const auto& regs = *register_file_;
+   std::string metadata = std::format("HWC-COMPOSITION 1 {} {}\n", mode[0] - '0', frame_current_);
+   metadata += host_draw ? "renderer host\n" : "renderer guest\n";
+-  std::array<VkBufferCopy, 6> copies{};
++  std::array<VkBufferCopy, 9> copies{};
+   VkDeviceSize cursor = 0;
+   for (u32 slot = 0; slot < 5; ++slot) {
+     auto& copy = copies[slot];
+@@ -5918,6 +5961,25 @@
+   metadata += std::format("vertex {:08X} {} {} {}\n", vertex_address, cursor, vertex_length,
+                           static_cast<u32>(vertex_fetch.endian));
+   cursor += vertex_length;
++  constexpr VkDeviceSize cube_size = 64 * 64 * 4 * 6;
++  if (board_reflections.frame != frame_current_ || board_reflections.request != u32(mode[0] - '0') ||
++      !board_reflections.submissions[0] || !board_reflections.submissions[1] || !board_reflections.submissions[2] ||
++      cursor + cube_size * 3 + reference_length > capacity) {
++    return;
++  }
++  for (size_t cube = 0; cube < 3; ++cube) {
++    const auto& fetch = board_reflections.fetches[cube];
++    const VkDeviceSize address = VkDeviceSize(fetch.base_address) << 12;
++    if (!address || address + cube_size > SharedMemory::kBufferSize) {
++      return;
++    }
++    copies[6 + cube] = {address, cursor, cube_size};
++    metadata += std::format("cube {} {} {} {} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}\n",
++                            cube == 0 ? "pcb" : (cube == 1 ? "shell" : "component"), cursor, cube_size,
++                            board_reflections.submissions[cube], fetch.dword_0, fetch.dword_1,
++                            fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
++    cursor += cube_size;
++  }
+   const u32 pixel_constant_base = std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X);
+   for (u32 index : {0, 1, 2, 3, 4, 5, 254, 255}) {
+     metadata += std::format("constant {}", index);

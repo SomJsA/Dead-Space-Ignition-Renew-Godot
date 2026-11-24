@@ -28,6 +28,59 @@ void fragment() {
 }
 """
 
+const COMPONENT_SHADER := """
+shader_type spatial;
+render_mode unshaded, cull_disabled, fog_disabled;
+global uniform mat4 act13_camera_delta;
+uniform mat4 original_clip;
+uniform mat4 original_world;
+uniform mat3 original_normal_basis;
+uniform vec4 original_scissor;
+uniform sampler2D original_base : repeat_enable, filter_linear_mipmap;
+uniform samplerCube reflection_map : filter_linear;
+uniform vec3 eye;
+uniform vec3 directional[3];
+uniform vec3 directional_colors[3];
+uniform vec3 point_positions[2];
+uniform vec3 point_scales[2];
+uniform vec3 point_colors[2];
+uniform vec3 reflection_tint;
+uniform float diffuse_gain;
+uniform float specular_exponent;
+varying vec4 projected_clip;
+varying vec3 world_position;
+varying vec3 source_normal;
+
+void vertex() {
+	vec4 point = vec4(VERTEX, 1.0);
+	vec4 clip = act13_camera_delta * (original_clip * point);
+	POSITION = vec4(clip.x, -clip.y, clip.w - 2.0 * clip.z, clip.w);
+	projected_clip = clip;
+	world_position = (original_world * point).xyz;
+	source_normal = normalize(original_normal_basis * NORMAL);
+}
+
+void fragment() {
+	vec2 pixel = (projected_clip.xy / projected_clip.w * vec2(0.5, -0.5) + 0.5) * vec2(1280.0, 720.0);
+	if (any(lessThan(pixel, original_scissor.xy)) || any(greaterThanEqual(pixel, original_scissor.zw))) {
+		discard;
+	}
+	vec3 normal = normalize(source_normal);
+	vec3 reflected = reflect(normalize(world_position - eye), normal);
+	vec3 illumination = COLOR.rgb;
+	vec3 reflection = texture(reflection_map, reflected).rgb;
+	for (int i = 0; i < 3; ++i) {
+		illumination += clamp(directional_colors[i] * dot(normal, directional[i]), 0.0, 1.0);
+	}
+	for (int i = 0; i < 2; ++i) {
+		vec3 light_dir = normalize((point_positions[i] - world_position) * point_scales[i]);
+		illumination += clamp(point_colors[i] * dot(normal, light_dir), 0.0, 1.0);
+		reflection += point_colors[i] * pow(clamp(dot(reflected, light_dir), 0.0, 1.0), specular_exponent);
+	}
+	ALBEDO = texture(original_base, UV).rgb * illumination * diffuse_gain + reflection * reflection_tint;
+}
+"""
+
 static func load_base_bindings(path: String, geometry: Dictionary) -> Dictionary:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not manifest is Dictionary or manifest.frame != geometry.frame or manifest.pid != geometry.pid \
@@ -158,6 +211,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 		return {}
 	var shader := Shader.new()
 	shader.code = CAPTURE_SHADER
+	var component_lighting := _load_component_lighting(manifest_path.get_base_dir(), manifest)
 	var viewport := SubViewport.new()
 	viewport.size = SIZE
 	viewport.own_world_3d = true
@@ -173,6 +227,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 	var materials: Array[ShaderMaterial] = []
 	var textures := {}
 	var submitted_wide := {}
+	var lit_instances := 0
 	for record: Dictionary in manifest.instances:
 		var strip := int(record.get("strip", 0))
 		var id := Vector2i(strip, int(record.draw_ordinal))
@@ -205,6 +260,12 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 		instance.extra_cull_margin = 10000.0
 		var material := ShaderMaterial.new()
 		material.shader = shader
+		if not component_lighting.is_empty() and bindings.has(id):
+			var source: Dictionary = component_lighting.instances.get(str(id.y), {})
+			if source.get("mesh") == record.mesh:
+				instance.mesh = component_lighting.meshes[record.mesh]
+				_set_component_lighting(material, component_lighting, source)
+				lit_instances += 1
 		var columns: Array = record.clip_columns
 		material.set_shader_parameter("original_clip", Projection(
 			vector4(columns[0]), vector4(columns[1]), vector4(columns[2]), vector4(columns[3])))
@@ -226,6 +287,8 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 	var shared_meshes := 0
 	for name: String in strip_meshes[0]:
 		shared_meshes += int(strip_meshes[1].has(name))
+	if lit_instances > 0:
+		print("HLEIG_ACT13_COMPONENT_LIGHTING_READY draws=%d" % lit_instances)
 	return {"viewport": viewport, "materials": materials, "bounds": bounds,
 		"region": Rect2i(Vector2i.ZERO, SIZE) if paired else STRIP_SCISSORS[0],
 		"strips_drawn": strips_drawn, "shared_meshes": shared_meshes,
@@ -234,3 +297,81 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 
 static func vector4(values: Array) -> Vector4:
 	return Vector4(values[0], values[1], values[2], values[3])
+
+static func vector3(values: Array) -> Vector3:
+	return Vector3(values[0], values[1], values[2])
+
+static func vectors3(values: Array) -> PackedVector3Array:
+	var vectors := PackedVector3Array()
+	for value: Array in values:
+		vectors.append(vector3(value))
+	return vectors
+
+static func load_reflection(root: String, name: String, source: String, fetch: Array = []) -> Cubemap:
+	var manifest_path := root.path_join(name + ".json")
+	if not FileAccess.file_exists(manifest_path):
+		return null
+	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
+	var texture_path := root.path_join(name + ".rgba")
+	const EDGE := 64
+	const FACE_BYTES := EDGE * EDGE * 4
+	if (not manifest is Dictionary or manifest.get("schema") != 1 or manifest.get("size") != EDGE
+			or manifest.get("board_capture_sha256") != source
+			or (not fetch.is_empty() and manifest.get("reflection_fetch") != fetch)
+			or FileAccess.get_sha256(texture_path) != manifest.get("sha256")):
+		printerr("Invalid Act 13 reflection: ", name)
+		return null
+	var bytes := FileAccess.get_file_as_bytes(texture_path)
+	if bytes.size() != FACE_BYTES * 6:
+		return null
+	var images: Array[Image] = []
+	for face in range(6):
+		images.append(Image.create_from_data(EDGE, EDGE, false, Image.FORMAT_RGBA8,
+			bytes.slice(face * FACE_BYTES, (face + 1) * FACE_BYTES)))
+	var texture := Cubemap.new()
+	return texture if texture.create_from_images(images) == OK else null
+
+static func _load_component_lighting(root: String, board: Dictionary) -> Dictionary:
+	var path := root.path_join("component-lighting.json")
+	if not FileAccess.file_exists(path):
+		return {}
+	var material = JSON.parse_string(FileAccess.get_file_as_string(path))
+	var model := root.path_join("component-lighting.glb")
+	if (not material is Dictionary or material.get("schema") != 1
+			or material.get("board_capture_sha256") != board.capture_sha256
+			or material.get("source_frame") != board.frame
+			or not material.has_all(["instances", "lighting", "reflection_fetch"])
+			or FileAccess.get_sha256(model) != material.get("model_sha256")):
+		printerr("Invalid Act 13 component lighting")
+		return {}
+	var reflection := load_reflection(root, "component-reflection", board.capture_sha256, material.reflection_fetch)
+	if reflection == null:
+		return {}
+	var meshes := import_meshes(model)
+	const REQUIRED_FORMAT := Mesh.ARRAY_FORMAT_NORMAL | Mesh.ARRAY_FORMAT_COLOR | Mesh.ARRAY_FORMAT_TEX_UV
+	for row: Dictionary in material.instances.values():
+		var mesh: Mesh = meshes.get(row.mesh)
+		if (mesh == null or mesh.get_surface_count() != 1
+				or mesh.surface_get_format(0) & REQUIRED_FORMAT != REQUIRED_FORMAT):
+			printerr("Invalid mesh for Act 13 component lighting: ", row.mesh)
+			return {}
+	var shader := Shader.new()
+	shader.code = COMPONENT_SHADER
+	return {"instances": material.instances, "lighting": material.lighting, "reflection": reflection,
+		"meshes": meshes, "shader": shader}
+
+static func _set_component_lighting(material: ShaderMaterial, profile: Dictionary, source: Dictionary) -> void:
+	material.shader = profile.shader
+	var world: Array = source.world
+	var basis: Array = source.normal_basis
+	material.set_shader_parameter("original_world", Projection(
+		vector4(world[0]), vector4(world[1]), vector4(world[2]), vector4(world[3])))
+	material.set_shader_parameter("original_normal_basis", Basis(vector3(basis[0]), vector3(basis[1]), vector3(basis[2])))
+	material.set_shader_parameter("reflection_map", profile.reflection)
+	var lights: Dictionary = profile.lighting
+	for name in ["eye", "reflection_tint"]:
+		material.set_shader_parameter(name, vector3(lights[name]))
+	for name in ["directional", "directional_colors", "point_positions", "point_scales", "point_colors"]:
+		material.set_shader_parameter(name, vectors3(lights[name]))
+	for name in ["diffuse_gain", "specular_exponent"]:
+		material.set_shader_parameter(name, lights[name])

@@ -77,6 +77,7 @@ var viewport: SubViewport
 var region: Rect2i
 var counts: Array[int] = []
 var _digits: Array[Dictionary] = [{}, {}, {}]
+var _tool_hits: Array[Dictionary] = []
 
 func configure(path: String, board_capture: String, backdrop: Texture2D,
 		board: Texture2D = null, live_region := Rect2i(), first_draw_priority := 0) -> bool:
@@ -127,9 +128,13 @@ func configure(path: String, board_capture: String, backdrop: Texture2D,
 		material.shader = shaders[shader_key]
 		material.render_priority = first_draw_priority + materials.size()
 		var matrix: Array = row.clip
-		material.set_shader_parameter("original_clip", Projection(
+		var clip := Projection(
 			CapturedGeometry.vector4(matrix[0]), CapturedGeometry.vector4(matrix[1]),
-			CapturedGeometry.vector4(matrix[2]), CapturedGeometry.vector4(matrix[3])))
+			CapturedGeometry.vector4(matrix[2]), CapturedGeometry.vector4(matrix[3]))
+		material.set_shader_parameter("original_clip", clip)
+		# Each of the three captured case meshes has one upper-strip draw.
+		if with_optics and int(row.band) == 0 and row.texture == "hud_0146c000.dds":
+			_tool_hits.append({"clip": clip, "bounds": meshes[row.mesh].get_aabb()})
 		var strip: Rect2i = CapturedGeometry.STRIP_SCISSORS[int(row.band)]
 		material.set_shader_parameter("strip_y", Vector2(strip.position.y, strip.end.y))
 		material.set_shader_parameter("crop", Vector4(region.position.x, region.position.y, region.size.x, region.size.y))
@@ -158,6 +163,32 @@ func configure(path: String, board_capture: String, backdrop: Texture2D,
 		_add_mesh(meshes[manifest.draws[index].mesh], materials[index])
 	print("HLEIG_ACT13_HUD_TOOLS_READY draws=%d textures=%d" % [materials.size(), textures.size()])
 	return true
+
+func tool_at(pixel: Vector2, delta: Projection) -> int:
+	if _tool_hits.size() != 3 or counts.size() != 3:
+		return -1
+	var nearest := INF
+	var slot := -1
+	for index in _tool_hits.size():
+		var entry: Dictionary = _tool_hits[index]
+		var clip: Projection = delta * entry.clip
+		var box: AABB = entry.bounds
+		var lower := Vector2.INF
+		var upper := -Vector2.INF
+		for corner in range(8):
+			var point := box.get_endpoint(corner)
+			var ndc := clip * Vector4(point.x, point.y, point.z, 1.0)
+			if ndc.w <= 0.01:
+				return -1
+			var projected := (Vector2.ONE + Vector2(ndc.x, -ndc.y) / ndc.w) * DESIGN * 0.5
+			lower = lower.min(projected)
+			upper = upper.max(projected)
+		var hit := Rect2(lower, upper - lower)
+		var distance := pixel.distance_squared_to(hit.get_center())
+		if hit.has_point(pixel) and distance < nearest:
+			nearest = distance
+			slot = index
+	return slot
 
 func _set_lighting(material: ShaderMaterial, lighting: Dictionary) -> void:
 	material.set_shader_parameter("original_normal", _vector3(lighting.normal))

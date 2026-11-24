@@ -9,25 +9,43 @@ const HudTools = preload("res://act13_hud_tools.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
 const Cabinet = preload("res://act13_cabinet_calibration.gd")
 const BoardBacking = preload("res://act13_board_backing.gd")
+const PointerInput = preload("res://act13_pointer_input.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
+const CLIENT_CONFIG := "user://client.cfg"
 const CAPTURE_PAD_Y := 620.0
 const HALF_PIXEL := Projection(Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0),
 	Vector4(0, 0, 1, 0), Vector4(1.0 / 1280.0, -1.0 / 720.0, 0, 1))
 const PAD_BUTTONS := {"Start": 0x10, "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000,
 	"Up": 0x01, "Down": 0x02, "Left": 0x04, "Right": 0x08}
+const KEY_BUTTONS := {KEY_UP: 0x01, KEY_DOWN: 0x02, KEY_LEFT: 0x04, KEY_RIGHT: 0x08,
+	KEY_ENTER: 0x10, KEY_ESCAPE: 0x20, KEY_A: 0x1000, KEY_B: 0x2000, KEY_X: 0x4000, KEY_Y: 0x8000}
+const JOYPAD_BUTTONS := {JOY_BUTTON_DPAD_UP: 0x01, JOY_BUTTON_DPAD_DOWN: 0x02,
+	JOY_BUTTON_DPAD_LEFT: 0x04, JOY_BUTTON_DPAD_RIGHT: 0x08, JOY_BUTTON_START: 0x10, JOY_BUTTON_BACK: 0x20,
+	JOY_BUTTON_A: 0x1000, JOY_BUTTON_B: 0x2000, JOY_BUTTON_X: 0x4000, JOY_BUTTON_Y: 0x8000}
 
 var _feed := StateFeed.new()
 var _original: Object
 var _original_status := ""
 var _status_elapsed := 0.0
 var _buttons := 0
+var _keyboard_buttons := 0
+var _controller_buttons: Dictionary = {}
+var _sent_buttons := 0
+var _pointer := PointerInput.new()
+var _feed_silence := 0.0
+var _selected_tool := -1
+var _pressed_tool := -1
+var _pointer_down := false
+var _touch_index := -1
+var _board_keyboard_active := false
 var _visible_generation := 0
 var _printed_cursor := Vector2i(-1, -1)
 var _rays: RayLayer
 var _ray_reference: Projection
 var _camera_reference: Dictionary
 var _camera_packet := PackedByteArray()
+var _camera_delta := Projection.IDENTITY
 var _camera_draw: Dictionary
 var _ray_draw: Dictionary
 var _capture: Dictionary
@@ -72,6 +90,7 @@ func _ready() -> void:
 		_load_captured_geometry()
 	if Engine.has_singleton("HleigHostedTitle"):
 		_original = Engine.get_singleton("HleigHostedTitle")
+		Input.joy_connection_changed.connect(_controller_connection_changed)
 		for name: String in PAD_BUTTONS:
 			var button := Button.new()
 			button.text = name
@@ -95,13 +114,28 @@ func _process(delta: float) -> void:
 		return
 	var event := _feed.poll()
 	if event.is_empty():
+		_feed_silence += delta
+		if _feed_silence >= 0.25 and (_pointer.buttons != 0 or _pointer.cursor != PointerInput.INVALID):
+			_pointer.update({"phase": StateFeed.WAITING})
+			_clear_pointer_gesture()
+			_sync_board_keyboard()
+			_send_buttons()
 		return
+	_feed_silence = 0.0
 	if _rays != null:
 		_present_camera(event)
 		_present_rays(event)
 	if _capture_layer != null:
 		_present_captured_geometry(event)
 		_trace_original_board(event)
+	_pointer.update(event)
+	if event.phase != StateFeed.FRAME or event.reason == StateFeed.COMPLETION_REASON:
+		_clear_pointer_gesture()
+	_sync_board_keyboard()
+	if _manual_buttons() != 0 or (_original != null and OS.has_feature("android")
+			and _original.controllerConfirmPressed()):
+		_pointer.cancel()
+	_send_buttons()
 	match event.phase:
 		StateFeed.WAITING:
 			if _original == null:
@@ -170,6 +204,7 @@ func _present_camera(event: Dictionary) -> void:
 		delta = live * _camera_reference.inverse
 	_camera_packet = packet
 	_rays.camera = live
+	_camera_delta = delta
 	RenderingServer.global_shader_parameter_set("act13_camera_delta", delta)
 	_capture_dirty = true
 	if not packet.is_empty():
@@ -221,6 +256,14 @@ func _load_captured_geometry() -> void:
 		printerr("Invalid Act 13 draw capture")
 		return
 	var viewport: SubViewport = _capture.viewport
+	var samples := 2 if OS.has_feature("android") else 4
+	var config := ConfigFile.new()
+	if config.load(CLIENT_CONFIG) == OK:
+		var configured = config.get_value("rendering", "act13_msaa", samples)
+		if configured is int and configured in [0, 2, 4]:
+			samples = configured
+	viewport.msaa_3d = {0: Viewport.MSAA_DISABLED, 2: Viewport.MSAA_2X, 4: Viewport.MSAA_4X}[samples]
+	print("HLEIG_ACT13_BOARD_MSAA samples=%d" % samples)
 	if _capture.region.size == CapturedGeometry.SIZE and FileAccess.file_exists(CAPTURE_ROOT + "board-backing.json"):
 		if not BoardBacking.attach(CAPTURE_ROOT, _capture):
 			printerr("Invalid Act 13 backing capture")
@@ -412,12 +455,134 @@ func _stop_original() -> void:
 
 func _set_button(mask: int, down: bool) -> void:
 	_buttons = _buttons | mask if down else _buttons & ~mask
-	_original.setOriginalButtons(_buttons)
+	_pointer.cancel()
+	_send_buttons()
 
 func _reset_buttons() -> void:
 	_buttons = 0
-	if _original != null:
-		_original.setOriginalButtons(0)
+	_keyboard_buttons = 0
+	_controller_buttons.clear()
+	_pointer.update({"phase": StateFeed.WAITING})
+	_clear_pointer_gesture()
+	_sync_board_keyboard()
+	_send_buttons()
+
+func _manual_buttons() -> int:
+	var buttons := _buttons | _keyboard_buttons
+	for controller: int in _controller_buttons.values():
+		buttons |= controller
+	return buttons
+
+func _send_buttons() -> void:
+	var next := _manual_buttons() | _pointer.buttons
+	if _original != null and next != _sent_buttons:
+		_sent_buttons = next
+		_original.setOriginalButtons(next)
+
+func _controller_connection_changed(device: int, connected: bool) -> void:
+	if not connected and _controller_buttons.erase(device):
+		_send_buttons()
+
+func _clear_pointer_gesture() -> void:
+	_selected_tool = -1
+	_pressed_tool = -1
+	_pointer_down = false
+	_touch_index = -1
+
+func _sync_board_keyboard() -> void:
+	if _original == null or not OS.has_feature("android"):
+		return
+	var active := _pointer.cursor != PointerInput.INVALID and _capture_layer != null and _capture_layer.visible
+	if active != _board_keyboard_active:
+		_board_keyboard_active = active
+		_original.setBoardKeyboardEnabled(active)
+	if active:
+		match _original.takeBoardShortcut():
+			1:
+				_queue_board_shortcut(false)
+			2:
+				_queue_board_shortcut(true)
+
+func _queue_board_shortcut(remove: bool) -> void:
+	var action := PointerInput.REMOVE if remove else PointerInput.PLACE
+	if not remove and _selected_tool >= 0:
+		action = PointerInput.TOOL_BUTTONS[_selected_tool]
+	if _pointer.request(_pointer.cursor, action):
+		print("HLEIG_ACT13_BOARD_SHORTCUT remove=%s column=%d row=%d" %
+			[remove, _pointer.cursor.x, _pointer.cursor.y])
+	_selected_tool = -1
+
+func _unhandled_input(event: InputEvent) -> void:
+	if _original == null:
+		return
+	var handled := false
+	if event is InputEventJoypadButton:
+		var mask := int(JOYPAD_BUTTONS.get(event.button_index, 0))
+		if mask:
+			var previous := int(_controller_buttons.get(event.device, 0))
+			_controller_buttons[event.device] = previous | mask if event.pressed else previous & ~mask
+			_pointer.cancel()
+			_send_buttons()
+			handled = true
+	elif event is InputEventKey and not event.echo:
+		handled = _handle_keyboard(event)
+	elif event is InputEventScreenTouch:
+		if event.pressed and _touch_index == -1 and _handle_pointer(event.position, true, false):
+			_touch_index = event.index
+			handled = true
+		elif not event.pressed and _touch_index == event.index:
+			_touch_index = -1
+			if event.canceled:
+				_pointer_down = false
+				_pressed_tool = -1
+			else:
+				_handle_pointer(event.position, false, false)
+			handled = true
+	elif event is InputEventMouseButton and event.device != InputEvent.DEVICE_ID_EMULATION:
+		if event.button_index == MOUSE_BUTTON_LEFT or event.button_index == MOUSE_BUTTON_RIGHT:
+			handled = _handle_pointer(event.position, event.pressed, event.button_index == MOUSE_BUTTON_RIGHT)
+	if handled:
+		get_viewport().set_input_as_handled()
+
+func _handle_keyboard(event: InputEventKey) -> bool:
+	var key := event.physical_keycode if event.physical_keycode else event.keycode
+	if key in [KEY_SPACE, KEY_DELETE, KEY_BACKSPACE] and _pointer.cursor != PointerInput.INVALID:
+		if event.pressed:
+			_queue_board_shortcut(key != KEY_SPACE)
+		return true
+	var mask := int(KEY_BUTTONS.get(key, 0))
+	if not mask:
+		return false
+	_keyboard_buttons = _keyboard_buttons | mask if event.pressed else _keyboard_buttons & ~mask
+	_pointer.cancel()
+	_send_buttons()
+	return true
+
+func _handle_pointer(position: Vector2, pressed: bool, remove: bool) -> bool:
+	if _capture_layer == null or not _capture_layer.visible or _mirrors == null \
+			or _pointer.cursor == PointerInput.INVALID:
+		return false
+	var pixel := _capture_layer.get_global_transform_with_canvas().affine_inverse() * position
+	var cell := _mirrors.pick_cell(pixel, _rays.camera)
+	if remove:
+		return cell != PointerInput.INVALID and (not pressed or _pointer.request(cell, PointerInput.REMOVE))
+	var tool := _hud_tools.tool_at(pixel, _camera_delta) if _hud_tools != null else -1
+	if pressed:
+		_pointer_down = tool >= 0 or cell != PointerInput.INVALID
+		_pressed_tool = tool
+		return _pointer_down
+	if not _pointer_down:
+		return false
+	_pointer_down = false
+	var picked := _pressed_tool if _pressed_tool >= 0 else _selected_tool
+	_pressed_tool = -1
+	if cell != PointerInput.INVALID:
+		var action: int = PointerInput.TOOL_BUTTONS[picked] if picked >= 0 else 0
+		_pointer.request(cell, action)
+		_selected_tool = -1
+	elif tool >= 0:
+		_selected_tool = tool
+	return true
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:

@@ -2,6 +2,7 @@ extends RefCounted
 
 const Geometry = preload("res://act13_captured_geometry.gd")
 const Feed = preload("res://act13_state_feed.gd")
+const Pointer = preload("res://act13_pointer_input.gd")
 const CELL_COUNT := Feed.BOARD_COLUMNS * Feed.BOARD_ROWS
 const MIRROR_TYPE := 2
 const VERIFIED_OWNER := 0
@@ -80,6 +81,10 @@ func configure(path: String, viewport: SubViewport) -> bool:
 		viewport.add_child(node)
 	_parts = parts
 	return true
+
+func pick_cell(pixel: Vector2, camera: Projection) -> Vector2i:
+	var origin := _pivot - Vector3(_reference.x * _pitch.x, _reference.y * _pitch.y, 0.0)
+	return Pointer.pick(pixel, camera, origin, _pitch)
 
 func update(event: Dictionary) -> bool:
 	var next_poses := {}

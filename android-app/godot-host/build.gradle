@@ -62,7 +62,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     into(godotStage)
     from(projectFiles) {
         include 'project.godot', 'host_client.gd', 'host_client.tscn',
-                'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd',
+                'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd', 'act13_pointer_input.gd',
                 'act13_mirrors.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
                 'act13_cabinet_calibration.gd', 'act13_board_backing.gd',
                 'act13_live_bloom.gd', 'act13_bloom_pass.gdshader',
@@ -109,6 +109,9 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
                     'texture-manifest.json', 'fore_*.dds', 'original-backdrop.png', 'backdrop-manifest.json',
                     'bloom-manifest.json', 'camera-reference.json',
                     'board-backing.json', 'board-backing.glb',
+                    'board-pcb-reflection.json', 'board-pcb-reflection.rgba',
+                    'component-lighting.json', 'component-lighting.glb',
+                    'component-reflection.json', 'component-reflection.rgba',
                     'receivers/receiver-optics.json', 'receivers/receiver-optics.glb',
                     'receivers/receiver_*.dds',
                     'hud/hud-tools.json', 'hud/hud-tools.glb', 'hud/hud_*.dds',

@@ -97,6 +97,8 @@ uniform mat4 original_world;
 uniform sampler2D base_color : repeat_enable, filter_linear_mipmap;
 uniform sampler2D specular_map : repeat_enable, filter_linear_mipmap;
 uniform sampler2D normal_map : repeat_enable, filter_linear_mipmap;
+uniform samplerCube reflection_map : filter_linear;
+uniform bool source_reflection = false;
 uniform float base_gain;
 uniform float specular_exponent;
 uniform vec3 eye;
@@ -130,7 +132,8 @@ void fragment() {
 	vec3 normal = normalize(source_bitangent * xy.x + source_tangent * xy.y + source_normal * z);
 	vec3 reflected = reflect(normalize(world_position - eye), normal);
 	vec3 illumination = ambient + vec3(base_gain);
-	vec3 highlights = texture(specular_map, UV).rgb * 0.16;
+	vec3 environment = source_reflection ? texture(reflection_map, reflected).rgb : vec3(0.16);
+	vec3 highlights = texture(specular_map, UV).rgb * environment;
 	for (int i = 0; i < 3; ++i) {
 		illumination += clamp(directional_colors[i] * dot(normal, directional[i]), 0.0, 1.0);
 	}
@@ -161,6 +164,7 @@ static func attach(root: String, board: Dictionary) -> bool:
 	panel_shader.code = PANEL
 	var pcb_shader := Shader.new()
 	pcb_shader.code = PCB
+	var reflection := Geometry.load_reflection(root, "board-pcb-reflection", board.capture_sha256) if schema == 2 else null
 	var materials: Array[ShaderMaterial] = []
 	for row: Dictionary in manifest.draws:
 		if not meshes.has(row.mesh):
@@ -211,6 +215,9 @@ static func attach(root: String, board: Dictionary) -> bool:
 			material.set_shader_parameter("eye", _vec3(pcb.eye))
 			material.set_shader_parameter("specular_exponent", pcb.specular_exponent)
 			_set_point_lights(material, pcb)
+			if reflection != null:
+				material.set_shader_parameter("reflection_map", reflection)
+				material.set_shader_parameter("source_reflection", true)
 		materials.append(material)
 	for index in materials.size():
 		var instance := MeshInstance3D.new()
@@ -219,6 +226,8 @@ static func attach(root: String, board: Dictionary) -> bool:
 		instance.extra_cull_margin = 10000.0
 		board.viewport.add_child(instance)
 	print("HLEIG_ACT13_BOARD_BACKING_READY draws=%d textures=%d" % [materials.size(), textures.size()])
+	if reflection != null:
+		print("HLEIG_ACT13_PCB_REFLECTION_READY")
 	return true
 
 static func _projection(rows: Array) -> Projection:

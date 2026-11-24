@@ -306,3 +306,32 @@ python -B tools/export_act13_camera_reference.py $SceneCapture $PairedNativeDraw
 Null Xenos 诊断确认 PCB 和外壳的槽 15 都采用 64 × 64 的六面反射纹理，分别在各自原版绘制时读出 98,304 字节。两份 CPU 物理内存都为零。下一次原版取样需要在正常 GPU 路径上核对纹理绑定并回读实际内容。试验数据位于 `reflection-probe/reflection-texture-evidence.json`。
 
 三维材质版在 Adreno 610 原厂驱动上重跑 37 步并通关写档。4,503 个实显间隔覆盖 61.36 秒，实显为 73.39 FPS，p99 帧时间为 22.31 ms。原版逻辑为每秒 60.01 步。设备退出并恢复原 APK 和用户存档。原版颜色附件、像素回执、Android 构建和恢复回执归档在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-board-material`。
+
+## 棋盘点击、拖放和原版采样
+
+Act 13 指针定位使用实时相机反投影和原版格距。点击棋盘移动原版光标。点击道具后再点棋盘，或从道具区拖到目标格，可发送该道具的原版按钮。右键、Delete 和 Backspace 根据棋子类型转为原版移除动作。镜片和类型 7 使用 B，其余交给原版 Y 分支。空格使用所选道具，默认尝试放置或旋转镜片。屏幕虚拟按键和手柄按键仍通过原版 XInput 兼容输入路径，直接操作让出按键占用。方向步进仅在原版快照确认光标到位后推进，场景中断、退场或失焦会取消排队动作。
+
+Windows 桌面夹具使用四个原版相机姿态，验证 960 个格内采样、边界、右键移除的原版按键序列、左键拖放，以及 Space、Delete 和 Backspace。Android 通过物理屏幕坐标点格、从道具区拖入镜片和键盘删除，原版分别发出 `State_HWCPlaceMirror` 和 `State_HWCDeletePiece`。Windows 完整原版宿主和手柄摇杆联调待验收。
+
+棋盘 3D 视口默认使用 Android 2×、Windows 4× MSAA。可在 `user://client.cfg` 的 `[rendering]` 节写入 `act13_msaa=0`、`2` 或 `4`。Windows 同视角关闭和开启 4× MSAA 对照中，棋盘附件新增 2,969 个部分覆盖边缘像素。
+
+正常 Vulkan 路径在原版第 559、611 帧分别从共享 GPU 缓冲区读出了 PCB 和外壳的六面反射纹理。每种材质的 98,304 字节原始数据在两帧间逐字节相同。Godot 已接入 PCB 纹理，恢复视角相关的线路反光。外壳环境材质和 PCB 整体颜色仍需逐层校准。重新采样时，在已有 Act 13 Vulkan 诊断源上应用 `patches/rexglue-android-act13-pcb-reflection-capture.patch`，保留原版构图模式及 GPU 提交退休验证。
+
+```powershell
+python -B tools/export_act13_board_reflectance.py $EmptyPoseCapture $PlacedPoseCapture $SceneCapture
+```
+
+Vulkan 回执、PCB 同视角对照存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-gpu-reflection`。输入夹具与实机录证存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pointer`。
+
+第 545 帧的固定元器件材质恢复了 19 个原版网格和 83 个绘制实例的顶点色、法线、三路方向光、两路点光、高光和独立环境反射。原版 Vulkan 第 557、609 帧确认元器件的反射立方图与 PCB 和外壳分别绑定，两帧的元器件反射源逐字节相同。Windows 在第 559 帧相机姿态下对比开关前后的画面。在由材质变更影响的 65,467 个棋盘像素中，平均 RGB 误差从 43.45 降到 33.55，平均通道色差从 11.39 提升到 31.46，原版参考为 32.01。整幅图仍受当前棋盘构图、光束及其他材质差异影响。
+
+```powershell
+python -B tools/export_act13_component_lighting.py $PairedDrawInputs $PairedDrawParity $SceneCapture
+python -B tools/export_act13_board_reflectance.py $EmptyPoseCapture $PlacedPoseCapture $SceneCapture --material component
+```
+
+两次导出使用同一棋盘归档目录。材质产物留在本地，Android 构建从该目录读取。原版动态镜片的五个部件分属两种着色器，各自组合槽 1 的镜片反射与槽 15 的场景反射。接收器和其他道具仍需独立核对。采样、桌面对照及安卓构建存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-component-lighting`。
+
+Adreno 610 原厂驱动完整复跑含新材质的 37 步路线，验证了点格、拖放、键盘删除、通关和原版存档关闭。在 36 个 SurfaceFlinger 窗口内取得 3,949 个实显间隔，覆盖 66.11 秒，平均 59.73 FPS，p99 为 22.35 ms，最大 33.48 ms，原版逻辑每秒 60.00 次更新。同设备上一轮启用 2× MSAA 和 PCB 反射时测得 69.21 FPS、p99 22.33 ms。两次均为独立实机复跑。该机型完成后恢复原始 APK 和存档，并确认熄屏。回执为上述目录的 `android-component-lighting-presentation.json`，实机测试目录为 `act13-pointer/android/physical-hosted-act13-component-lighting-r1`。
+
+光效恢复保留两个验收项。原版光束末端星芒使用 `B213E64EA6AFCFB7` 及本地 FORE 红绿贴图，原版矩阵随光束姿态变化。粒子通道使用 `E4188C6722825320`，在第 545 帧上下段均出现，且使用与星芒不同的顶点格式。现有棋盘几何归档未覆盖该通道，需要采样其实际顶点、纹理绑定及逐步生命周期，接管后复验光束转向、命中、暂停及结束，同时测量 Android 帧时间。

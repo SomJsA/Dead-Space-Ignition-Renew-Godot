@@ -3,6 +3,7 @@ package com.hleig.godot.client;
 import android.app.Activity;
 import android.content.Context;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.RelativeLayout;
 
@@ -25,6 +26,8 @@ public final class HostedTitlePlugin extends GodotPlugin {
     private volatile boolean libraryLoaded;
     private volatile boolean stopping;
     private int touchButtons;
+    private boolean boardKeyboardEnabled;
+    private int pendingBoardShortcut;
     private int controllerButtons;
     private boolean movieConfirmCaptured;
 
@@ -96,6 +99,37 @@ public final class HostedTitlePlugin extends GodotPlugin {
         if (libraryLoaded && !stopping) nativeSetButtons(touchButtons | controllerButtons);
     }
 
+    @UsedByGodot
+    public synchronized boolean controllerConfirmPressed() {
+        return controllerButtons != 0;
+    }
+
+    @UsedByGodot
+    public synchronized void setBoardKeyboardEnabled(boolean enabled) {
+        if (boardKeyboardEnabled != enabled) Log.i(TAG, "board_keyboard enabled=" + enabled);
+        boardKeyboardEnabled = enabled;
+        if (!enabled) pendingBoardShortcut = 0;
+    }
+
+    @UsedByGodot
+    public synchronized int takeBoardShortcut() {
+        int shortcut = pendingBoardShortcut;
+        pendingBoardShortcut = 0;
+        return shortcut;
+    }
+
+    synchronized boolean handleBoardKeyboard(KeyEvent event) {
+        if (!boardKeyboardEnabled || stopping) return false;
+        int key = event.getKeyCode();
+        boolean remove = key == KeyEvent.KEYCODE_FORWARD_DEL || key == KeyEvent.KEYCODE_DEL;
+        if (!remove && key != KeyEvent.KEYCODE_SPACE) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            pendingBoardShortcut = remove ? 2 : 1;
+            Log.i(TAG, "board_keyboard accepted key=" + key);
+        }
+        return true;
+    }
+
     synchronized boolean setControllerConfirm(boolean pressed) {
         if (!libraryLoaded || stopping) return false;
         if (movieConfirmCaptured) {
@@ -115,6 +149,7 @@ public final class HostedTitlePlugin extends GodotPlugin {
     public synchronized void onMainPause() {
         controllerButtons = 0;
         movieConfirmCaptured = false;
+        setBoardKeyboardEnabled(false);
         setOriginalButtons(0);
         HostMovieBridge.setPaused(getActivity(), true);
     }

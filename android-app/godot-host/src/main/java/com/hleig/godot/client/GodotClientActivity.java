@@ -64,6 +64,7 @@ public final class GodotClientActivity extends GodotActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (hostedTitle != null && hostedTitle.handleBoardKeyboard(event)) return true;
         if (hostedTitle != null && event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A
                 && (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)
                 && hostedTitle.setControllerConfirm(event.getAction() == KeyEvent.ACTION_DOWN)) {
