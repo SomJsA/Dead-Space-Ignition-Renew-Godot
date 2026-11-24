@@ -57,6 +57,7 @@ var _receivers: ReceiverLayer
 var _hud_tools: HudTools
 var _cabinet: Cabinet
 var _cabinet_animated := false
+var _mirror_scan_animated := false
 var _bloom: LiveBloom
 var _mirror_draw: Dictionary
 var _receiver_draw: Dictionary
@@ -351,6 +352,10 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var changed := _mirrors != null and _mirrors.update(event)
+	var mirror_scan_changed := visible_frame and _mirrors != null and _mirrors.update_scan_phases(_feed)
+	if mirror_scan_changed and not _mirror_scan_animated:
+		_mirror_scan_animated = true
+		print("HLEIG_ACT13_MIRROR_SCAN_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	var receivers_changed := _receivers != null and _receivers.update(event)
 	var hud_changed := _hud_tools != null and _hud_tools.update(event)
 	var scan_changed := visible_frame and _cabinet != null and _cabinet.set_scan_phases(_feed.cabinet_scan_phases())
@@ -359,7 +364,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 		print("HLEIG_ACT13_TOOL_SCANLINES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	if hud_changed:
 		_bloom.show_hud(not _hud_tools.counts.is_empty())
-	_capture_dirty = _capture_dirty or changed or receivers_changed
+	_capture_dirty = _capture_dirty or changed or mirror_scan_changed or receivers_changed
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y

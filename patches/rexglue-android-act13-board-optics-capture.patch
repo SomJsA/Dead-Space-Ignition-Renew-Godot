@@ -1,0 +1,30 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -4472,7 +4472,13 @@
+       vertex_hash == 0x6445E968E1716F8Cull ||
+       vertex_hash == 0x9A67C55A42E9936Dull ||
+       vertex_hash == 0xDCCEB8B01F337CF1ull;
+-  if (hud_optics || (hud && (pixel == 0x485F10AE3F050514ull ||
++
++  const bool playfield_optics =
++      (vertex_hash == 0x9A67C55A42E9936Dull && pixel == 0x9ED398F937FEFEC8ull) ||
++      (vertex_hash == 0x643C797969A0918Eull && pixel == 0x00787036EA8BA7A6ull) ||
++      (vertex_hash == 0x090437658DDE7F91ull && pixel == 0xD0B64BF6E55C9CDEull) ||
++      (vertex_hash == 0xB88ED1E660FD32ECull && pixel == 0xB213E64EA6AFCFB7ull);
++  if (playfield_optics || hud_optics || (hud && (pixel == 0x485F10AE3F050514ull ||
+       pixel == 0xD0B64BF6E55C9CDEull || pixel == 0xDA0D1321EB8A6776ull))) {
+       char requested[PROP_VALUE_MAX]{};
+       __system_property_get("debug.hleig.hwc_composition_capture", requested);
+@@ -4493,7 +4499,11 @@
+               *vertex_shader, viewport_info, primitive_processing_result, nullptr, &bounds);
+           const bool hood = projected && bounds.extent.width && bounds.extent.height &&
+               bounds.offset.x < 415 && bounds.offset.x + static_cast<int>(bounds.extent.width) > 75;
+-          if (count < 192 && (hood || (hud_optics && !projected)) && GatherBoardLayerStateKey(*vertex_shader, *pixel_shader,
++          
++          const bool playfield = playfield_optics &&
++              ((projected && bounds.extent.width && bounds.extent.height) || (!hud && !projected));
++          if (count < 192 && (playfield || hood || (hud_optics && !projected)) &&
++              GatherBoardLayerStateKey(*vertex_shader, *pixel_shader,
+                 primitive_processing_result, used_texture_mask, state, ranges) &&
+               state.size() + u64(ranges.vertex_bytes) + ranges.index_bytes <= 131020 &&
+               CheckBoardLayerGeometry(ranges, state, nullptr)) {

@@ -63,7 +63,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
     from(projectFiles) {
         include 'project.godot', 'host_client.gd', 'host_client.tscn',
                 'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd', 'act13_pointer_input.gd',
-                'act13_mirrors.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
+                'act13_mirrors.gd', 'act13_mirror_optics.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
                 'act13_cabinet_calibration.gd', 'act13_board_backing.gd',
                 'act13_live_bloom.gd', 'act13_bloom_pass.gdshader',
                 'act13_composition.gdshader'
@@ -118,7 +118,8 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
                     'cabinet/cabinet.json', 'cabinet/cabinet-mask.dds', 'cabinet/cabinet-stripes.dds',
                     'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds',
                     'mirror/mirror-material.json', 'mirror/mirror-material.glb',
-                    'mirror/mirror-detail-*.dds', 'mirror/mirror-environment-*.rgba'
+                    'mirror/mirror-detail-*.dds', 'mirror/mirror-environment-*.rgba',
+                    'mirror/mirror-optics.json', 'mirror/mirror-optics.glb', 'mirror/mirror-optic-*.dds'
             into 'assets/act13_capture'
         }
     }

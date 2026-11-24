@@ -12,6 +12,7 @@
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 
 namespace {
@@ -37,6 +38,7 @@ class HleigAct13Feed final : public godot::RefCounted {
       dlclose(null_gpu_);
       null_gpu_ = nullptr;
       read_scan_phases_ = nullptr;
+      read_mirror_phases_ = nullptr;
     }
 #endif
   }
@@ -57,13 +59,7 @@ class HleigAct13Feed final : public godot::RefCounted {
 
   godot::Vector2 cabinet_scan_phases() {
 #if defined(__ANDROID__)
-    if (session_ && !null_gpu_) {
-      null_gpu_ = dlopen("librexgpu-xenos-null.so", RTLD_NOW | RTLD_NOLOAD);
-      if (null_gpu_) {
-        read_scan_phases_ = reinterpret_cast<uint64_t (*)()>(
-            dlsym(null_gpu_, "hleig_act13_read_cabinet_phases"));
-      }
-    }
+    resolve_null_hooks();
     if (session_ && read_scan_phases_) {
       const uint64_t packed = read_scan_phases_();
       return {std::bit_cast<float>(static_cast<uint32_t>(packed)),
@@ -72,6 +68,18 @@ class HleigAct13Feed final : public godot::RefCounted {
 #endif
     const float absent = std::numeric_limits<float>::infinity();
     return {absent, absent};
+  }
+
+  godot::PackedFloat32Array mirror_scan_phases() {
+#if defined(__ANDROID__)
+    resolve_null_hooks();
+    godot::PackedFloat32Array phases;
+    if (session_ && read_mirror_phases_ && phases.resize(80) == godot::OK &&
+        read_mirror_phases_(phases.ptrw(), 80)) {
+      return phases;
+    }
+#endif
+    return {};
   }
 
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
@@ -109,6 +117,7 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("detach"), &HleigAct13Feed::detach);
     ClassDB::bind_method(D_METHOD("poll"), &HleigAct13Feed::poll);
     ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
+    ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
     ClassDB::bind_method(D_METHOD("publish_calibration_frame", "packet"),
                          &HleigAct13Feed::publish_calibration_frame);
@@ -121,8 +130,18 @@ class HleigAct13Feed final : public godot::RefCounted {
   uint64_t session_ = 0;
   uint64_t revision_ = 0;
 #if defined(__ANDROID__)
+  void resolve_null_hooks() {
+    if (!session_ || null_gpu_) return;
+    null_gpu_ = dlopen("librexgpu-xenos-null.so", RTLD_NOW | RTLD_NOLOAD);
+    if (!null_gpu_) return;
+    read_scan_phases_ = reinterpret_cast<uint64_t (*)()>(dlsym(null_gpu_, "hleig_act13_read_cabinet_phases"));
+    read_mirror_phases_ = reinterpret_cast<bool (*)(float*, uint32_t)>(
+        dlsym(null_gpu_, "hleig_act13_read_mirror_scan_phases"));
+  }
+
   void* null_gpu_ = nullptr;
   uint64_t (*read_scan_phases_)() = nullptr;
+  bool (*read_mirror_phases_)(float*, uint32_t) = nullptr;
 #endif
 };
 

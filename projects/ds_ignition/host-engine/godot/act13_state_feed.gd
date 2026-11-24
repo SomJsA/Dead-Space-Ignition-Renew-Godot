@@ -42,6 +42,11 @@ func cabinet_scan_phases() -> Vector2:
 		return _native.cabinet_scan_phases()
 	return Vector2.INF
 
+func mirror_scan_phases() -> PackedFloat32Array:
+	if _native != null and _native.has_method("mirror_scan_phases"):
+		return _native.mirror_scan_phases()
+	return PackedFloat32Array()
+
 static func decode(packet: PackedByteArray) -> Dictionary:
 	var has_camera := packet.size() == CAMERA_PACKET_SIZE and packet.decode_u32(0) == 3
 	var has_board := has_camera or (packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2)

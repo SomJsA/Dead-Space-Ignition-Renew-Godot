@@ -3,6 +3,7 @@ extends RefCounted
 const Geometry = preload("res://act13_captured_geometry.gd")
 const Feed = preload("res://act13_state_feed.gd")
 const Pointer = preload("res://act13_pointer_input.gd")
+const MirrorOptics = preload("res://act13_mirror_optics.gd")
 const CELL_COUNT := Feed.BOARD_COLUMNS * Feed.BOARD_ROWS
 const MIRROR_TYPE := 2
 const VERIFIED_OWNER := 0
@@ -63,6 +64,7 @@ var _reference_angle := 0.0
 var _pivot := Vector3.ZERO
 var _pitch := Vector2.ZERO
 var _parts: Array[Dictionary] = []
+var _optics: MirrorOptics
 
 func configure(path: String, viewport: SubViewport) -> bool:
 	var data = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("mirror-manifest.json")))
@@ -136,6 +138,12 @@ func configure(path: String, viewport: SubViewport) -> bool:
 		node.extra_cull_margin = 10000
 		viewport.add_child(node)
 	_parts = parts
+	if FileAccess.file_exists(path.path_join("mirror-optics.json")):
+		var optics := MirrorOptics.new()
+		if optics.configure(path, data.mesh_sha256, camera, viewport):
+			_optics = optics
+		else:
+			printerr("Invalid Act 13 mirror optical layers")
 	if not lighting.is_empty():
 		print("HLEIG_ACT13_MIRROR_MATERIAL_READY parts=%d profiles=%d" % [parts.size(), lighting.profiles.size()])
 	return true
@@ -206,6 +214,9 @@ func pick_cell(pixel: Vector2, camera: Projection) -> Vector2i:
 	var origin := _pivot - Vector3(_reference.x * _pitch.x, _reference.y * _pitch.y, 0.0)
 	return Pointer.pick(pixel, camera, origin, _pitch)
 
+func update_scan_phases(feed: Feed) -> bool:
+	return _optics != null and not poses.is_empty() and _optics.apply_scan_phases(poses, feed.mirror_scan_phases())
+
 func update(event: Dictionary) -> bool:
 	var next_poses := {}
 	if event.phase == Feed.FRAME and event.has("board_cells"):
@@ -229,9 +240,13 @@ func update(event: Dictionary) -> bool:
 		var actor_offset := Transform3D(rotation, _pivot + Vector3(offset.x, offset.y, 0) - rotation * _pivot)
 		for part in _parts:
 			part.batch.set_instance_transform(instance, actor_offset * part.base)
+		if _optics != null:
+			_optics.place(instance, Vector3(offset.x, offset.y, 0.0))
 		instance += 1
 	for part in _parts:
 		part.batch.visible_instance_count = instance
+	if _optics != null:
+		_optics.show_instances(instance)
 	return true
 
 static func _projection(columns: Array) -> Projection:
