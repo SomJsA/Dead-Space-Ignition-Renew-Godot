@@ -31,6 +31,7 @@ public final class HostMovieBridge {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private static volatile Presentation presentation;
+    private static PendingMovie pendingMovie;
     private static TextureView movieView;
     private static TextView subtitleView;
     private static MediaPlayer mediaPlayer;
@@ -52,17 +53,69 @@ public final class HostMovieBridge {
         final Activity owner;
         final RelativeLayout layer;
         final File dataRoot;
+        final boolean hostSchedulesPlayback;
 
-        Presentation(Activity owner, RelativeLayout layer, File dataRoot) {
+        Presentation(Activity owner, RelativeLayout layer, File dataRoot,
+                boolean hostSchedulesPlayback) {
             this.owner = owner;
             this.layer = layer;
             this.dataRoot = dataRoot;
+            this.hostSchedulesPlayback = hostSchedulesPlayback;
+        }
+    }
+
+    private static final class PendingMovie {
+        final File file;
+        final int token;
+
+        PendingMovie(File file, int token) {
+            this.file = file;
+            this.token = token;
         }
     }
 
     public static void attach(Activity owner, RelativeLayout root, File dataRoot) {
-        ownerPaused = false;
-        presentation = new Presentation(owner, root, dataRoot);
+        attach(owner, root, dataRoot, false);
+    }
+
+    public static void attach(Activity owner, RelativeLayout root, File dataRoot,
+            boolean hostSchedulesPlayback) {
+        synchronized (LOCK) {
+            ownerPaused = false;
+            pendingMovie = null;
+            presentation = new Presentation(owner, root, dataRoot, hostSchedulesPlayback);
+        }
+    }
+
+    public static int pendingMovieToken(Activity owner) {
+        synchronized (LOCK) {
+            return presentation != null && presentation.owner == owner && pendingMovie != null
+                    ? pendingMovie.token : 0;
+        }
+    }
+
+    public static boolean playPendingMovie(Activity owner, int token) {
+        synchronized (LOCK) {
+            Presentation current = presentation;
+            if (current == null || current.owner != owner || pendingMovie == null
+                    || pendingMovie.token != token || token != generation || state != STATE_PLAYING) {
+                return false;
+            }
+            File movie = pendingMovie.file;
+            pendingMovie = null;
+            Log.i(TAG, "Host dispatched token=" + token + " movie=" + movie.getName());
+            MAIN_HANDLER.post(() -> play(current, movie, token));
+            return true;
+        }
+    }
+
+    public static void cancelScheduledPlayback(Activity owner) {
+        synchronized (LOCK) {
+            if (presentation != null && presentation.owner == owner
+                    && presentation.hostSchedulesPlayback && state == STATE_PLAYING) {
+                stop();
+            }
+        }
     }
 
     public static void configure(
@@ -96,6 +149,7 @@ public final class HostMovieBridge {
         final int token;
         synchronized (LOCK) {
             token = ++generation;
+            pendingMovie = null;
             state = STATE_ERROR;
             LOCK.notifyAll();
         }
@@ -144,8 +198,12 @@ public final class HostMovieBridge {
             if (presentation != current) return false;
             token = ++generation;
             state = STATE_PLAYING;
+            Log.i(TAG, "Staging " + movie + " token=" + token);
+            if (current.hostSchedulesPlayback) {
+                pendingMovie = new PendingMovie(movie, token);
+                return true;
+            }
         }
-        Log.i(TAG, "Staging " + movie + " token=" + token);
         MAIN_HANDLER.post(() -> play(current, movie, token));
         return true;
     }
@@ -159,14 +217,14 @@ public final class HostMovieBridge {
             while (state == STATE_PLAYING) {
                 long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {
-                    state = STATE_ERROR;
+                    stop();
                     break;
                 }
                 try {
                     LOCK.wait(remaining);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    state = STATE_ERROR;
+                    stop();
                     break;
                 }
             }
@@ -208,7 +266,7 @@ public final class HostMovieBridge {
 
     private static void play(Presentation current, File movie, int token) {
         synchronized (LOCK) {
-            if (token != generation) {
+            if (token != generation || state != STATE_PLAYING) {
                 return;
             }
         }

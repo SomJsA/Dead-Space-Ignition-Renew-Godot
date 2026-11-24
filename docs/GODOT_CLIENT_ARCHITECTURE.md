@@ -20,4 +20,4 @@ Windows Godot 已加载新的 GDExtension 并通过原生库复验上述 148 次
 
 同进程宿主已在该平板用旧存档进入 Act 13，实测了原版逻辑更新率和输入回传，并完成了原版通关、持久化和冷启动续玩。完整棋盘的画面接管和实显帧时间仍待验收。 [同进程运行时](GODOT_HOSTED_ORIGINAL_RUNTIME.md)
 
-Android 上的 Godot 宿主已通过系统播放器播放导入的 MP4，并按播放器时间轴显示 SRT。Act 13 续玩路线复验了剧情 `Comic1_3` 和教程 `HCManual1` 的字幕、跳过和原版交接。后续应由 Godot 菜单承接开始、续玩和剧情交互。Windows 的宿主玩法接入、正式菜单、音频和联机界面仍在迁移范围内。 [Android 播放及接续证据](GODOT_HOSTED_ORIGINAL_RUNTIME.md)
+Android 的剧情由原版内核发出事件，Godot 启动对应的系统播放任务。Android 播放导入的 MP4，按播放器时间轴显示 SRT，再把播放完成或跳过结果交回原版。Windows 的宿主玩法接入、双端正式菜单、音频和联机界面仍在迁移范围内。 [Android 播放及接续证据](GODOT_HOSTED_ORIGINAL_RUNTIME.md)

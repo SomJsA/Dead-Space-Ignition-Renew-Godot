@@ -66,6 +66,9 @@ func _ready() -> void:
 
 func _process(delta: float) -> void:
 	if _original != null:
+		var movie_token := int(_original.pendingMovieToken())
+		if movie_token != 0 and _original.playPendingMovie(movie_token):
+			print("HLEIG_MOVIE_DISPATCHED token=%d" % movie_token)
 		_status_elapsed += delta
 		if _status_elapsed >= 0.25:
 			_status_elapsed = 0.0

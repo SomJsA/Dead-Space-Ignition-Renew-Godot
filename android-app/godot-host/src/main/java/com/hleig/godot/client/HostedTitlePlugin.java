@@ -41,7 +41,7 @@ public final class HostedTitlePlugin extends GodotPlugin {
         RelativeLayout movieLayer = new RelativeLayout(owner);
         File dataRoot = GameDataPackage.isInstalled(owner)
                 ? GameDataPackage.root(owner) : owner.getFilesDir();
-        HostMovieBridge.attach(owner, movieLayer, dataRoot);
+        HostMovieBridge.attach(owner, movieLayer, dataRoot, true);
         HostMovieBridge.configure(true, true, "system",
                 owner.getResources().getConfiguration().getLocales().get(0).toLanguageTag());
         return movieLayer;
@@ -76,6 +76,17 @@ public final class HostedTitlePlugin extends GodotPlugin {
     public void stopOriginal() {
         stopping = true;
         if (libraryLoaded) nativeStop();
+        HostMovieBridge.cancelScheduledPlayback(getActivity());
+    }
+
+    @UsedByGodot
+    public int pendingMovieToken() {
+        return HostMovieBridge.pendingMovieToken(getActivity());
+    }
+
+    @UsedByGodot
+    public boolean playPendingMovie(int token) {
+        return !stopping && HostMovieBridge.playPendingMovie(getActivity(), token);
     }
 
     @UsedByGodot
