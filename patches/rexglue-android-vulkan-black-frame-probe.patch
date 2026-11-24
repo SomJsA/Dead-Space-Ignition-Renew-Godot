@@ -1,0 +1,368 @@
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 76139f0..dd8a006 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -15,6 +15,8 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
++#include <cstdarg>
++#include <cstdio>
+ #include <cstring>
+ #include <memory>
+ #include <utility>
+@@ -37,6 +39,7 @@
+ #if REX_PLATFORM_ANDROID
+ #include <android/native_window.h>
+ #include <android/log.h>
++#include <sys/system_properties.h>
+ #endif
+ 
+ #include "gpu/xenos/host/present_policy.h"
+@@ -45,6 +48,39 @@ namespace rex {
+ namespace gpu {
+ namespace vulkan {
+ 
++namespace {
++
++bool VulkanBlackFrameProbeEnabled() {
++#if REX_PLATFORM_ANDROID
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX] = {};
++    return __system_property_get("debug.hleig.vulkan_black_frame", value) > 0 &&
++           value[0] == '1';
++  }();
++  return enabled;
++#else
++  return false;
++#endif
++}
++
++void VulkanBlackFrameProbeLog(const char* format, ...) {
++#if REX_PLATFORM_ANDROID
++  if (!VulkanBlackFrameProbeEnabled()) {
++    return;
++  }
++  char message[512];
++  va_list arguments;
++  va_start(arguments, format);
++  vsnprintf(message, sizeof(message), format, arguments);
++  va_end(arguments);
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-BF", "%s", message);
++#else
++  (void)format;
++#endif
++}
++
++}  // namespace
++
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/guest_output_bilinear_dither_ps.h"
+ #include "../shaders/vulkan_spirv/guest_output_bilinear_ps.h"
+@@ -406,6 +442,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+       return surface_unusable ? SurfacePaintConnectResult::kFailureSurfaceUnusable
+                               : SurfacePaintConnectResult::kFailure;
+     }
++    VulkanBlackFrameProbeLog(
++        "stage=surface result=ok type=%u requested=%ux%u extent=%ux%u format=%u "
++        "queue_family=%u fifo=%d",
++        static_cast<unsigned>(surface_type), new_surface_width, new_surface_height,
++        paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height,
++        static_cast<unsigned>(new_swapchain_format), paint_context_.present_queue_family,
++        paint_context_.swapchain_is_fifo ? 1 : 0);
+   }
+ 
+   // On failure from here, call paint_context_.DestroySwapchainAndVulkanSurface before returning.
+@@ -478,6 +521,12 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+     paint_context_.swapchain_render_pass_format = new_swapchain_format;
+     paint_context_.swapchain_render_pass_clear_load_op =
+         render_pass_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
++    VulkanBlackFrameProbeLog(
++        "stage=render_pass format=%u load=%s store=STORE initial=UNDEFINED "
++        "final=PRESENT_SRC clear_load=%d",
++        static_cast<unsigned>(new_swapchain_format),
++        render_pass_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "CLEAR" : "DONT_CARE",
++        paint_context_.swapchain_render_pass_clear_load_op ? 1 : 0);
+   }
+ 
+   paint_context_.swapchain_images.clear();
+@@ -632,6 +681,15 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+     REXUI_ERROR("VulkanPresenter: Failed to get Vulkan surface capabilities");
+     return VK_NULL_HANDLE;
+   }
++  VulkanBlackFrameProbeLog(
++      "stage=surface_caps current_extent=%ux%u min_extent=%ux%u max_extent=%ux%u "
++      "current_transform=%u supported_transforms=%u composite_alpha=%u",
++      surface_capabilities.currentExtent.width, surface_capabilities.currentExtent.height,
++      surface_capabilities.minImageExtent.width, surface_capabilities.minImageExtent.height,
++      surface_capabilities.maxImageExtent.width, surface_capabilities.maxImageExtent.height,
++      static_cast<unsigned>(surface_capabilities.currentTransform),
++      static_cast<unsigned>(surface_capabilities.supportedTransforms),
++      static_cast<unsigned>(surface_capabilities.supportedCompositeAlpha));
+ 
+   VkExtent2D max_framebuffer_extent =
+       objects::GetMax2DFramebufferExtent(vulkan_device->GetProperties());
+@@ -856,6 +914,14 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+       swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+       break;
+   }
++  VulkanBlackFrameProbeLog(
++      "stage=swapchain_plan requested=%ux%u extent=%ux%u format=%u color_space=%u "
++      "present_mode=%u min_images=%u pretransform=%u sharing=%u",
++      width, height, image_extent.width, image_extent.height,
++      static_cast<unsigned>(image_format.format), static_cast<unsigned>(image_format.colorSpace),
++      static_cast<unsigned>(swapchain_create_info.presentMode), swapchain_create_info.minImageCount,
++      static_cast<unsigned>(swapchain_create_info.preTransform),
++      static_cast<unsigned>(swapchain_create_info.imageSharingMode));
+   swapchain_create_info.clipped = VK_TRUE;
+   swapchain_create_info.oldSwapchain = old_swapchain;
+   VkSwapchainKHR swapchain;
+@@ -1027,6 +1093,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+                                 VK_NULL_HANDLE, &swapchain_image_index);
+   const auto acquire_end = std::chrono::steady_clock::now();
++  VulkanBlackFrameProbeLog(
++      "stage=acquire frame=%u result=%d image=%u extent=%ux%u swapchain=%p", android_paint_index,
++      static_cast<int>(acquire_result), swapchain_image_index,
++      paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height,
++      paint_context_.swapchain);
+ #if REX_PLATFORM_ANDROID
+   if (android_paint_index < 12) {
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",
+@@ -1103,6 +1174,18 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+     }
++    VulkanBlackFrameProbeLog(
++        "stage=guest frame=%u mailbox=%u image=%d properties=%ux%u aspect=%u:%u 8bpc=%d "
++        "version=%llu",
++        android_paint_index, guest_output_mailbox_index, guest_output_image ? 1 : 0,
++        guest_output_properties.frontbuffer_width, guest_output_properties.frontbuffer_height,
++        guest_output_properties.display_aspect_ratio_x,
++        guest_output_properties.display_aspect_ratio_y,
++        guest_output_properties.is_8bpc ? 1 : 0,
++        guest_output_mailbox_index != UINT32_MAX
++            ? static_cast<unsigned long long>(
++                  guest_output_images_[guest_output_mailbox_index].version)
++            : 0ULL);
+ #if REX_PLATFORM_ANDROID
+     static u32 android_last_guest_output_mailbox = UINT32_MAX - 1;
+     if (android_paint_index < 20 ||
+@@ -1129,6 +1212,13 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+         guest_output_properties, paint_context_.swapchain_extent.width,
+         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
+         max_framebuffer_extent.height, guest_output_paint_config);
++    VulkanBlackFrameProbeLog(
++        "stage=flow frame=%u effect=%d mode=%u output=%ux%u at=%d,%d letterboxes=%u",
++        android_paint_index, guest_output_flow.has_effect ? 1 : 0,
++        static_cast<unsigned>(guest_output_flow.effect),
++        guest_output_flow.effect_output_size.first, guest_output_flow.effect_output_size.second,
++        guest_output_flow.output_x, guest_output_flow.output_y,
++        static_cast<unsigned>(guest_output_flow.letterbox_clear_rectangle_count));
+ #if REX_PLATFORM_ANDROID
+     static bool android_last_guest_output_has_effect = false;
+     if (android_paint_index < 20 ||
+@@ -1218,9 +1308,13 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+               swapchain_effect, paint_context_.swapchain_render_pass);
+           if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
+             guest_output_flow.has_effect = false;
++            VulkanBlackFrameProbeLog("stage=pipeline frame=%u result=create_failed effect=%u",
++                                     android_paint_index, static_cast<unsigned>(swapchain_effect));
+           } else {
+             swapchain_effect_pipeline.swapchain_format =
+                 paint_context_.swapchain_render_pass_format;
++            VulkanBlackFrameProbeLog("stage=pipeline frame=%u result=ok effect=%u",
++                                     android_paint_index, static_cast<unsigned>(swapchain_effect));
+           }
+         }
+       }
+@@ -1321,6 +1415,10 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+         }
+ 
+         dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
++        VulkanBlackFrameProbeLog(
++            "stage=final_draw frame=%u source=guest effect=%u pipeline=%p rect=%d,%d %ux%u",
++            android_paint_index, static_cast<unsigned>(effect), effect_vulkan_pipeline,
++            effect_rect_x, effect_rect_y, effect_rect_size.first, effect_rect_size.second);
+ 
+         if (swapchain_image_clear_needed && guest_output_flow.letterbox_clear_rectangle_count) {
+           VkClearRect letterbox_clear_vulkan_rectangles[GuestOutputPaintFlow::kMaxClearRectangles];
+@@ -1375,6 +1473,15 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     dfn.vkCmdClearAttachments(draw_command_buffer, 1, &swapchain_image_clear_attachment, 1,
+                               &swapchain_image_clear_rectangle);
+     swapchain_image_clear_needed = false;
++    VulkanBlackFrameProbeLog(
++        "stage=final_draw frame=%u source=clear mechanism=cmd_clear_attachments rect=0,0 %ux%u",
++        android_paint_index, paint_context_.swapchain_extent.width,
++        paint_context_.swapchain_extent.height);
++  } else if (!swapchain_image_pass_begun) {
++    VulkanBlackFrameProbeLog(
++        "stage=final_draw frame=%u source=clear mechanism=render_pass_load rect=0,0 %ux%u",
++        android_paint_index, paint_context_.swapchain_extent.width,
++        paint_context_.swapchain_extent.height);
+   }
+ 
+   if (execute_ui_drawers) {
+@@ -1441,6 +1548,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     const auto submit_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                submit_end - submit_start)
+                                .count();
++    VulkanBlackFrameProbeLog(
++        "stage=submit frame=%u result=%d commands=%u us=%lld wait=ACQUIRE "
++        "wait_stage=COLOR_ATTACHMENT_OUTPUT signal=PRESENT",
++        android_paint_index, static_cast<int>(submit_result), command_buffer_count,
++        static_cast<long long>(submit_us));
+     if (submit_result != VK_SUCCESS) {
+       REXUI_ERROR("VulkanPresenter: Failed to submit command buffers");
+       fence_acquisition.SubmissionFailedOrDiscarded();
+@@ -1484,6 +1596,10 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   const auto present_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               present_end - present_start)
+                               .count();
++  VulkanBlackFrameProbeLog(
++      "stage=present frame=%u result=%d image=%u queue_family=%u us=%lld", android_paint_index,
++      static_cast<int>(present_result), swapchain_image_index, paint_context_.present_queue_family,
++      static_cast<long long>(present_us));
+ #if REX_PLATFORM_ANDROID
+   if (android_paint_index < 20 || (android_paint_index % 120) == 0 || present_us > 50000) {
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index f829312..98e46d7 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -12,7 +12,9 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <cstdarg>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <iterator>
+ #include <mutex>
+@@ -50,12 +52,46 @@
+ #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
+ #include "gpu/xenos/host/vulkan/vulkan_objects.h"
+ 
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
++
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
+ 
+ namespace rex::gpu::vulkan {
+ 
+ namespace {
+ 
++bool VulkanBlackFrameProbeEnabled() {
++#if REX_PLATFORM_ANDROID
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX] = {};
++    return __system_property_get("debug.hleig.vulkan_black_frame", value) > 0 &&
++           value[0] == '1';
++  }();
++  return enabled;
++#else
++  return false;
++#endif
++}
++
++void VulkanBlackFrameProbeLog(const char* format, ...) {
++#if REX_PLATFORM_ANDROID
++  if (!VulkanBlackFrameProbeEnabled()) {
++    return;
++  }
++  char message[512];
++  va_list arguments;
++  va_start(arguments, format);
++  vsnprintf(message, sizeof(message), format, arguments);
++  va_end(arguments);
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-BF", "%s", message);
++#else
++  (void)format;
++#endif
++}
++
+ constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
+     /* .maxLights = */ 32,
+     /* .maxClipPlanes = */ 6,
+@@ -2134,6 +2170,12 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                        u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
++  const unsigned black_frame_probe_swap_index = VulkanBlackFrameProbeEnabled()
++                                                    ? [] {
++                                                        static unsigned swap_index = 0;
++                                                        return swap_index++;
++                                                      }()
++                                                    : 0;
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -2177,6 +2219,12 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
+   if (swap_texture_view == VK_NULL_HANDLE) {
++    VulkanBlackFrameProbeLog(
++        "stage=guest_swap frame=%u result=source_null frontbuffer=%08X packet=%ux%u "
++        "src_scaled=%ux%u src_unscaled=%ux%u format=%u",
++        black_frame_probe_swap_index, frontbuffer_ptr, frontbuffer_width, frontbuffer_height,
++        frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_width_unscaled,
++        frontbuffer_height_unscaled, static_cast<u32>(frontbuffer_format));
+     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+     return;
+   }
+@@ -2267,10 +2315,17 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 display_width = std::max(static_cast<u32>(1), video_mode.width);
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+ 
++  VulkanBlackFrameProbeLog(
++      "stage=guest_swap frame=%u result=source_ok view=%p guest=%ux%u display=%ux%u "
++      "format=%u rb_swap=%d post_effect=%u",
++      black_frame_probe_swap_index, swap_texture_view, guest_output_width, guest_output_height,
++      display_width, display_height, static_cast<u32>(frontbuffer_format),
++      swap_source_needs_rb_swap ? 1 : 0, static_cast<u32>(swap_post_effect));
++
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+-      [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+-       swap_post_effect,
++      [this, black_frame_probe_swap_index, guest_output_width, guest_output_height,
++       frontbuffer_format, swap_texture_view, swap_post_effect,
+        swap_source_needs_rb_swap](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
+         // Opens a submission when the swap is the only command in the frame.
+         if (!BeginSubmission(true)) {
+@@ -2366,6 +2421,13 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+           }
+         }
+         bool use_compute_gamma = swap_apply_gamma_compute_pipeline != VK_NULL_HANDLE;
++        VulkanBlackFrameProbeLog(
++            "stage=guest_refresh frame=%u image_version=%llu path=%s fxaa=%d pwl=%d "
++            "rb_swap=%d",
++            black_frame_probe_swap_index,
++            static_cast<unsigned long long>(guest_output_image_version),
++            use_compute_gamma ? "compute_gamma" : "graphics_gamma", use_fxaa ? 1 : 0,
++            use_pwl_gamma_ramp ? 1 : 0, swap_source_needs_rb_swap ? 1 : 0);
+ 
+         context.SetIs8bpc(!use_pwl_gamma_ramp && !use_fxaa);
+ 
+@@ -2748,10 +2810,17 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         }
+ 
+         // Everything submits before the image returns to the presenter, release barrier included.
+-        EndSubmission(true);
++        const bool refresh_submission_succeeded = EndSubmission(true);
++        VulkanBlackFrameProbeLog(
++            "stage=guest_refresh frame=%u result=%s submission_commands_closed=1",
++            black_frame_probe_swap_index,
++            refresh_submission_succeeded ? "submitted" : "submit_failed");
+         return true;
+       });
+ 
++  VulkanBlackFrameProbeLog("stage=guest_publish frame=%u display=%ux%u",
++                           black_frame_probe_swap_index, display_width, display_height);
++
+   // The frame ends even without presenting, otherwise per frame resources leak.
+   EndSubmission(true);
+ }

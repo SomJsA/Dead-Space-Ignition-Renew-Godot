@@ -1,0 +1,128 @@
+diff --git a/src/xam/leaderboard_store.cpp b/src/xam/leaderboard_store.cpp
+index 20221f1..eb3a645 100644
+--- a/src/xam/leaderboard_store.cpp
++++ b/src/xam/leaderboard_store.cpp
+@@ -3,6 +3,8 @@
+ #include <charconv>
+ #include <chrono>
+ #include <format>
++#include <system_error>
++#include <utility>
+ 
+ #include <rex/logging/log_category.h>
+ #include <rex/platform/file.h>
+@@ -45,13 +47,15 @@ bool LeaderboardStore::WriteViews(u64 xuid, std::span<const LeaderboardViewInput
+     return false;
+   }
+   std::lock_guard lock(mutex_);
+-  EnsureLoadedLocked(xuid);
+-  if (!core_.WriteViews(xuid, views, CurrentFileTime())) {
++  if (EnsureLoadedLocked(xuid, true) == LoadStatus::kUnreadable) {
+     return false;
+   }
+-  if (!SaveLocked(xuid)) {
+-    REXSYS_WARN("leaderboard score was accepted in memory but not saved for {:016X}", xuid);
++  LeaderboardStatsCore candidate = core_;
++  if (!candidate.WriteViews(xuid, views, CurrentFileTime()) || !SaveLocked(xuid, candidate)) {
++    return false;
+   }
++  core_ = std::move(candidate);
++  loaded_xuids_.insert_or_assign(xuid, LoadStatus::kLoaded);
+   return true;
+ }
+ 
+@@ -97,23 +101,40 @@ void LeaderboardStore::EnsureLoadedAllLocked() {
+   }
+ }
+ 
+-void LeaderboardStore::EnsureLoadedLocked(u64 xuid) {
+-  if (!xuid || loaded_xuids_.contains(xuid)) {
+-    return;
++LeaderboardStore::LoadStatus LeaderboardStore::EnsureLoadedLocked(u64 xuid, bool retry_unloaded) {
++  if (!xuid) {
++    return LoadStatus::kMissing;
+   }
+-  loaded_xuids_[xuid] = LoadLocked(xuid);
++  const auto found = loaded_xuids_.find(xuid);
++  if (found != loaded_xuids_.end() && (!retry_unloaded || found->second == LoadStatus::kLoaded)) {
++    return found->second;
++  }
++  const LoadStatus status = LoadLocked(xuid);
++  loaded_xuids_.insert_or_assign(xuid, status);
++  return status;
+ }
+ 
+-bool LeaderboardStore::LoadLocked(u64 xuid) {
++LeaderboardStore::LoadStatus LeaderboardStore::LoadLocked(u64 xuid) {
+   const std::filesystem::path path = GetScorePath(xuid);
+-  auto bytes = rex::platform::ReadHostFile(path);
+-  if (!bytes) {
++  std::error_code error;
++  const auto status = std::filesystem::symlink_status(path, error);
++  if (status.type() == std::filesystem::file_type::not_found &&
++      (!error || error == std::errc::no_such_file_or_directory)) {
+ #if defined(__ANDROID__)
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-LB-PROVIDER",
+                         "event=store_missing xuid=%016llX path=%s",
+                         static_cast<unsigned long long>(xuid), path.string().c_str());
+ #endif
+-    return false;
++    return LoadStatus::kMissing;
++  }
++  if (error || !std::filesystem::is_regular_file(path, error)) {
++    REXSYS_WARN("leaderboard store is not readable: {}", path.string());
++    return LoadStatus::kUnreadable;
++  }
++  auto bytes = rex::platform::ReadHostFile(path);
++  if (!bytes) {
++    REXSYS_WARN("leaderboard store read failed for {:016X}: {}", xuid, bytes.error().message);
++    return LoadStatus::kUnreadable;
+   }
+ #if defined(__ANDROID__)
+   __android_log_print(ANDROID_LOG_INFO, "HLEIG-LB-PROVIDER",
+@@ -123,13 +144,13 @@ bool LeaderboardStore::LoadLocked(u64 xuid) {
+ #endif
+   if (!core_.Deserialize(xuid, *bytes)) {
+     REXSYS_WARN("leaderboard store is invalid: {}", path.string());
+-    return false;
++    return LoadStatus::kUnreadable;
+   }
+-  return true;
++  return LoadStatus::kLoaded;
+ }
+ 
+-bool LeaderboardStore::SaveLocked(u64 xuid) const {
+-  const std::vector<u8> bytes = core_.Serialize(xuid);
++bool LeaderboardStore::SaveLocked(u64 xuid, const LeaderboardStatsCore& candidate) const {
++  const std::vector<u8> bytes = candidate.Serialize(xuid);
+   auto written = rex::platform::WriteHostFile(GetScorePath(xuid), bytes);
+   if (!written) {
+     REXSYS_WARN("leaderboard store write failed for {:016X}: {}", xuid, written.error().message);
+diff --git a/src/xam/leaderboard_store.h b/src/xam/leaderboard_store.h
+index 7293e65..341503f 100644
+--- a/src/xam/leaderboard_store.h
++++ b/src/xam/leaderboard_store.h
+@@ -36,17 +36,19 @@ class LeaderboardStore final {
+   [[nodiscard]] std::filesystem::path GetScorePath(u64 xuid) const;
+ 
+  private:
+-  void EnsureLoadedLocked(u64 xuid);
++  enum class LoadStatus { kMissing, kLoaded, kUnreadable };
++
++  LoadStatus EnsureLoadedLocked(u64 xuid, bool retry_unloaded = false);
+   void EnsureLoadedAllLocked();
+-  [[nodiscard]] bool LoadLocked(u64 xuid);
+-  [[nodiscard]] bool SaveLocked(u64 xuid) const;
++  [[nodiscard]] LoadStatus LoadLocked(u64 xuid);
++  [[nodiscard]] bool SaveLocked(u64 xuid, const LeaderboardStatsCore& candidate) const;
+   [[nodiscard]] static u64 CurrentFileTime();
+ 
+   std::filesystem::path user_content_root_;
+   u32 title_id_ = 0;
+   std::mutex mutex_;
+   LeaderboardStatsCore core_;
+-  std::map<u64, bool> loaded_xuids_;
++  std::map<u64, LoadStatus> loaded_xuids_;
+ };
+ 
+ }  // namespace rex::xam

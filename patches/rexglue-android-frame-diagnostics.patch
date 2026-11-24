@@ -1,0 +1,388 @@
+diff --git a/include/rex/gpu/frame_diagnostics.h b/include/rex/gpu/frame_diagnostics.h
+new file mode 100644
+index 0000000..9c34037
+--- /dev/null
++++ b/include/rex/gpu/frame_diagnostics.h
+@@ -0,0 +1,76 @@
++#pragma once
++
++#include <stdint.h>
++
++#if defined(_WIN32)
++#define REX_GPU_FRAME_DIAGNOSTICS_API __declspec(dllexport)
++#else
++#define REX_GPU_FRAME_DIAGNOSTICS_API __attribute__((visibility("default")))
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define REX_GPU_FRAME_DIAGNOSTICS_ABI_VERSION 1u
++#define REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY 300u
++
++typedef struct RexGpuDiagnosticFrame {
++  uint32_t abi_version;
++  uint32_t struct_size;
++  uint64_t sequence;
++  uint64_t present_start_ns;
++  uint64_t present_interval_us;
++  uint64_t present_api_us;
++  uint32_t surface_width;
++  uint32_t surface_height;
++  int32_t present_result;
++  uint32_t guest_output_valid;
++  uint32_t guest_output_mailbox;
++  uint32_t reserved;
++} RexGpuDiagnosticFrame;
++
++typedef struct RexGpuFrameDiagnostics {
++  uint32_t abi_version;
++  uint32_t struct_size;
++  uint64_t sequence;
++  uint64_t present_start_ns;
++  uint64_t present_interval_us;
++  uint64_t present_api_us;
++  uint32_t surface_width;
++  uint32_t surface_height;
++  int32_t present_result;
++  uint32_t guest_output_valid;
++  uint32_t guest_output_mailbox;
++  uint32_t sample_count;
++  uint32_t interval_sample_count;
++  uint64_t interval_min_us;
++  uint64_t interval_avg_us;
++  uint64_t interval_p95_us;
++  uint64_t interval_max_us;
++  uint64_t present_api_min_us;
++  uint64_t present_api_avg_us;
++  uint64_t present_api_p95_us;
++  uint64_t present_api_max_us;
++  uint32_t reserved;
++} RexGpuFrameDiagnostics;
++
++REX_GPU_FRAME_DIAGNOSTICS_API uint32_t rexgpu_frame_diagnostics_abi_version(void);
++
++/*
++ * Returns 1 and fills out_snapshot when the ABI and structure size match.
++ * Returns 0 for a null or incompatible output structure.
++ */
++REX_GPU_FRAME_DIAGNOSTICS_API int32_t rexgpu_frame_diagnostics_get(
++    RexGpuFrameDiagnostics* out_snapshot);
++
++/*
++ * Copies up to capacity records in oldest-to-newest order and returns the
++ * number written. The ring contains at most 300 records.
++ */
++REX_GPU_FRAME_DIAGNOSTICS_API uint32_t rexgpu_frame_diagnostics_copy_frames(
++    RexGpuDiagnosticFrame* out_frames, uint32_t capacity);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index b90c4d0..9a7a925 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -71,7 +71,8 @@ if (REXGLUE_GPU_D3D12)
+ endif ()
+ 
+ set(REXGPU_XENOS_HOST_SOURCES host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp
+-                              host/immediate_drawer.cpp host/presenter.cpp host/renderdoc_api.cpp
++                              host/frame_diagnostics.cpp host/immediate_drawer.cpp
++                              host/presenter.cpp host/renderdoc_api.cpp
+ )
+ 
+ set(REXGPU_XENOS_HOST_VULKAN_SOURCES
+diff --git a/src/gpu/xenos/host/frame_diagnostics.cpp b/src/gpu/xenos/host/frame_diagnostics.cpp
+new file mode 100644
+index 0000000..eb821cd
+--- /dev/null
++++ b/src/gpu/xenos/host/frame_diagnostics.cpp
+@@ -0,0 +1,224 @@
++#include "gpu/xenos/host/frame_diagnostics.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++#include <mutex>
++
++#include <rex/gpu/frame_diagnostics.h>
++
++static_assert(sizeof(RexGpuDiagnosticFrame) == 64);
++static_assert(sizeof(RexGpuFrameDiagnostics) == 144);
++
++namespace rex::gpu::diagnostics {
++namespace {
++
++struct DiagnosticsState {
++  std::mutex mutex;
++  std::array<RexGpuDiagnosticFrame, REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY> frames{};
++  uint32_t frame_count = 0;
++  uint32_t next_index = 0;
++  uint64_t next_sequence = 1;
++  uint64_t previous_present_start_ns = 0;
++  uint32_t surface_width = 0;
++  uint32_t surface_height = 0;
++};
++
++DiagnosticsState& State() {
++  static DiagnosticsState state;
++  return state;
++}
++
++uint64_t DurationUs(std::chrono::steady_clock::time_point start,
++                    std::chrono::steady_clock::time_point end) {
++  if (end <= start) {
++    return 0;
++  }
++  return static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
++}
++
++uint64_t SteadyClockNs(std::chrono::steady_clock::time_point time) {
++  return static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
++}
++
++const RexGpuDiagnosticFrame& FrameAt(const DiagnosticsState& state,
++                                     uint32_t chronological_index) {
++  const uint32_t first =
++      state.frame_count < REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY ? 0 : state.next_index;
++  return state.frames[(first + chronological_index) %
++                      REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY];
++}
++
++struct DurationSummary {
++  uint32_t count = 0;
++  uint64_t min = 0;
++  uint64_t avg = 0;
++  uint64_t p95 = 0;
++  uint64_t max = 0;
++};
++
++DurationSummary Summarize(std::array<uint64_t, REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY>& values,
++                          uint32_t count) {
++  DurationSummary summary;
++  if (!count) {
++    return summary;
++  }
++  std::sort(values.begin(), values.begin() + count);
++  uint64_t total = 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    total += values[i];
++  }
++  const uint32_t p95_index =
++      static_cast<uint32_t>(std::ceil(static_cast<double>(count) * 0.95)) - 1;
++  summary.count = count;
++  summary.min = values[0];
++  summary.avg = total / count;
++  summary.p95 = values[std::min(p95_index, count - 1)];
++  summary.max = values[count - 1];
++  return summary;
++}
++
++}  // namespace
++
++void UpdateSurfaceExtent(uint32_t width, uint32_t height) {
++  DiagnosticsState& state = State();
++  std::lock_guard lock(state.mutex);
++  state.surface_width = width;
++  state.surface_height = height;
++}
++
++void RecordPresent(std::chrono::steady_clock::time_point present_start,
++                   std::chrono::steady_clock::time_point present_end,
++                   uint32_t surface_width, uint32_t surface_height,
++                   int32_t present_result, bool guest_output_valid,
++                   uint32_t guest_output_mailbox) {
++  DiagnosticsState& state = State();
++  std::lock_guard lock(state.mutex);
++
++  const uint64_t present_start_ns = SteadyClockNs(present_start);
++  uint64_t present_interval_us = 0;
++  if (state.previous_present_start_ns &&
++      present_start_ns >= state.previous_present_start_ns) {
++    present_interval_us =
++        (present_start_ns - state.previous_present_start_ns) / 1000u;
++  }
++  state.previous_present_start_ns = present_start_ns;
++  state.surface_width = surface_width;
++  state.surface_height = surface_height;
++
++  RexGpuDiagnosticFrame frame{};
++  frame.abi_version = REX_GPU_FRAME_DIAGNOSTICS_ABI_VERSION;
++  frame.struct_size = sizeof(frame);
++  frame.sequence = state.next_sequence++;
++  frame.present_start_ns = present_start_ns;
++  frame.present_interval_us = present_interval_us;
++  frame.present_api_us = DurationUs(present_start, present_end);
++  frame.surface_width = surface_width;
++  frame.surface_height = surface_height;
++  frame.present_result = present_result;
++  frame.guest_output_valid = guest_output_valid ? 1u : 0u;
++  frame.guest_output_mailbox = guest_output_mailbox;
++
++  state.frames[state.next_index] = frame;
++  state.next_index =
++      (state.next_index + 1) % REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY;
++  state.frame_count =
++      std::min(state.frame_count + 1, REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY);
++}
++
++}  // namespace rex::gpu::diagnostics
++
++extern "C" {
++
++REX_GPU_FRAME_DIAGNOSTICS_API uint32_t rexgpu_frame_diagnostics_abi_version(void) {
++  return REX_GPU_FRAME_DIAGNOSTICS_ABI_VERSION;
++}
++
++REX_GPU_FRAME_DIAGNOSTICS_API int32_t rexgpu_frame_diagnostics_get(
++    RexGpuFrameDiagnostics* out_snapshot) {
++  if (!out_snapshot || out_snapshot->abi_version != REX_GPU_FRAME_DIAGNOSTICS_ABI_VERSION ||
++      out_snapshot->struct_size != sizeof(RexGpuFrameDiagnostics)) {
++    return 0;
++  }
++
++  rex::gpu::diagnostics::DiagnosticsState& state = rex::gpu::diagnostics::State();
++  std::lock_guard lock(state.mutex);
++
++  RexGpuFrameDiagnostics snapshot{};
++  snapshot.abi_version = REX_GPU_FRAME_DIAGNOSTICS_ABI_VERSION;
++  snapshot.struct_size = sizeof(snapshot);
++  snapshot.surface_width = state.surface_width;
++  snapshot.surface_height = state.surface_height;
++  snapshot.sample_count = state.frame_count;
++  snapshot.guest_output_mailbox = std::numeric_limits<uint32_t>::max();
++
++  if (state.frame_count) {
++    const RexGpuDiagnosticFrame& latest =
++        rex::gpu::diagnostics::FrameAt(state, state.frame_count - 1);
++    snapshot.sequence = latest.sequence;
++    snapshot.present_start_ns = latest.present_start_ns;
++    snapshot.present_interval_us = latest.present_interval_us;
++    snapshot.present_api_us = latest.present_api_us;
++    snapshot.surface_width = latest.surface_width;
++    snapshot.surface_height = latest.surface_height;
++    snapshot.present_result = latest.present_result;
++    snapshot.guest_output_valid = latest.guest_output_valid;
++    snapshot.guest_output_mailbox = latest.guest_output_mailbox;
++  }
++
++  std::array<uint64_t, REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY> intervals{};
++  std::array<uint64_t, REX_GPU_FRAME_DIAGNOSTICS_RING_CAPACITY> api_times{};
++  uint32_t interval_count = 0;
++  uint32_t api_count = 0;
++  for (uint32_t i = 0; i < state.frame_count; ++i) {
++    const RexGpuDiagnosticFrame& frame =
++        rex::gpu::diagnostics::FrameAt(state, i);
++    if (frame.present_interval_us) {
++      intervals[interval_count++] = frame.present_interval_us;
++    }
++    api_times[api_count++] = frame.present_api_us;
++  }
++
++  const rex::gpu::diagnostics::DurationSummary interval_summary =
++      rex::gpu::diagnostics::Summarize(intervals, interval_count);
++  const rex::gpu::diagnostics::DurationSummary api_summary =
++      rex::gpu::diagnostics::Summarize(api_times, api_count);
++  snapshot.interval_sample_count = interval_summary.count;
++  snapshot.interval_min_us = interval_summary.min;
++  snapshot.interval_avg_us = interval_summary.avg;
++  snapshot.interval_p95_us = interval_summary.p95;
++  snapshot.interval_max_us = interval_summary.max;
++  snapshot.present_api_min_us = api_summary.min;
++  snapshot.present_api_avg_us = api_summary.avg;
++  snapshot.present_api_p95_us = api_summary.p95;
++  snapshot.present_api_max_us = api_summary.max;
++
++  *out_snapshot = snapshot;
++  return 1;
++}
++
++REX_GPU_FRAME_DIAGNOSTICS_API uint32_t rexgpu_frame_diagnostics_copy_frames(
++    RexGpuDiagnosticFrame* out_frames, uint32_t capacity) {
++  if (!out_frames || !capacity) {
++    return 0;
++  }
++
++  rex::gpu::diagnostics::DiagnosticsState& state = rex::gpu::diagnostics::State();
++  std::lock_guard lock(state.mutex);
++  const uint32_t count = std::min(capacity, state.frame_count);
++  if (!count) {
++    return 0;
++  }
++
++  const uint32_t first =
++      count < state.frame_count ? state.frame_count - count : 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    out_frames[i] = rex::gpu::diagnostics::FrameAt(state, first + i);
++  }
++  return count;
++}
++
++}  // extern "C"
+diff --git a/src/gpu/xenos/host/frame_diagnostics.h b/src/gpu/xenos/host/frame_diagnostics.h
+new file mode 100644
+index 0000000..66dfef4
+--- /dev/null
++++ b/src/gpu/xenos/host/frame_diagnostics.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++
++namespace rex::gpu::diagnostics {
++
++void UpdateSurfaceExtent(uint32_t width, uint32_t height);
++
++void RecordPresent(std::chrono::steady_clock::time_point present_start,
++                   std::chrono::steady_clock::time_point present_end,
++                   uint32_t surface_width, uint32_t surface_height,
++                   int32_t present_result, bool guest_output_valid,
++                   uint32_t guest_output_mailbox);
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 76139f0..bfce1fd 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -40,6 +40,7 @@
+ #endif
+ 
+ #include "gpu/xenos/host/present_policy.h"
++#include "gpu/xenos/host/frame_diagnostics.h"
+ 
+ namespace rex {
+ namespace gpu {
+@@ -553,11 +554,15 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+   }
+ 
+   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
++  gpu::diagnostics::UpdateSurfaceExtent(
++      paint_context_.swapchain_extent.width,
++      paint_context_.swapchain_extent.height);
+   return SurfacePaintConnectResult::kSuccess;
+ }
+ 
+ void VulkanPresenter::DriverDisconnectPaintingFromSurface() {
+   paint_context_.DestroySwapchainAndVulkanSurface();
++  gpu::diagnostics::UpdateSurfaceExtent(0, 0);
+ }
+ 
+ bool VulkanPresenter::DriverRefreshGuestOutput(
+@@ -1484,6 +1489,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   const auto present_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               present_end - present_start)
+                               .count();
++  gpu::diagnostics::RecordPresent(
++      present_start, present_end, paint_context_.swapchain_extent.width,
++      paint_context_.swapchain_extent.height, static_cast<int32_t>(present_result),
++      guest_output_image != nullptr && guest_output_mailbox_index != UINT32_MAX,
++      guest_output_mailbox_index);
+ #if REX_PLATFORM_ANDROID
+   if (android_paint_index < 20 || (android_paint_index % 120) == 0 || present_us > 50000) {
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",

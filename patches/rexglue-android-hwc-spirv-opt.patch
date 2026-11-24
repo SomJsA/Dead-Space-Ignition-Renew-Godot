@@ -1,0 +1,169 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3770,6 +3770,18 @@
+                                                    ps_param_gen_pos, normalized_depth_control)
+                                              : SPIRVShaderTranslator::Modification(0);
+ 
++#if REX_PLATFORM_ANDROID
++    if (optimize_board_spirv_ && pixel_shader) {
++      const u64 vs = vertex_shader->GetUcodeDataHash();
++      const u64 ps = pixel_shader->GetUcodeDataHash();
++      if ((vs == UINT64_C(0x0098C512876ECECD) && ps == UINT64_C(0x9C0E10E9D9B88F8B)) ||
++          (vs == UINT64_C(0x5A0221CF9CEC23AF) && ps == UINT64_C(0x4B4FB2519FB3D058))) {
++        vertex_shader_modification.value |= VulkanShader::kOptimizeTranslation;
++        pixel_shader_modification.value |= VulkanShader::kOptimizeTranslation;
++      }
++    }
++#endif
++
+     // Translate the shaders now to obtain the sampler bindings.
+     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
+         vertex_shader->GetOrCreateTranslation(vertex_shader_modification.value));
+@@ -5984,6 +5996,15 @@
+ #if REX_PLATFORM_ANDROID
+     char depth_mode[PROP_VALUE_MAX] = {};
+     __system_property_get("debug.hleig.depth_stencil_ablation", depth_mode);
++    char spirv_mode[PROP_VALUE_MAX] = {};
++    __system_property_get("debug.hleig.spirv_opt", spirv_mode);
++    const bool optimize_spirv = spirv_mode[0] == '1' && spirv_mode[1] == '\0';
++    if (optimize_spirv != optimize_board_spirv_) {
++      optimize_board_spirv_ = optimize_spirv;
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-SPIRV-OPT", "mode=%u frame=%llu",
++                          static_cast<unsigned>(optimize_spirv),
++                          static_cast<unsigned long long>(frame_current_));
++    }
+     const u8 mode = depth_mode[1] == '\0' && (depth_mode[0] == '1' || depth_mode[0] == '2')
+                         ? static_cast<u8>(depth_mode[0] - '0')
+                         : 0;
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -544,6 +544,7 @@
+   u32 board_layer_replay_descriptor_mask_ = 0;
+   bool board_layer_bounds_enabled_ = false;
+   u8 depth_stencil_ablation_mode_ = 0;
++  bool optimize_board_spirv_ = false;
+   u32 board_layer_pass_ = 0;
+   u32 board_layer_draw_ordinal_ = 0;
+   std::vector<u32> board_kept_indices_;
+diff --git a/src/gpu/xenos/vulkan/pipeline_cache.cpp b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+--- a/src/gpu/xenos/vulkan/pipeline_cache.cpp
++++ b/src/gpu/xenos/vulkan/pipeline_cache.cpp
+@@ -927,7 +927,9 @@
+     pipeline.second.is_placeholder.store(false, std::memory_order_release);
+   }
+ 
+-  if (storage_.pipeline_file.is_open()) {
++  if (storage_.pipeline_file.is_open() &&
++      !((description.vertex_shader_modification | description.pixel_shader_modification) &
++        VulkanShader::kOptimizeTranslation)) {
+     REX_ASSERT(storage_.write_thread != nullptr);
+     storage_.pipeline_file_flush_needed = true;
+     {
+diff --git a/src/gpu/xenos/vulkan/shader.cpp b/src/gpu/xenos/vulkan/shader.cpp
+--- a/src/gpu/xenos/vulkan/shader.cpp
++++ b/src/gpu/xenos/vulkan/shader.cpp
+@@ -16,7 +16,39 @@
+ #include <rex/logging/log_category.h>
+ #include "gpu/xenos/host/vulkan/vulkan_provider.h"
+ 
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <dlfcn.h>
++#include <sys/system_properties.h>
++#endif
++
+ namespace rex::gpu::vulkan {
++
++#if REX_PLATFORM_ANDROID
++namespace {
++using OptimizeSpirv = bool (*)(const u32*, size_t, u32, void*,
++                               void (*)(void*, const u32*, size_t));
++
++OptimizeSpirv GetSpirvOptimizer() {
++  static const auto function = []() -> OptimizeSpirv {
++    auto* module = dlopen("libhleig_spirv_opt.so", RTLD_NOW | RTLD_LOCAL);
++    return module ? reinterpret_cast<OptimizeSpirv>(
++                        dlsym(module, "hleig_optimize_spirv_v1"))
++                  : nullptr;
++  }();
++  return function;
++}
++
++const char* GetSpirvAuditDirectory() {
++  static const std::string directory = [] {
++    char path[PROP_VALUE_MAX] = {};
++    __system_property_get("debug.hleig.spirv_audit_dir", path);
++    return std::string(path);
++  }();
++  return directory.c_str();
++}
++}  // namespace
++#endif
+ 
+ VulkanShader::VulkanTranslation::~VulkanTranslation() {
+   if (shader_module_) {
+@@ -42,6 +74,48 @@
+   shader_module_create_info.flags = 0;
+   shader_module_create_info.codeSize = GetTranslatedBinary().size();
+   shader_module_create_info.pCode = reinterpret_cast<const u32*>(GetTranslatedBinary().data());
++#if REX_PLATFORM_ANDROID
++  const bool try_optimized = (GetModification() & kOptimizeTranslation) != 0;
++  const auto shader_hash = GetShader().GetUcodeDataHash();
++  const char* audit_directory = GetSpirvAuditDirectory();
++  const bool audit = *audit_directory &&
++      (shader_hash == UINT64_C(0x0098C512876ECECD) || shader_hash == UINT64_C(0x9C0E10E9D9B88F8B) ||
++       shader_hash == UINT64_C(0x5A0221CF9CEC23AF) || shader_hash == UINT64_C(0x4B4FB2519FB3D058));
++  if (audit) {
++    DumpTranslation(audit_directory, "vulkan");
++  }
++  if (try_optimized || audit) {
++    const auto optimize = GetSpirvOptimizer();
++    std::vector<u32> optimized;
++    const auto store = [](void* context, const u32* data, size_t words) {
++      static_cast<std::vector<u32>*>(context)->assign(data, data + words);
++    };
++    const auto& vk = vulkan_device->GetFunctions();
++    bool accepted = false;
++    if (optimize && optimize(shader_module_create_info.pCode,
++                             shader_module_create_info.codeSize / sizeof(u32),
++                             vulkan_device->GetProperties().apiVersion, &optimized, store)) {
++      auto candidate = shader_module_create_info;
++      candidate.codeSize = optimized.size() * sizeof(u32);
++      candidate.pCode = optimized.data();
++      accepted = !try_optimized ||
++          vk.vkCreateShaderModule(vulkan_device->GetDevice(), &candidate, nullptr,
++                                  &shader_module_) == VK_SUCCESS;
++      if (!accepted) {
++        shader_module_ = VK_NULL_HANDLE;
++      }
++    }
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-SPIRV-OPT",
++                        "shader=%016llx key=%016llx loaded=%u accepted=%u input_words=%zu output_words=%zu",
++                        static_cast<unsigned long long>(GetShader().GetUcodeDataHash()),
++                        static_cast<unsigned long long>(GetModification()),
++                        static_cast<unsigned>(optimize != nullptr), static_cast<unsigned>(accepted),
++                        shader_module_create_info.codeSize / sizeof(u32), optimized.size());
++    if (accepted && try_optimized) {
++      return shader_module_;
++    }
++  }
++#endif
+   if (vulkan_device->GetFunctions().vkCreateShaderModule(vulkan_device->GetDevice(),
+                                                          &shader_module_create_info, nullptr,
+                                                          &shader_module_) != VK_SUCCESS) {
+diff --git a/src/gpu/xenos/vulkan/shader.h b/src/gpu/xenos/vulkan/shader.h
+--- a/src/gpu/xenos/vulkan/shader.h
++++ b/src/gpu/xenos/vulkan/shader.h
+@@ -21,6 +21,10 @@
+ 
+ class VulkanShader : public SPIRVShader {
+  public:
++  // Android diagnostic translation variant. The high bit is outside the
++  // vertex and pixel translator fields and is never persisted in pipeline storage.
++  static constexpr u64 kOptimizeTranslation = UINT64_C(1) << 63;
++
+   class VulkanTranslation : public SPIRVTranslation {
+    public:
+     explicit VulkanTranslation(VulkanShader& shader, u64 modification)

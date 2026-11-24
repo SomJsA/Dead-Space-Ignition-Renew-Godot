@@ -1,0 +1,1518 @@
+diff --git a/include/rex/gpu/android_black_frame_content_probe.h b/include/rex/gpu/android_black_frame_content_probe.h
+new file mode 100644
+index 0000000..d97480a
+--- /dev/null
++++ b/include/rex/gpu/android_black_frame_content_probe.h
+@@ -0,0 +1,56 @@
++/**
++ ******************************************************************************
++ * ReXGlue
++ ******************************************************************************
++ *
++ * @brief Android black-frame content probe shared switch and logging
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace rex::gpu::diagnostics {
++
++/**
++ * Returns whether the content probe was enabled before process start.
++ *
++ * The Android property is cached once. Any value other than exactly "1"
++ * leaves the probe disabled.
++ */
++bool IsAndroidBlackFrameContentProbeEnabled();
++
++/**
++ * Returns a nonzero swap correlation ID when the probe is enabled.
++ *
++ * IDs are process-local and monotonically increasing.
++ */
++std::uint32_t NextAndroidBlackFrameContentProbeSwapId();
++
++/**
++ * Returns the requested delay from the first successful guest refresh.
++ *
++ * The Android property is `debug.hleig.vulkan_black_frame_sample_after_ms`,
++ * defaults to 0, and is clamped to a bounded diagnostic range.
++ */
++std::uint32_t GetAndroidBlackFrameContentProbeSampleAfterMs();
++
++/**
++ * Starts the delay anchor once, after the first successful guest refresh.
++ *
++ * @return True when this call established the process-wide anchor.
++ */
++bool NoteAndroidBlackFrameContentProbeFirstGuestPublished();
++
++/** Returns milliseconds elapsed since the first successful guest refresh. */
++std::uint32_t GetAndroidBlackFrameContentProbeElapsedMs();
++
++/** Returns whether the configured delayed sample target has been reached. */
++bool IsAndroidBlackFrameContentProbeSampleDue();
++
++/**
++ * Emits one bounded HLEIG-BFC line when the probe is enabled.
++ */
++void AndroidBlackFrameContentProbeLog(const char* format, ...);
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 3f4a69c..4c35f03 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -71,7 +71,8 @@ if (REXGLUE_GPU_D3D12)
+   )
+ endif ()
+ 
+-set(REXGPU_XENOS_HOST_SOURCES host/android_present_phase_trace.cpp
++set(REXGPU_XENOS_HOST_SOURCES host/android_black_frame_content_probe.cpp
++                              host/android_present_phase_trace.cpp
+                               host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp
+                               host/frame_diagnostics.cpp host/immediate_drawer.cpp
+                               host/presenter.cpp host/renderdoc_api.cpp
+diff --git a/src/gpu/xenos/host/android_black_frame_content_probe.cpp b/src/gpu/xenos/host/android_black_frame_content_probe.cpp
+new file mode 100644
+index 0000000..827df21
+--- /dev/null
++++ b/src/gpu/xenos/host/android_black_frame_content_probe.cpp
+@@ -0,0 +1,148 @@
++/**
++ ******************************************************************************
++ * ReXGlue
++ ******************************************************************************
++ *
++ * @brief Android black-frame content probe shared switch and logging
++ */
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include <rex/gpu/android_black_frame_content_probe.h>
++#include <rex/logging/log_category.h>
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
++
++namespace rex::gpu::diagnostics {
++
++namespace {
++
++bool BuildAndroidBlackFrameContentProbeEnabled() {
++#if REX_PLATFORM_ANDROID
++  char value[PROP_VALUE_MAX] = {};
++  return __system_property_get("debug.hleig.vulkan_black_frame", value) > 0 &&
++         std::strcmp(value, "1") == 0;
++#else
++  return false;
++#endif
++}
++
++std::uint32_t BuildAndroidBlackFrameContentProbeSampleAfterMs() {
++#if REX_PLATFORM_ANDROID
++  char value[PROP_VALUE_MAX] = {};
++  if (__system_property_get("debug.hleig.vulkan_black_frame_sample_after_ms", value) <= 0 ||
++      !value[0]) {
++    return 0;
++  }
++  char* end = nullptr;
++  const unsigned long parsed = std::strtoul(value, &end, 10);
++  if (!end || *end != '\0') {
++    return 0;
++  }
++  // Keep delayed diagnostics bounded so a stale property cannot keep a probe
++  // pending indefinitely.
++  constexpr unsigned long kMaxSampleAfterMs = 300000;
++  return static_cast<std::uint32_t>(std::min(parsed, kMaxSampleAfterMs));
++#else
++  return 0;
++#endif
++}
++
++std::uint64_t SteadyClockNs() {
++  return static_cast<std::uint64_t>(
++      std::chrono::duration_cast<std::chrono::nanoseconds>(
++          std::chrono::steady_clock::now().time_since_epoch())
++          .count());
++}
++
++std::atomic<std::uint64_t>& FirstGuestPublishedNs() {
++  static std::atomic<std::uint64_t> first_guest_published_ns{0};
++  return first_guest_published_ns;
++}
++
++}  // namespace
++
++bool IsAndroidBlackFrameContentProbeEnabled() {
++  static const bool enabled = BuildAndroidBlackFrameContentProbeEnabled();
++  return enabled;
++}
++
++std::uint32_t NextAndroidBlackFrameContentProbeSwapId() {
++  if (!IsAndroidBlackFrameContentProbeEnabled()) {
++    return 0;
++  }
++  static std::atomic<std::uint32_t> next_swap_id{1};
++  return next_swap_id.fetch_add(1, std::memory_order_relaxed);
++}
++
++std::uint32_t GetAndroidBlackFrameContentProbeSampleAfterMs() {
++  if (!IsAndroidBlackFrameContentProbeEnabled()) {
++    return 0;
++  }
++  static const std::uint32_t sample_after_ms =
++      BuildAndroidBlackFrameContentProbeSampleAfterMs();
++  return sample_after_ms;
++}
++
++bool NoteAndroidBlackFrameContentProbeFirstGuestPublished() {
++  if (!IsAndroidBlackFrameContentProbeEnabled()) {
++    return false;
++  }
++  std::atomic<std::uint64_t>& first_guest_published_ns = FirstGuestPublishedNs();
++  std::uint64_t expected = 0;
++  return first_guest_published_ns.compare_exchange_strong(
++      expected, SteadyClockNs(), std::memory_order_acq_rel, std::memory_order_relaxed);
++}
++
++std::uint32_t GetAndroidBlackFrameContentProbeElapsedMs() {
++  const std::uint64_t first_guest_published_ns =
++      FirstGuestPublishedNs().load(std::memory_order_acquire);
++  if (!first_guest_published_ns) {
++    return 0;
++  }
++  const std::uint64_t now_ns = SteadyClockNs();
++  return now_ns > first_guest_published_ns
++             ? static_cast<std::uint32_t>((now_ns - first_guest_published_ns) / 1000000u)
++             : 0;
++}
++
++bool IsAndroidBlackFrameContentProbeSampleDue() {
++  if (!IsAndroidBlackFrameContentProbeEnabled()) {
++    return false;
++  }
++  if (!FirstGuestPublishedNs().load(std::memory_order_acquire)) {
++    return false;
++  }
++  return GetAndroidBlackFrameContentProbeElapsedMs() >=
++         GetAndroidBlackFrameContentProbeSampleAfterMs();
++}
++
++void AndroidBlackFrameContentProbeLog(const char* format, ...) {
++  if (!IsAndroidBlackFrameContentProbeEnabled()) {
++    return;
++  }
++
++  char message[1024];
++  va_list arguments;
++  va_start(arguments, format);
++  std::vsnprintf(message, sizeof(message), format, arguments);
++  va_end(arguments);
++
++#if REX_PLATFORM_ANDROID
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-BFC", "%s", message);
++#else
++  REXGPU_INFO("{}", message);
++#endif
++}
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 9a15e9c..61660c1 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -15,12 +15,14 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/gpu/android_black_frame_content_probe.h>
+ #include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+@@ -47,6 +49,261 @@ namespace rex {
+ namespace gpu {
+ namespace vulkan {
+ 
++namespace {
++
++constexpr u32 kBlackFrameSampleWidth = 8;
++constexpr u32 kBlackFrameSampleHeight = 8;
++constexpr u32 kBlackFrameSampleBytesPerPixel = 4;
++constexpr u32 kBlackFrameSampleTapCount = 3;
++
++enum class BlackFrameSampleTap : u32 {
++  kSource,
++  kGuestGamma,
++  kSwapchain,
++};
++
++struct BlackFrameRgb8 {
++  u8 r;
++  u8 g;
++  u8 b;
++};
++
++bool DecodeBlackFrameRgb8(VkFormat format, const u8* texel, BlackFrameRgb8& rgb_out) {
++  if (!texel) {
++    return false;
++  }
++  switch (format) {
++    case VK_FORMAT_R8G8B8A8_UNORM:
++    case VK_FORMAT_R8G8B8A8_SRGB:
++      rgb_out = {texel[0], texel[1], texel[2]};
++      return true;
++    case VK_FORMAT_B8G8R8A8_UNORM:
++    case VK_FORMAT_B8G8R8A8_SRGB:
++      rgb_out = {texel[2], texel[1], texel[0]};
++      return true;
++    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
++      u32 packed;
++      std::memcpy(&packed, texel, sizeof(packed));
++      const u32 r10 = packed & 0x3FF;
++      const u32 g10 = (packed >> 10) & 0x3FF;
++      const u32 b10 = (packed >> 20) & 0x3FF;
++      rgb_out = {static_cast<u8>(r10 >> 2), static_cast<u8>(g10 >> 2),
++                 static_cast<u8>(b10 >> 2)};
++      return true;
++    }
++    default:
++      // The probe uses four-byte presentation formats only, but unknown four-byte
++      // formats can still be classified by their first three color bytes.
++      rgb_out = {texel[0], texel[1], texel[2]};
++      return true;
++  }
++}
++
++class BlackFrameContentProbeReadback {
++ public:
++  explicit BlackFrameContentProbeReadback(const VulkanDevice* vulkan_device)
++      : vulkan_device_(vulkan_device) {}
++
++  ~BlackFrameContentProbeReadback() {
++    if (!vulkan_device_) {
++      return;
++    }
++    const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
++    const VkDevice device = vulkan_device_->GetDevice();
++    if (mapping_) {
++      dfn.vkUnmapMemory(device, memory_);
++      mapping_ = nullptr;
++    }
++    objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device, buffer_);
++    objects::DestroyAndNullHandle(dfn.vkFreeMemory, device, memory_);
++  }
++
++  bool Initialize() {
++    if (!vulkan_device_) {
++      return false;
++    }
++    const VkDeviceSize copy_alignment = std::max<VkDeviceSize>(
++        1, vulkan_device_->GetProperties().optimalBufferCopyOffsetAlignment);
++    tap_stride_ = rex::RoundUpNonZero(
++        static_cast<VkDeviceSize>(kBlackFrameSampleWidth * kBlackFrameSampleHeight *
++                                  kBlackFrameSampleBytesPerPixel),
++        copy_alignment);
++    const VkDeviceSize buffer_size = tap_stride_ * kBlackFrameSampleTapCount;
++    if (!objects::CreateDedicatedAllocationBuffer(
++            vulkan_device_, buffer_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++            objects::MemoryPurpose::kReadback, buffer_, memory_, &memory_type_,
++            &memory_size_)) {
++      return false;
++    }
++    return true;
++  }
++
++  VkBuffer GetBuffer() const { return buffer_; }
++
++  VkDeviceSize GetTapOffset(BlackFrameSampleTap tap) const {
++    return tap_stride_ * static_cast<VkDeviceSize>(tap);
++  }
++
++  VkDeviceSize GetBufferSize() const {
++    return tap_stride_ * kBlackFrameSampleTapCount;
++  }
++
++  bool LogTap(BlackFrameSampleTap tap, VkFormat format, const char* tap_name, u32 swap_id,
++              u32 paint_index, u32 mailbox, u64 image_version, VkOffset3D sample_offset,
++              const char* extra) {
++    if (!vulkan_device_ || buffer_ == VK_NULL_HANDLE || memory_ == VK_NULL_HANDLE) {
++      return false;
++    }
++    const VulkanDevice::Functions& dfn = vulkan_device_->GetFunctions();
++    const VkDevice device = vulkan_device_->GetDevice();
++    if (!mapping_ &&
++        dfn.vkMapMemory(device, memory_, 0, VK_WHOLE_SIZE, 0, &mapping_) != VK_SUCCESS) {
++      diagnostics::AndroidBlackFrameContentProbeLog(
++          "stage=pixel_sample tap=%s swap_id=%u paint=%u mailbox=%u version=%llu "
++          "result=map_failed",
++          tap_name, swap_id, paint_index, mailbox,
++          static_cast<unsigned long long>(image_version));
++      return false;
++    }
++    if (!(vulkan_device_->GetMemoryTypes().host_coherent &
++          (static_cast<u32>(1) << memory_type_))) {
++      VkMappedMemoryRange range;
++      range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++      range.pNext = nullptr;
++      range.memory = memory_;
++      range.offset = 0;
++      range.size = VK_WHOLE_SIZE;
++      dfn.vkInvalidateMappedMemoryRanges(device, 1, &range);
++    }
++
++    const u8* base = static_cast<const u8*>(mapping_) + GetTapOffset(tap);
++    u64 sum_r = 0;
++    u64 sum_g = 0;
++    u64 sum_b = 0;
++    u32 non_black_count = 0;
++    for (u32 y = 0; y < kBlackFrameSampleHeight; ++y) {
++      const u8* row = base + y * kBlackFrameSampleWidth * kBlackFrameSampleBytesPerPixel;
++      for (u32 x = 0; x < kBlackFrameSampleWidth; ++x) {
++        BlackFrameRgb8 rgb;
++        if (!DecodeBlackFrameRgb8(
++                format, row + x * kBlackFrameSampleBytesPerPixel, rgb)) {
++          continue;
++        }
++        sum_r += rgb.r;
++        sum_g += rgb.g;
++        sum_b += rgb.b;
++        if (rgb.r > 8 || rgb.g > 8 || rgb.b > 8) {
++          ++non_black_count;
++        }
++      }
++    }
++    constexpr u32 kSampleCount = kBlackFrameSampleWidth * kBlackFrameSampleHeight;
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=pixel_sample tap=%s swap_id=%u paint=%u mailbox=%u version=%llu "
++        "result=ok format=%u at=%d,%d size=%ux%u non_black=%u/%u mean_rgb=%.2f,%.2f,%.2f %s",
++        tap_name, swap_id, paint_index, mailbox, static_cast<unsigned long long>(image_version),
++        static_cast<unsigned>(format), sample_offset.x, sample_offset.y, kBlackFrameSampleWidth,
++        kBlackFrameSampleHeight, non_black_count, kSampleCount,
++        static_cast<double>(sum_r) / kSampleCount, static_cast<double>(sum_g) / kSampleCount,
++        static_cast<double>(sum_b) / kSampleCount, extra ? extra : "");
++    return true;
++  }
++
++ private:
++  const VulkanDevice* vulkan_device_ = nullptr;
++  VkBuffer buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory memory_ = VK_NULL_HANDLE;
++  void* mapping_ = nullptr;
++  u32 memory_type_ = UINT32_MAX;
++  VkDeviceSize memory_size_ = 0;
++  VkDeviceSize tap_stride_ = 0;
++};
++
++void CmdBlackFrameSampleImage(const VulkanDevice::Functions& dfn,
++                              VkCommandBuffer command_buffer,
++                              BlackFrameContentProbeReadback& readback,
++                              BlackFrameSampleTap tap, VkImage image, VkFormat format,
++                              VkImageLayout old_layout, VkOffset3D image_offset) {
++  VkImageMemoryBarrier begin_barrier;
++  begin_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++  begin_barrier.pNext = nullptr;
++  begin_barrier.srcAccessMask =
++      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++  begin_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++  begin_barrier.oldLayout = old_layout;
++  begin_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++  begin_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++  begin_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++  begin_barrier.image = image;
++  begin_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++  begin_barrier.subresourceRange.baseMipLevel = 0;
++  begin_barrier.subresourceRange.levelCount = 1;
++  begin_barrier.subresourceRange.baseArrayLayer = 0;
++  begin_barrier.subresourceRange.layerCount = 1;
++  dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                          &begin_barrier);
++
++  VkBufferImageCopy copy;
++  copy.bufferOffset = readback.GetTapOffset(tap);
++  copy.bufferRowLength = 0;
++  copy.bufferImageHeight = 0;
++  copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++  copy.imageSubresource.mipLevel = 0;
++  copy.imageSubresource.baseArrayLayer = 0;
++  copy.imageSubresource.layerCount = 1;
++  copy.imageOffset = image_offset;
++  copy.imageExtent.width = kBlackFrameSampleWidth;
++  copy.imageExtent.height = kBlackFrameSampleHeight;
++  copy.imageExtent.depth = 1;
++  dfn.vkCmdCopyImageToBuffer(command_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                            readback.GetBuffer(), 1, &copy);
++
++  VkImageMemoryBarrier end_barrier = begin_barrier;
++  end_barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++  end_barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
++  end_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++  end_barrier.newLayout = old_layout;
++  dfn.vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                          &end_barrier);
++  (void)format;
++}
++
++VkOffset3D BlackFrameCenterOffset(u32 width, u32 height) {
++  VkOffset3D offset;
++  offset.x = static_cast<i32>(
++      std::max<u32>(0, width / 2 - kBlackFrameSampleWidth / 2));
++  offset.y = static_cast<i32>(
++      std::max<u32>(0, height / 2 - kBlackFrameSampleHeight / 2));
++  offset.x = std::min<i32>(offset.x, std::max<i32>(0, static_cast<i32>(width) -
++                                                         static_cast<i32>(
++                                                             kBlackFrameSampleWidth)));
++  offset.y = std::min<i32>(offset.y, std::max<i32>(0, static_cast<i32>(height) -
++                                                         static_cast<i32>(
++                                                             kBlackFrameSampleHeight)));
++  offset.z = 0;
++  return offset;
++}
++
++bool BlackFrameSampleFormatSupported(VkFormat format, u32 width, u32 height) {
++  if (width < kBlackFrameSampleWidth || height < kBlackFrameSampleHeight) {
++    return false;
++  }
++  switch (format) {
++    case VK_FORMAT_R8G8B8A8_UNORM:
++    case VK_FORMAT_R8G8B8A8_SRGB:
++    case VK_FORMAT_B8G8R8A8_UNORM:
++    case VK_FORMAT_B8G8R8A8_SRGB:
++    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++      return true;
++    default:
++      return false;
++  }
++}
++
++}  // namespace
++
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/guest_output_bilinear_dither_ps.h"
+ #include "../shaders/vulkan_spirv/guest_output_bilinear_ps.h"
+@@ -291,7 +548,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+         vulkan_device_, settings_, paint_context_.vulkan_surface, new_surface_width,
+         new_surface_height, GetPaintConnectionVsync(), old_swapchain,
+         paint_context_.present_queue_family, new_swapchain_format, paint_context_.swapchain_extent,
+-        paint_context_.swapchain_is_fifo, surface_unusable);
++        paint_context_.swapchain_is_fifo, surface_unusable,
++        paint_context_.swapchain_transfer_source_enabled);
+     if (old_swapchain != VK_NULL_HANDLE) {
+       dfn.vkDestroySwapchainKHR(device, old_swapchain, nullptr);
+     }
+@@ -395,7 +653,8 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+         vulkan_device_, settings_, paint_context_.vulkan_surface, new_surface_width,
+         new_surface_height, GetPaintConnectionVsync(), VK_NULL_HANDLE,
+         paint_context_.present_queue_family, new_swapchain_format, paint_context_.swapchain_extent,
+-        paint_context_.swapchain_is_fifo, surface_unusable);
++        paint_context_.swapchain_is_fifo, surface_unusable,
++        paint_context_.swapchain_transfer_source_enabled);
+ #if REX_PLATFORM_ANDROID
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK", "swapchain=%p extent=%ux%u unusable=%d",
+                          paint_context_.swapchain,
+@@ -595,9 +854,10 @@ bool VulkanPresenter::DriverRefreshGuestOutput(
+     image_instance.SetToNewImage(std::move(new_image), guest_output_image_next_version_++);
+   }
+ 
+-  VulkanGuestOutputRefreshContext context(is_8bpc_out, image_instance.image->GetImage(),
+-                                          image_instance.image->GetView(), image_instance.version,
+-                                          image_instance.ever_successfully_refreshed);
++  VulkanGuestOutputRefreshContext context(
++      is_8bpc_out, mailbox_index, image_instance.image->GetImage(),
++      image_instance.image->GetView(), image_instance.version,
++      image_instance.ever_successfully_refreshed);
+   const auto refresher_start = diagnostics::IsAndroidPresentPhaseTraceEnabled()
+                                    ? diagnostics::TraceClock::now()
+                                    : diagnostics::TraceClock::time_point{};
+@@ -608,7 +868,26 @@ bool VulkanPresenter::DriverRefreshGuestOutput(
+   }
+   if (refresher_succeeded) {
+     image_instance.ever_successfully_refreshed = true;
++    if (diagnostics::NoteAndroidBlackFrameContentProbeFirstGuestPublished()) {
++      diagnostics::AndroidBlackFrameContentProbeLog(
++          "stage=content_probe_anchor mailbox=%u version=%llu swap_id=%u "
++          "sample_after_ms=%u",
++          mailbox_index, static_cast<unsigned long long>(image_instance.version),
++          context.GetBlackFrameSwapId(),
++          diagnostics::GetAndroidBlackFrameContentProbeSampleAfterMs());
++    }
+   }
++  image_instance.black_frame_swap_id = context.GetBlackFrameSwapId();
++  image_instance.black_frame_source_image = context.GetBlackFrameSourceImage();
++  image_instance.black_frame_source_format = context.GetBlackFrameSourceFormat();
++  image_instance.black_frame_source_layout = context.GetBlackFrameSourceLayout();
++  image_instance.black_frame_source_width = context.GetBlackFrameSourceWidth();
++  image_instance.black_frame_source_height = context.GetBlackFrameSourceHeight();
++  image_instance.black_frame_source_needs_rb_swap =
++      context.GetBlackFrameSourceNeedsRBSwap();
++  image_instance.black_frame_refresh_succeeded = refresher_succeeded;
++  image_instance.black_frame_compute_gamma = context.GetBlackFrameComputeGamma();
++  image_instance.black_frame_fxaa = context.GetBlackFrameFXAA();
+   // The refresher may have submitted commands using the image even on failure.
+   image_instance.last_refresher_submission =
+       guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
+@@ -632,8 +911,9 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+     const VulkanDevice* vulkan_device, const VulkanSettings& settings, VkSurfaceKHR surface,
+     u32 width, u32 height, bool vsync, VkSwapchainKHR old_swapchain, u32& present_queue_family_out,
+     VkFormat& image_format_out, VkExtent2D& image_extent_out, bool& is_fifo_out,
+-    bool& ui_surface_unusable_out) {
++    bool& ui_surface_unusable_out, bool& transfer_source_enabled_out) {
+   ui_surface_unusable_out = false;
++  transfer_source_enabled_out = false;
+   const VulkanInstance::Functions& ifn = vulkan_device->GetVulkanInstance()->GetFunctions();
+   const VkPhysicalDevice physical_device = vulkan_device->GetPhysicalDevice();
+   const VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+@@ -812,7 +1092,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   swapchain_create_info.imageColorSpace = image_format.colorSpace;
+   swapchain_create_info.imageExtent = image_extent;
+   swapchain_create_info.imageArrayLayers = 1;
++  const bool request_transfer_source =
++      diagnostics::IsAndroidBlackFrameContentProbeEnabled() &&
++      (surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   swapchain_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++  if (request_transfer_source) {
++    swapchain_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  }
+   u32 swapchain_queue_family_indices[2];
+   if (queue_family_index_graphics_compute != queue_family_index_present) {
+     swapchain_queue_family_indices[0] = queue_family_index_graphics_compute;
+@@ -875,6 +1161,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   if (dfn.vkCreateSwapchainKHR(device, &swapchain_create_info, nullptr, &swapchain) != VK_SUCCESS) {
+     REXUI_FAIL(VK_NULL_HANDLE, "VulkanPresenter: Failed to create a swapchain");
+   }
++  transfer_source_enabled_out = request_transfer_source;
+   REXUI_INFO(
+       "VulkanPresenter: Created {}x{} swapchain with format {}, color space "
+       "{}, presentation mode {}",
+@@ -903,6 +1190,7 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
+   }
+   swapchain_framebuffers.clear();
+   swapchain_images.clear();
++  swapchain_transfer_source_enabled = false;
+   swapchain_extent.width = 0;
+   swapchain_extent.height = 0;
+   VkSwapchainKHR old_swapchain = swapchain;
+@@ -995,6 +1283,27 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   diagnostics::ScopedPhase present_total_phase(diagnostics::Phase::kPresentTotal);
+   static std::atomic<unsigned> android_paint_count{0};
+   const unsigned android_paint_index = android_paint_count.fetch_add(1, std::memory_order_relaxed);
++  const bool black_frame_content_probe_enabled =
++      diagnostics::IsAndroidBlackFrameContentProbeEnabled();
++  u32 black_frame_swap_id = 0;
++  u64 black_frame_guest_image_version = UINT64_MAX;
++  VkImage black_frame_source_image = VK_NULL_HANDLE;
++  VkFormat black_frame_source_format = VK_FORMAT_UNDEFINED;
++  VkImageLayout black_frame_source_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++  u32 black_frame_source_width = 0;
++  u32 black_frame_source_height = 0;
++  bool black_frame_source_needs_rb_swap = false;
++  bool black_frame_refresh_succeeded = false;
++  bool black_frame_compute_gamma = false;
++  bool black_frame_fxaa = false;
++  bool black_frame_content_probe_requested = false;
++  VkOffset3D black_frame_source_offset = {0, 0, 0};
++  VkOffset3D black_frame_guest_offset = {0, 0, 0};
++  VkOffset3D black_frame_swapchain_offset = {0, 0, 0};
++  bool black_frame_source_sample_requested = false;
++  bool black_frame_guest_sample_requested = false;
++  bool black_frame_swapchain_sample_requested = false;
++  BlackFrameContentProbeReadback black_frame_readback(vulkan_device_);
+ #if REX_PLATFORM_ANDROID
+   if (android_paint_index < 12 || (android_paint_index % 120) == 0) {
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK", "paint #%u swapchain=%p execute_ui=%d",
+@@ -1041,6 +1350,10 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+                                 VK_NULL_HANDLE, &swapchain_image_index);
+   const auto acquire_end = std::chrono::steady_clock::now();
++  diagnostics::AndroidBlackFrameContentProbeLog(
++      "stage=acquire paint=%u result=%d image=%u extent=%ux%u",
++      android_paint_index, static_cast<int>(acquire_result), swapchain_image_index,
++      paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height);
+ #if REX_PLATFORM_ANDROID
+   if (android_paint_index < 12) {
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",
+@@ -1103,12 +1416,19 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     swapchain_render_pass_begin_info.pClearValues = &swapchain_image_clear_attachment.clearValue;
+     swapchain_image_clear_needed = false;
+   }
++  diagnostics::AndroidBlackFrameContentProbeLog(
++      "stage=clear_before_final_draw paint=%u mechanism=%s pending_attachment_clear=%d",
++      android_paint_index,
++      paint_context_.swapchain_render_pass_clear_load_op ? "render_pass_load"
++                                                        : "after_guest_if_needed",
++      swapchain_image_clear_needed ? 1 : 0);
+ 
+   bool swapchain_image_pass_begun = false;
+ 
+   GuestOutputProperties guest_output_properties;
+   GuestOutputPaintConfig guest_output_paint_config;
+   std::shared_ptr<GuestOutputImage> guest_output_image;
++  GuestOutputPaintFlow guest_output_flow = {};
+   u32 guest_output_mailbox_index = UINT32_MAX;
+   {
+     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+@@ -1116,7 +1436,30 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     if (guest_output_mailbox_index != UINT32_MAX) {
+       REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
++      const GuestOutputImageInstance& guest_output_instance =
++          guest_output_images_[guest_output_mailbox_index];
++      black_frame_swap_id = guest_output_instance.black_frame_swap_id;
++      black_frame_guest_image_version = guest_output_instance.version;
++      black_frame_source_image = guest_output_instance.black_frame_source_image;
++      black_frame_source_format = guest_output_instance.black_frame_source_format;
++      black_frame_source_layout = guest_output_instance.black_frame_source_layout;
++      black_frame_source_width = guest_output_instance.black_frame_source_width;
++      black_frame_source_height = guest_output_instance.black_frame_source_height;
++      black_frame_source_needs_rb_swap =
++          guest_output_instance.black_frame_source_needs_rb_swap;
++      black_frame_refresh_succeeded =
++          guest_output_instance.black_frame_refresh_succeeded;
++      black_frame_compute_gamma = guest_output_instance.black_frame_compute_gamma;
++      black_frame_fxaa = guest_output_instance.black_frame_fxaa;
+     }
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=final_consume paint=%u swap_id=%u mailbox=%u version=%llu image=%d "
++        "refresh_ok=%d source_image=%p source=%ux%u",
++        android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++        static_cast<unsigned long long>(black_frame_guest_image_version),
++        guest_output_image ? 1 : 0, black_frame_refresh_succeeded ? 1 : 0,
++        static_cast<void*>(black_frame_source_image), black_frame_source_width,
++        black_frame_source_height);
+ #if REX_PLATFORM_ANDROID
+     static u32 android_last_guest_output_mailbox = UINT32_MAX - 1;
+     if (android_paint_index < 20 ||
+@@ -1139,10 +1482,20 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   if (guest_output_image) {
+     VkExtent2D max_framebuffer_extent =
+         objects::GetMax2DFramebufferExtent(vulkan_device_->GetProperties());
+-    GuestOutputPaintFlow guest_output_flow = GetGuestOutputPaintFlow(
++    guest_output_flow = GetGuestOutputPaintFlow(
+         guest_output_properties, paint_context_.swapchain_extent.width,
+         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
+         max_framebuffer_extent.height, guest_output_paint_config);
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=flow paint=%u swap_id=%u mailbox=%u has_effect=%d effect=%u "
++        "output=%ux%u at=%d,%d letterboxes=%u",
++        android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++        guest_output_flow.has_effect ? 1 : 0,
++        static_cast<unsigned>(guest_output_flow.effect),
++        guest_output_flow.effect_output_size.first,
++        guest_output_flow.effect_output_size.second, guest_output_flow.output_x,
++        guest_output_flow.output_y,
++        static_cast<unsigned>(guest_output_flow.letterbox_clear_rectangle_count));
+ #if REX_PLATFORM_ANDROID
+     static bool android_last_guest_output_has_effect = false;
+     if (android_paint_index < 20 ||
+@@ -1239,6 +1592,65 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+         }
+       }
+ 
++      if (black_frame_content_probe_enabled && !black_frame_content_probe_consumed_ &&
++          diagnostics::IsAndroidBlackFrameContentProbeSampleDue()) {
++        black_frame_content_probe_consumed_ = true;
++        if (black_frame_readback.Initialize()) {
++          if (BlackFrameSampleFormatSupported(
++                  black_frame_source_format, black_frame_source_width,
++                  black_frame_source_height) &&
++              black_frame_source_image != VK_NULL_HANDLE) {
++            black_frame_source_offset = BlackFrameCenterOffset(
++                black_frame_source_width, black_frame_source_height);
++            CmdBlackFrameSampleImage(dfn, draw_command_buffer, black_frame_readback,
++                                     BlackFrameSampleTap::kSource,
++                                     black_frame_source_image,
++                                     black_frame_source_format,
++                                     black_frame_source_layout,
++                                     black_frame_source_offset);
++            black_frame_source_sample_requested = true;
++          }
++          black_frame_guest_offset = BlackFrameCenterOffset(
++              guest_output_image->GetExtent().width, guest_output_image->GetExtent().height);
++          CmdBlackFrameSampleImage(dfn, draw_command_buffer, black_frame_readback,
++                                   BlackFrameSampleTap::kGuestGamma,
++                                   guest_output_image->GetImage(), kGuestOutputFormat,
++                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                                   black_frame_guest_offset);
++          black_frame_guest_sample_requested = true;
++          black_frame_swapchain_sample_requested =
++              paint_context_.swapchain_transfer_source_enabled &&
++              BlackFrameSampleFormatSupported(
++                  paint_context_.swapchain_render_pass_format,
++                  paint_context_.swapchain_extent.width,
++                  paint_context_.swapchain_extent.height);
++          black_frame_content_probe_requested = true;
++          diagnostics::AndroidBlackFrameContentProbeLog(
++              "stage=content_probe_begin paint=%u swap_id=%u mailbox=%u version=%llu "
++              "source=%s guest_gamma=queued swapchain=%s gamma=%s fxaa=%d rb_swap=%d",
++              android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++              static_cast<unsigned long long>(black_frame_guest_image_version),
++              black_frame_source_sample_requested ? "queued" : "skipped",
++              black_frame_swapchain_sample_requested ? "queued" : "skipped",
++              black_frame_compute_gamma ? "compute" : "graphics",
++              black_frame_fxaa ? 1 : 0, black_frame_source_needs_rb_swap ? 1 : 0);
++        } else {
++          diagnostics::AndroidBlackFrameContentProbeLog(
++              "stage=content_probe_begin paint=%u swap_id=%u mailbox=%u result=buffer_init_failed",
++              android_paint_index, black_frame_swap_id, guest_output_mailbox_index);
++        }
++      } else if (black_frame_content_probe_enabled &&
++                 !black_frame_content_probe_consumed_ &&
++                 !black_frame_content_probe_delay_logged_) {
++        black_frame_content_probe_delay_logged_ = true;
++        diagnostics::AndroidBlackFrameContentProbeLog(
++            "stage=content_probe_waiting paint=%u swap_id=%u mailbox=%u reason=delay "
++            "elapsed_ms=%u target_ms=%u",
++            android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++            diagnostics::GetAndroidBlackFrameContentProbeElapsedMs(),
++            diagnostics::GetAndroidBlackFrameContentProbeSampleAfterMs());
++      }
++
+       if (guest_output_flow.has_effect) {
+         paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index].first =
+             current_paint_submission_index;
+@@ -1335,6 +1747,13 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+         }
+ 
+         dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
++        diagnostics::AndroidBlackFrameContentProbeLog(
++            "stage=final_draw paint=%u swap_id=%u mailbox=%u has_effect=1 effect=%u "
++            "pipeline=%p rect=%d,%d %ux%u",
++            android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++            static_cast<unsigned>(effect), static_cast<void*>(effect_vulkan_pipeline),
++            effect_rect_x, effect_rect_y, effect_rect_size.first,
++            effect_rect_size.second);
+ 
+         if (swapchain_image_clear_needed && guest_output_flow.letterbox_clear_rectangle_count) {
+           VkClearRect letterbox_clear_vulkan_rectangles[GuestOutputPaintFlow::kMaxClearRectangles];
+@@ -1361,6 +1780,14 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     }
+   }
+ 
++  if (black_frame_content_probe_enabled && !black_frame_content_probe_consumed_ &&
++      !black_frame_content_probe_waiting_logged_) {
++    black_frame_content_probe_waiting_logged_ = true;
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=content_probe_waiting paint=%u mailbox=%u reason=no_guest_output",
++        android_paint_index, guest_output_mailbox_index);
++  }
++
+   // Done after the paint tracker waits so the completed submission value is the most current.
+   u64 completed_paint_submission =
+       paint_context_.submission_tracker.UpdateAndGetCompletedSubmission();
+@@ -1375,6 +1802,16 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     }
+   }
+ 
++  const bool full_clear_after_guest =
++      guest_output_image != nullptr && swapchain_image_clear_needed &&
++      !guest_output_flow.has_effect;
++  diagnostics::AndroidBlackFrameContentProbeLog(
++      "stage=clear_after_final_draw paint=%u swap_id=%u mailbox=%u pending=%d "
++      "has_effect=%d full_clear_after_guest=%d",
++      android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++      swapchain_image_clear_needed ? 1 : 0, guest_output_flow.has_effect ? 1 : 0,
++      full_clear_after_guest ? 1 : 0);
++
+   if (!swapchain_image_pass_begun) {
+     dfn.vkCmdBeginRenderPass(draw_command_buffer, &swapchain_render_pass_begin_info,
+                              VK_SUBPASS_CONTENTS_INLINE);
+@@ -1386,6 +1823,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     swapchain_image_clear_rectangle.rect.extent = paint_context_.swapchain_extent;
+     swapchain_image_clear_rectangle.baseArrayLayer = 0;
+     swapchain_image_clear_rectangle.layerCount = 1;
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=final_clear paint=%u swap_id=%u mailbox=%u source=full_surface "
++        "full_clear_after_guest=%d",
++        android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++        full_clear_after_guest ? 1 : 0);
+     dfn.vkCmdClearAttachments(draw_command_buffer, 1, &swapchain_image_clear_attachment, 1,
+                               &swapchain_image_clear_rectangle);
+     swapchain_image_clear_needed = false;
+@@ -1402,6 +1844,38 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+ 
+   dfn.vkCmdEndRenderPass(draw_command_buffer);
+ 
++  if (black_frame_content_probe_requested && black_frame_swapchain_sample_requested) {
++    const u32 swapchain_width = paint_context_.swapchain_extent.width;
++    const u32 swapchain_height = paint_context_.swapchain_extent.height;
++    u32 sample_width = swapchain_width;
++    u32 sample_height = swapchain_height;
++    i32 sample_x = 0;
++    i32 sample_y = 0;
++    if (guest_output_flow.has_effect && guest_output_flow.effect_output_size.first &&
++        guest_output_flow.effect_output_size.second) {
++      sample_width = guest_output_flow.effect_output_size.first;
++      sample_height = guest_output_flow.effect_output_size.second;
++      sample_x = std::max<i32>(guest_output_flow.output_x, 0);
++      sample_y = std::max<i32>(guest_output_flow.output_y, 0);
++    }
++    black_frame_swapchain_offset = BlackFrameCenterOffset(sample_width, sample_height);
++    black_frame_swapchain_offset.x += sample_x;
++    black_frame_swapchain_offset.y += sample_y;
++    black_frame_swapchain_offset.x = std::clamp<i32>(
++        black_frame_swapchain_offset.x, 0,
++        std::max<i32>(0, static_cast<i32>(swapchain_width) -
++                            static_cast<i32>(kBlackFrameSampleWidth)));
++    black_frame_swapchain_offset.y = std::clamp<i32>(
++        black_frame_swapchain_offset.y, 0,
++        std::max<i32>(0, static_cast<i32>(swapchain_height) -
++                            static_cast<i32>(kBlackFrameSampleHeight)));
++    CmdBlackFrameSampleImage(
++        dfn, draw_command_buffer, black_frame_readback, BlackFrameSampleTap::kSwapchain,
++        paint_context_.swapchain_images[swapchain_image_index],
++        paint_context_.swapchain_render_pass_format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++        black_frame_swapchain_offset);
++  }
++
+   dfn.vkEndCommandBuffer(draw_command_buffer);
+ 
+   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+@@ -1456,6 +1930,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     const auto submit_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                submit_end - submit_start)
+                                .count();
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=submit paint=%u swap_id=%u mailbox=%u result=%d commands=%u us=%lld",
++        android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++        static_cast<int>(submit_result), command_buffer_count,
++        static_cast<long long>(submit_us));
+     if (submit_result != VK_SUCCESS) {
+       REXUI_ERROR("VulkanPresenter: Failed to submit command buffers");
+       fence_acquisition.SubmissionFailedOrDiscarded();
+@@ -1479,6 +1958,53 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+ #endif
+   }
+ 
++  if (black_frame_content_probe_requested) {
++    const bool wait_succeeded =
++        paint_context_.submission_tracker.AwaitSubmissionCompletion(
++            current_paint_submission_index);
++    if (!wait_succeeded) {
++      diagnostics::AndroidBlackFrameContentProbeLog(
++          "stage=pixel_sample swap_id=%u paint=%u mailbox=%u result=fence_wait_failed",
++          black_frame_swap_id, android_paint_index, guest_output_mailbox_index);
++    } else {
++      if (black_frame_source_sample_requested) {
++        black_frame_readback.LogTap(
++            BlackFrameSampleTap::kSource, black_frame_source_format, "source",
++            black_frame_swap_id, android_paint_index, guest_output_mailbox_index,
++            black_frame_guest_image_version, black_frame_source_offset,
++            black_frame_source_needs_rb_swap ? "rb_swap=1" : "rb_swap=0");
++      } else {
++        diagnostics::AndroidBlackFrameContentProbeLog(
++            "stage=pixel_sample tap=source swap_id=%u paint=%u mailbox=%u "
++            "result=skipped reason=no_transfer_source_or_unsupported_format",
++            black_frame_swap_id, android_paint_index, guest_output_mailbox_index);
++      }
++      char guest_extra[96];
++      std::snprintf(guest_extra, sizeof(guest_extra), "gamma=%s fxaa=%d",
++                    black_frame_compute_gamma ? "compute" : "graphics",
++                    black_frame_fxaa ? 1 : 0);
++      if (black_frame_guest_sample_requested) {
++        black_frame_readback.LogTap(
++            BlackFrameSampleTap::kGuestGamma, kGuestOutputFormat, "guest_gamma",
++            black_frame_swap_id, android_paint_index, guest_output_mailbox_index,
++            black_frame_guest_image_version, black_frame_guest_offset, guest_extra);
++      }
++      if (black_frame_swapchain_sample_requested) {
++        black_frame_readback.LogTap(
++            BlackFrameSampleTap::kSwapchain,
++            paint_context_.swapchain_render_pass_format, "swapchain",
++            black_frame_swap_id, android_paint_index, guest_output_mailbox_index,
++            black_frame_guest_image_version, black_frame_swapchain_offset,
++            guest_output_flow.has_effect ? "has_effect=1" : "has_effect=0");
++      } else {
++        diagnostics::AndroidBlackFrameContentProbeLog(
++            "stage=pixel_sample tap=swapchain swap_id=%u paint=%u mailbox=%u "
++            "result=skipped reason=no_transfer_source_usage",
++            black_frame_swap_id, android_paint_index, guest_output_mailbox_index);
++      }
++    }
++  }
++
+   VkPresentInfoKHR present_info;
+   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+   present_info.pNext = nullptr;
+@@ -1500,6 +2026,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   const auto present_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               present_end - present_start)
+                               .count();
++  diagnostics::AndroidBlackFrameContentProbeLog(
++      "stage=present paint=%u swap_id=%u mailbox=%u result=%d image=%u us=%lld",
++      android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
++      static_cast<int>(present_result), swapchain_image_index,
++      static_cast<long long>(present_us));
+   gpu::diagnostics::RecordPresent(
+       present_start, present_end, paint_context_.swapchain_extent.width,
+       paint_context_.swapchain_extent.height, static_cast<int32_t>(present_result),
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.h b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+index 1b438d5..a4593eb 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.h
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.h
+@@ -93,9 +93,11 @@ class VulkanPresenter final : public Presenter {
+   /** The refresher callback must use the graphics and compute queue 0 of the device. */
+   class VulkanGuestOutputRefreshContext final : public GuestOutputRefreshContext {
+    public:
+-    VulkanGuestOutputRefreshContext(bool& is_8bpc_out, VkImage image, VkImageView image_view,
+-                                    u64 image_version, bool image_ever_written_previously)
++    VulkanGuestOutputRefreshContext(bool& is_8bpc_out, u32 mailbox_index, VkImage image,
++                                    VkImageView image_view, u64 image_version,
++                                    bool image_ever_written_previously)
+         : GuestOutputRefreshContext(is_8bpc_out),
++          mailbox_index_(mailbox_index),
+           image_(image),
+           image_view_(image_view),
+           image_version_(image_version),
+@@ -110,12 +112,53 @@ class VulkanPresenter final : public Presenter {
+     u64 GetImageVersion() const { return image_version_; }
+     /** Reports whether acquiring the image needs a full barrier. */
+     bool HasImageBeenWritten() const { return image_written_; }
++    u32 GetMailboxIndex() const { return mailbox_index_; }
++
++    void SetBlackFrameContentProbeSource(std::uint32_t swap_id, VkImage source_image,
++                                         VkFormat source_format, VkImageLayout source_layout,
++                                         u32 source_width, u32 source_height,
++                                         bool source_needs_rb_swap) {
++      black_frame_swap_id_ = swap_id;
++      black_frame_source_image_ = source_image;
++      black_frame_source_format_ = source_format;
++      black_frame_source_layout_ = source_layout;
++      black_frame_source_width_ = source_width;
++      black_frame_source_height_ = source_height;
++      black_frame_source_needs_rb_swap_ = source_needs_rb_swap;
++    }
++
++    void SetBlackFrameContentProbePath(bool compute_gamma, bool fxaa) {
++      black_frame_compute_gamma_ = compute_gamma;
++      black_frame_fxaa_ = fxaa;
++    }
++
++    std::uint32_t GetBlackFrameSwapId() const { return black_frame_swap_id_; }
++    VkImage GetBlackFrameSourceImage() const { return black_frame_source_image_; }
++    VkFormat GetBlackFrameSourceFormat() const { return black_frame_source_format_; }
++    VkImageLayout GetBlackFrameSourceLayout() const { return black_frame_source_layout_; }
++    u32 GetBlackFrameSourceWidth() const { return black_frame_source_width_; }
++    u32 GetBlackFrameSourceHeight() const { return black_frame_source_height_; }
++    bool GetBlackFrameSourceNeedsRBSwap() const {
++      return black_frame_source_needs_rb_swap_;
++    }
++    bool GetBlackFrameComputeGamma() const { return black_frame_compute_gamma_; }
++    bool GetBlackFrameFXAA() const { return black_frame_fxaa_; }
+ 
+    private:
++    u32 mailbox_index_;
+     VkImage image_;
+     VkImageView image_view_;
+     u64 image_version_;
+     bool image_written_;
++    std::uint32_t black_frame_swap_id_ = 0;
++    VkImage black_frame_source_image_ = VK_NULL_HANDLE;
++    VkFormat black_frame_source_format_ = VK_FORMAT_UNDEFINED;
++    VkImageLayout black_frame_source_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
++    u32 black_frame_source_width_ = 0;
++    u32 black_frame_source_height_ = 0;
++    bool black_frame_source_needs_rb_swap_ = false;
++    bool black_frame_compute_gamma_ = false;
++    bool black_frame_fxaa_ = false;
+   };
+ 
+   static std::unique_ptr<VulkanPresenter> Create(HostGPULossCallback host_gpu_loss_callback,
+@@ -217,12 +260,32 @@ class VulkanPresenter final : public Presenter {
+     u64 last_refresher_submission = 0;
+     /** True once the refresher has refreshed this image. */
+     bool ever_successfully_refreshed = false;
++    std::uint32_t black_frame_swap_id = 0;
++    VkImage black_frame_source_image = VK_NULL_HANDLE;
++    VkFormat black_frame_source_format = VK_FORMAT_UNDEFINED;
++    VkImageLayout black_frame_source_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++    u32 black_frame_source_width = 0;
++    u32 black_frame_source_height = 0;
++    bool black_frame_source_needs_rb_swap = false;
++    bool black_frame_refresh_succeeded = false;
++    bool black_frame_compute_gamma = false;
++    bool black_frame_fxaa = false;
+ 
+     void SetToNewImage(const std::shared_ptr<GuestOutputImage>& new_image, u64 new_version) {
+       image = new_image;
+       version = new_version;
+       last_refresher_submission = 0;
+       ever_successfully_refreshed = false;
++      black_frame_swap_id = 0;
++      black_frame_source_image = VK_NULL_HANDLE;
++      black_frame_source_format = VK_FORMAT_UNDEFINED;
++      black_frame_source_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++      black_frame_source_width = 0;
++      black_frame_source_height = 0;
++      black_frame_source_needs_rb_swap = false;
++      black_frame_refresh_succeeded = false;
++      black_frame_compute_gamma = false;
++      black_frame_fxaa = false;
+     }
+   };
+ 
+@@ -354,13 +417,15 @@ class VulkanPresenter final : public Presenter {
+      * @param image_extent_out Receives the swapchain image extent.
+      * @param is_fifo_out Receives whether the present mode is FIFO.
+      * @param ui_surface_unusable_out Receives whether the surface is unusable for the UI.
++     * @param transfer_source_enabled_out Receives whether content probes may copy swapchain images.
+      * @return The swapchain, or null on failure.
+      */
+     static VkSwapchainKHR CreateSwapchainForVulkanSurface(
+         const VulkanDevice* vulkan_device, const VulkanSettings& settings, VkSurfaceKHR surface,
+         u32 width, u32 height, bool vsync, VkSwapchainKHR old_swapchain,
+         u32& present_queue_family_out, VkFormat& image_format_out, VkExtent2D& image_extent_out,
+-        bool& is_fifo_out, bool& ui_surface_unusable_out);
++        bool& is_fifo_out, bool& ui_surface_unusable_out,
++        bool& transfer_source_enabled_out);
+ 
+     /**
+      * Destroys the swapchain derivatives and nulls swapchain.
+@@ -402,6 +467,7 @@ class VulkanPresenter final : public Presenter {
+     VkSurfaceKHR vulkan_surface = VK_NULL_HANDLE;
+     u32 present_queue_family = UINT32_MAX;
+     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
++    bool swapchain_transfer_source_enabled = false;
+     VkExtent2D swapchain_extent = {};
+     bool swapchain_is_fifo = false;
+     std::vector<VkImage> swapchain_images;
+@@ -428,6 +494,9 @@ class VulkanPresenter final : public Presenter {
+   /** Increases whenever a new guest output image is initialized, as a reused handle may differ. */
+   u64 guest_output_image_next_version_ = 0;
+   std::array<GuestOutputImageInstance, kGuestOutputMailboxSize> guest_output_images_;
++  bool black_frame_content_probe_consumed_ = false;
++  bool black_frame_content_probe_waiting_logged_ = false;
++  bool black_frame_content_probe_delay_logged_ = false;
+   VulkanSubmissionTracker guest_output_image_refresher_submission_tracker_;
+ 
+   /** UI submission tracker whose submission index may be given to UI drawers. UI thread only. */
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 23c32e5..d40496a 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -27,6 +27,7 @@
+ #include <glslang/Public/ShaderLang.h>
+ #include <glslang/build_info.h>
+ #include <rex/assert.h>
++#include <rex/gpu/android_black_frame_content_probe.h>
+ #include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/gpu/xenos_guest_draw_lease.h>
+ #include <rex/platform/perf.h>
+@@ -2160,6 +2161,8 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                        u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
++  const u32 black_frame_swap_id =
++      diagnostics::NextAndroidBlackFrameContentProbeSwapId();
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -2199,10 +2202,20 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 frontbuffer_width_unscaled = 0, frontbuffer_height_unscaled = 0;
+   xenos::TextureFormat frontbuffer_format;
+   bool swap_source_needs_rb_swap = false;
++  VkImage swap_texture_image = VK_NULL_HANDLE;
++  VkFormat swap_texture_vk_format = VK_FORMAT_UNDEFINED;
++  VkImageLayout swap_texture_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+   VkImageView swap_texture_view = texture_cache_->RequestSwapTexture(
+       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+-      &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
++      &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap,
++      &swap_texture_image, &swap_texture_vk_format, &swap_texture_layout);
+   if (swap_texture_view == VK_NULL_HANDLE) {
++    diagnostics::AndroidBlackFrameContentProbeLog(
++        "stage=guest_swap swap_id=%u result=source_null frontbuffer=%08X packet=%ux%u "
++        "src_scaled=%ux%u src_unscaled=%ux%u format=%u",
++        black_frame_swap_id, frontbuffer_ptr, frontbuffer_width, frontbuffer_height,
++        frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_width_unscaled,
++        frontbuffer_height_unscaled, static_cast<u32>(frontbuffer_format));
+     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+     EndSubmission(true);
+     return;
+@@ -2294,22 +2307,47 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 display_width = std::max(static_cast<u32>(1), video_mode.width);
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+ 
++  diagnostics::AndroidBlackFrameContentProbeLog(
++      "stage=guest_swap swap_id=%u result=source_ok view=%p image=%p vk_format=%u layout=%u "
++      "guest=%ux%u display=%ux%u format=%u rb_swap=%d post_effect=%u sample_after_ms=%u",
++      black_frame_swap_id, swap_texture_view, swap_texture_image,
++      static_cast<unsigned>(swap_texture_vk_format),
++      static_cast<unsigned>(swap_texture_layout), guest_output_width, guest_output_height,
++      display_width, display_height, static_cast<u32>(frontbuffer_format),
++      swap_source_needs_rb_swap ? 1 : 0, static_cast<u32>(swap_post_effect),
++      diagnostics::GetAndroidBlackFrameContentProbeSampleAfterMs());
++
++  u64 guest_output_image_version_out = UINT64_MAX;
++  u32 guest_output_mailbox_out = UINT32_MAX;
++  bool guest_refresh_submission_succeeded_out = false;
+   const auto swap_refresh_start = diagnostics::IsAndroidPresentPhaseTraceEnabled()
+                                       ? diagnostics::TraceClock::now()
+                                       : diagnostics::TraceClock::time_point{};
+-  presenter->RefreshGuestOutput(
++  const bool guest_output_published = presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+-      [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+-       swap_post_effect,
+-       swap_source_needs_rb_swap](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++      [this, black_frame_swap_id, guest_output_width, guest_output_height, frontbuffer_format,
++       swap_texture_view, swap_texture_image, swap_texture_vk_format, swap_texture_layout,
++       swap_post_effect, swap_source_needs_rb_swap, &guest_output_image_version_out,
++       &guest_output_mailbox_out,
++       &guest_refresh_submission_succeeded_out](gpu::Presenter::GuestOutputRefreshContext& context)
++          -> bool {
+         // Opens a submission when the swap is the only command in the frame.
+         if (!BeginSubmission(true)) {
++          diagnostics::AndroidBlackFrameContentProbeLog(
++              "stage=guest_refresh_begin swap_id=%u result=begin_failed",
++              black_frame_swap_id);
+           return false;
+         }
+ 
+         auto& vulkan_context =
+             static_cast<gpu::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(context);
+         u64 guest_output_image_version = vulkan_context.GetImageVersion();
++        guest_output_image_version_out = guest_output_image_version;
++        guest_output_mailbox_out = vulkan_context.GetMailboxIndex();
++        vulkan_context.SetBlackFrameContentProbeSource(
++            black_frame_swap_id, swap_texture_image, swap_texture_vk_format,
++            swap_texture_layout, guest_output_width, guest_output_height,
++            swap_source_needs_rb_swap);
+ 
+         const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+         const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+@@ -2396,6 +2434,15 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+           }
+         }
+         bool use_compute_gamma = swap_apply_gamma_compute_pipeline != VK_NULL_HANDLE;
++        vulkan_context.SetBlackFrameContentProbePath(use_compute_gamma, use_fxaa);
++        diagnostics::AndroidBlackFrameContentProbeLog(
++            "stage=guest_refresh_begin swap_id=%u mailbox=%u version=%llu path=%s fxaa=%d "
++            "pwl=%d rb_swap=%d image=%p",
++            black_frame_swap_id, guest_output_mailbox_out,
++            static_cast<unsigned long long>(guest_output_image_version),
++            use_compute_gamma ? "compute_gamma" : "graphics_gamma", use_fxaa ? 1 : 0,
++            use_pwl_gamma_ramp ? 1 : 0, swap_source_needs_rb_swap ? 1 : 0,
++            static_cast<void*>(vulkan_context.GetImage()));
+ 
+         context.SetIs8bpc(!use_pwl_gamma_ramp && !use_fxaa);
+ 
+@@ -2778,8 +2825,20 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         }
+ 
+         // Everything submits before the image returns to the presenter, release barrier included.
+-        return EndSubmission(true);
++        guest_refresh_submission_succeeded_out = EndSubmission(true);
++        diagnostics::AndroidBlackFrameContentProbeLog(
++            "stage=guest_refresh_end swap_id=%u mailbox=%u version=%llu result=%s",
++            black_frame_swap_id, guest_output_mailbox_out,
++            static_cast<unsigned long long>(guest_output_image_version),
++            guest_refresh_submission_succeeded_out ? "submitted" : "submit_failed");
++        return guest_refresh_submission_succeeded_out;
+       });
++  diagnostics::AndroidBlackFrameContentProbeLog(
++      "stage=guest_publish swap_id=%u mailbox=%u version=%llu result=%s submit=%s",
++      black_frame_swap_id, guest_output_mailbox_out,
++      static_cast<unsigned long long>(guest_output_image_version_out),
++      guest_output_published ? "published" : "not_published",
++      guest_refresh_submission_succeeded_out ? "submitted" : "not_submitted");
+   if (swap_refresh_start != diagnostics::TraceClock::time_point{}) {
+     diagnostics::RecordDuration(diagnostics::Phase::kSwapRefresh,
+                                 diagnostics::TraceClock::now() - swap_refresh_start);
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index c9eb3c6..7e2d43c 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include <rex/assert.h>
+ #include <rex/bit.h>
++#include <rex/gpu/android_black_frame_content_probe.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include <rex/platform/perf.h>
+@@ -976,11 +977,10 @@ u64 VulkanTextureCache::GetSubmissionToAwaitOnSamplerOverflow(u32 overflowed_sam
+   return sampler_used->second.last_usage_submission;
+ }
+ 
+-VkImageView VulkanTextureCache::RequestSwapTexture(u32& width_scaled_out, u32& height_scaled_out,
+-                                                   xenos::TextureFormat& format_out,
+-                                                   u32* width_unscaled_out,
+-                                                   u32* height_unscaled_out,
+-                                                   bool* swap_source_needs_rb_swap_out) {
++VkImageView VulkanTextureCache::RequestSwapTexture(
++    u32& width_scaled_out, u32& height_scaled_out, xenos::TextureFormat& format_out,
++    u32* width_unscaled_out, u32* height_unscaled_out, bool* swap_source_needs_rb_swap_out,
++    VkImage* image_out, VkFormat* vk_format_out, VkImageLayout* image_layout_out) {
+   const auto& regs = GetRegisterFile();
+   xenos::TextureFetch fetch = regs.GetTextureFetch(0);
+   TextureKey key;
+@@ -1033,6 +1033,20 @@ VkImageView VulkanTextureCache::RequestSwapTexture(u32& width_scaled_out, u32& h
+   width_scaled_out = key.GetWidth() * (key.scaled_resolve ? GetDrawResolutionScaleX() : 1);
+   height_scaled_out = key.GetHeight() * (key.scaled_resolve ? GetDrawResolutionScaleY() : 1);
+   format_out = key.format;
++  if (image_out) {
++    *image_out = texture->IsTransferSourceSupported() ? texture->GetImage() : VK_NULL_HANDLE;
++  }
++  if (vk_format_out) {
++    const HostFormatPair& host_format_pair = GetHostFormatPair(key);
++    VkFormat host_format = host_format_pair.format_unsigned.format;
++    if (host_format == VK_FORMAT_UNDEFINED) {
++      host_format = host_format_pair.format_signed.format;
++    }
++    *vk_format_out = host_format;
++  }
++  if (image_layout_out) {
++    *image_layout_out = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++  }
+   return texture_view;
+ }
+ 
+@@ -1157,7 +1171,19 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
+   image_create_info.arrayLayers = is_3d ? 1 : depth_or_array_size;
+   image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
+   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
++  bool transfer_source_supported =
++      diagnostics::IsAndroidBlackFrameContentProbeEnabled();
++  if (transfer_source_supported) {
++    VkFormatProperties format_properties;
++    vulkan_device->GetVulkanInstance()->GetFunctions().vkGetPhysicalDeviceFormatProperties(
++        vulkan_device->GetPhysicalDevice(), formats[0], &format_properties);
++    transfer_source_supported =
++        (format_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != 0;
++  }
+   image_create_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++  if (transfer_source_supported) {
++    image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  }
+   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   image_create_info.queueFamilyIndexCount = 0;
+   image_create_info.pQueueFamilyIndices = nullptr;
+@@ -1183,7 +1209,8 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(Texture
+     return nullptr;
+   }
+ 
+-  return std::make_unique<VulkanTexture>(*this, key, image, allocation);
++  return std::make_unique<VulkanTexture>(*this, key, image, allocation, true,
++                                         transfer_source_supported);
+ }
+ 
+ bool VulkanTextureCache::CommitScaledResolveMemory(u32 start_unscaled, u32 length_unscaled,
+@@ -1785,8 +1812,12 @@ void VulkanTextureCache::UpdateHostTextureBindings(u32 fetch_constant_mask) {
+ 
+ VulkanTextureCache::VulkanTexture::VulkanTexture(VulkanTextureCache& texture_cache,
+                                                  const TextureKey& key, VkImage image,
+-                                                 VmaAllocation allocation, bool track_usage)
+-    : Texture(texture_cache, key, track_usage), image_(image), allocation_(allocation) {
++                                                 VmaAllocation allocation, bool track_usage,
++                                                 bool transfer_source_supported)
++    : Texture(texture_cache, key, track_usage),
++      image_(image),
++      allocation_(allocation),
++      transfer_source_supported_(transfer_source_supported) {
+   VmaAllocationInfo allocation_info;
+   vmaGetAllocationInfo(texture_cache.vma_allocator_, allocation_, &allocation_info);
+   SetHostMemoryUsage(static_cast<u64>(allocation_info.size));
+diff --git a/src/gpu/xenos/vulkan/texture_cache.h b/src/gpu/xenos/vulkan/texture_cache.h
+index 78aa1c2..4140099 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.h
++++ b/src/gpu/xenos/vulkan/texture_cache.h
+@@ -122,12 +122,18 @@ class VulkanTextureCache final : public TextureCache {
+    * @param width_unscaled_out Receives the unscaled width when not null.
+    * @param height_unscaled_out Receives the unscaled height when not null.
+    * @param swap_source_needs_rb_swap_out Receives whether red and blue are swapped, when not null.
++   * @param image_out Receives the swap source image when the content probe supports it.
++   * @param vk_format_out Receives the swap source Vulkan format when the content probe supports it.
++   * @param image_layout_out Receives the swap source layout when the content probe supports it.
+    */
+   VkImageView RequestSwapTexture(u32& width_scaled_out, u32& height_scaled_out,
+                                  xenos::TextureFormat& format_out,
+                                  u32* width_unscaled_out = nullptr,
+                                  u32* height_unscaled_out = nullptr,
+-                                 bool* swap_source_needs_rb_swap_out = nullptr);
++                                 bool* swap_source_needs_rb_swap_out = nullptr,
++                                 VkImage* image_out = nullptr,
++                                 VkFormat* vk_format_out = nullptr,
++                                 VkImageLayout* image_layout_out = nullptr);
+ 
+   bool GetScaledResolveRange(u32 start_unscaled, u32 length_unscaled,
+                              u32 length_scaled_alignment_log2, u64& start_scaled_out,
+@@ -204,10 +210,12 @@ class VulkanTextureCache final : public TextureCache {
+      * @param track_usage Whether usage transitions are tracked.
+      */
+     explicit VulkanTexture(VulkanTextureCache& texture_cache, const TextureKey& key, VkImage image,
+-                           VmaAllocation allocation, bool track_usage = true);
++                           VmaAllocation allocation, bool track_usage = true,
++                           bool transfer_source_supported = false);
+     ~VulkanTexture();
+ 
+     VkImage GetImage() const { return image_; }
++    bool IsTransferSourceSupported() const { return transfer_source_supported_; }
+ 
+     /**
+      * Sets the usage without a transition, the caller inserts the barrier.
+@@ -267,6 +275,7 @@ class VulkanTextureCache final : public TextureCache {
+ 
+     VkImage image_;
+     VmaAllocation allocation_;
++    bool transfer_source_supported_ = false;
+ 
+     Usage usage_ = Usage::kUndefined;
+ 
+diff --git a/tools/check_android_black_frame_content_probe.ps1 b/tools/check_android_black_frame_content_probe.ps1
+new file mode 100644
+index 0000000..8586697
+--- /dev/null
++++ b/tools/check_android_black_frame_content_probe.ps1
+@@ -0,0 +1,133 @@
++param(
++  [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
++)
++
++$ErrorActionPreference = "Stop"
++
++function Read-Required([string]$RelativePath) {
++  $Path = Join-Path $Root $RelativePath
++  if (-not (Test-Path -LiteralPath $Path)) {
++    throw "Missing required file: $RelativePath"
++  }
++  return Get-Content -Raw -LiteralPath $Path
++}
++
++function Assert-True([bool]$Condition, [string]$Name) {
++  if (-not $Condition) {
++    throw "FAIL $Name"
++  }
++  Write-Output "PASS $Name"
++}
++
++$Header = Read-Required "include/rex/gpu/android_black_frame_content_probe.h"
++$ProbeSource = Read-Required "src/gpu/xenos/host/android_black_frame_content_probe.cpp"
++$VulkanCommandProcessor = Read-Required "src/gpu/xenos/vulkan/command_processor.cpp"
++$TextureHeader = Read-Required "src/gpu/xenos/vulkan/texture_cache.h"
++$TextureSource = Read-Required "src/gpu/xenos/vulkan/texture_cache.cpp"
++$VulkanPresenterHeader = Read-Required "src/gpu/xenos/host/vulkan/vulkan_presenter.h"
++$VulkanPresenter = Read-Required "src/gpu/xenos/host/vulkan/vulkan_presenter.cpp"
++$XenosCMake = Read-Required "src/gpu/xenos/CMakeLists.txt"
++
++Assert-True ($ProbeSource -match '"debug\.hleig\.vulkan_black_frame"') `
++  "content probe reads the Android property"
++Assert-True ($ProbeSource -match 'std::strcmp\(value, "1"\) == 0') `
++  "content probe requires the exact enabled value"
++Assert-True ($ProbeSource -match 'static const bool enabled') `
++  "content probe configuration is cached once"
++Assert-True ($ProbeSource -match 'debug\.hleig\.vulkan_black_frame_sample_after_ms') `
++  "delayed sample property is read"
++Assert-True ($ProbeSource -match 'kMaxSampleAfterMs = 300000') `
++  "delayed sample target is bounded"
++Assert-True ($ProbeSource -match 'NoteAndroidBlackFrameContentProbeFirstGuestPublished') `
++  "first guest publication establishes the delay anchor"
++Assert-True ($ProbeSource -match 'IsAndroidBlackFrameContentProbeSampleDue') `
++  "delayed sample due predicate exists"
++Assert-True ($ProbeSource -match '"HLEIG-BFC"') `
++  "content probe has a dedicated log tag"
++Assert-True ($Header -match 'NextAndroidBlackFrameContentProbeSwapId') `
++  "shared swap ID API exists"
++
++Assert-True ($XenosCMake -match 'host/android_black_frame_content_probe\.cpp') `
++  "content probe is in common Xenos host sources"
++
++Assert-True ($TextureSource -match 'transfer_source_supported') `
++  "source textures track transfer-source support"
++Assert-True ($TextureSource -match 'if \(transfer_source_supported\)') `
++  "source transfer usage is conditional"
++Assert-True ($TextureHeader -match 'IsTransferSourceSupported') `
++  "swap source exposes transfer-source support"
++Assert-True ($TextureHeader -match 'VkImage\* image_out') `
++  "swap request exposes optional source image metadata"
++
++Assert-True ($VulkanCommandProcessor -match 'stage=guest_swap') `
++  "guest swap correlation is logged"
++Assert-True ($VulkanCommandProcessor -match 'stage=guest_refresh_begin') `
++  "guest refresh begin is logged"
++Assert-True ($VulkanCommandProcessor -match 'stage=guest_refresh_end') `
++  "guest refresh end and submit result are logged"
++Assert-True ($VulkanCommandProcessor -match 'stage=guest_publish') `
++  "guest publish and mailbox are logged"
++Assert-True ($VulkanCommandProcessor -match 'SetBlackFrameContentProbeSource') `
++  "source metadata reaches the Vulkan refresh context"
++Assert-True ($VulkanCommandProcessor -match 'SetBlackFrameContentProbePath') `
++  "gamma and FXAA path reaches the refresh context"
++Assert-True ($VulkanCommandProcessor -match 'sample_after_ms=%u') `
++  "guest swap records the configured delayed sample target"
++
++Assert-True ($VulkanPresenter -match 'stage=final_consume') `
++  "final consume is correlated"
++Assert-True ($VulkanPresenter -match 'stage=flow') `
++  "final flow and has_effect are logged"
++Assert-True ($VulkanPresenter -match 'stage=clear_before_final_draw') `
++  "clear ownership before the final draw is logged"
++Assert-True ($VulkanPresenter -match 'full_clear_after_guest') `
++  "full clear after guest output is explicit"
++Assert-True ($VulkanPresenter -match 'stage=final_draw') `
++  "final draw is logged"
++Assert-True ($VulkanPresenter -match 'stage=submit') `
++  "final submit result is logged"
++Assert-True ($VulkanPresenter -match 'stage=present') `
++  "present result is logged"
++
++Assert-True ($VulkanPresenter -match 'kBlackFrameSampleWidth = 8') `
++  "content probes use an 8-pixel width"
++Assert-True ($VulkanPresenter -match 'kBlackFrameSampleHeight = 8') `
++  "content probes use an 8-pixel height"
++Assert-True ($VulkanPresenter -match 'BlackFrameSampleTap::kSource') `
++  "source pixel tap exists"
++Assert-True ($VulkanPresenter -match 'BlackFrameSampleTap::kGuestGamma') `
++  "guest gamma pixel tap exists"
++Assert-True ($VulkanPresenter -match 'BlackFrameSampleTap::kSwapchain') `
++  "swapchain pixel tap exists"
++Assert-True ($VulkanPresenter -match 'stage=pixel_sample') `
++  "pixel samples are logged"
++Assert-True ($VulkanPresenter -match 'stage=content_probe_anchor') `
++  "delay anchor is logged"
++Assert-True ($VulkanPresenter -match 'reason=delay') `
++  "waiting for the delayed target is logged"
++Assert-True ($VulkanPresenter -match 'IsAndroidBlackFrameContentProbeSampleDue\(\)') `
++  "pixel taps are gated by the delayed target"
++Assert-True ($VulkanPresenter -match 'AwaitSubmissionCompletion') `
++  "readback waits through the submission fence tracker"
++Assert-True ($VulkanPresenter -match 'black_frame_content_probe_consumed_') `
++  "content probe is one-shot"
++
++$ConditionalSwapchainUsage =
++  $VulkanPresenter -match 'request_transfer_source' -and
++  $VulkanPresenter -match 'VK_IMAGE_USAGE_TRANSFER_SRC_BIT'
++Assert-True $ConditionalSwapchainUsage `
++  "swapchain transfer usage is conditional"
++
++$ForbiddenGlobalWaits =
++  $VulkanPresenter + $VulkanCommandProcessor + $TextureSource + $ProbeSource
++Assert-True (-not ($ForbiddenGlobalWaits -match 'vkDeviceWaitIdle')) `
++  "content probe does not use vkDeviceWaitIdle"
++Assert-True (-not ($ForbiddenGlobalWaits -match 'vkQueueWaitIdle')) `
++  "content probe does not use vkQueueWaitIdle"
++
++Assert-True ($VulkanPresenterHeader -match 'black_frame_source_image') `
++  "guest mailbox carries source probe metadata"
++Assert-True ($VulkanPresenterHeader -match 'swapchain_transfer_source_enabled') `
++  "swapchain transfer support is retained per paint context"
++
++Write-Output "Android black-frame content probe static checks passed."

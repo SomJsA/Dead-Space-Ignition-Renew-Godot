@@ -1,0 +1,19 @@
+diff --git a/src/xam/leaderboard_store.cpp b/src/xam/leaderboard_store.cpp
+index eb3a645..f1ac122 100644
+--- a/src/xam/leaderboard_store.cpp
++++ b/src/xam/leaderboard_store.cpp
+@@ -65,8 +65,13 @@ bool LeaderboardStore::EncodeResults(u32 guest_buffer_address, u8* buffer, u32 b
+                                      u32 max_rows, u32* required_size, bool apply_title_capacity,
+                                      bool derive_missing_columns) {
+   std::lock_guard lock(mutex_);
+-  if (by_rank && requested_xuids.empty()) {
++  const bool by_xuid = !by_rank && pivot != 0;
++  if (by_xuid || (by_rank && requested_xuids.empty())) {
++    // Pivot queries filter after ranking, so they need the full candidate set.
+     EnsureLoadedAllLocked();
++  }
++  if (by_xuid) {
++    EnsureLoadedLocked(pivot);
+   } else {
+     for (u64 xuid : requested_xuids) {
+       EnsureLoadedLocked(xuid);

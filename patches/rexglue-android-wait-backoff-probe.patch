@@ -1,0 +1,57 @@
+diff --git a/src/base/threading_posix.cpp b/src/base/threading_posix.cpp
+--- a/src/base/threading_posix.cpp
++++ b/src/base/threading_posix.cpp
+@@ -25,6 +25,7 @@
+ #include <cerrno>
+ #include <chrono>
+ #include <cstddef>
++#include <cstdlib>
+ #include <ctime>
+ #include <deque>
+ #include <functional>
+@@ -55,6 +56,7 @@
+ 
+ #if REX_PLATFORM_ANDROID
+ #include <dlfcn.h>
++#include <sys/system_properties.h>
+ 
+ #include <rex/utility.h>
+ #endif
+@@ -249,9 +251,37 @@
+ #endif
+ }
+ 
++#if REX_PLATFORM_ANDROID
++namespace {
++int WaitBackoffProbeMicroseconds() {
++  static const int microseconds = [] {
++    char value[PROP_VALUE_MAX]{};
++    if (__system_property_get("debug.hleig.wait_backoff", value) <= 0) {
++      return 0;
++    }
++    return std::clamp(std::atoi(value), 0, 1000);
++  }();
++  return microseconds;
++}
++}  // namespace
++#endif
++
+ void MaybeYield() {
+   sched_yield();
+   __sync_synchronize();
++#if REX_PLATFORM_ANDROID
++  const int backoff_us = WaitBackoffProbeMicroseconds();
++  if (backoff_us == 0) {
++    return;
++  }
++  thread_local u32 yield_count = 0;
++  if ((++yield_count & 0xFFu) != 0) {
++    return;
++  }
++  timespec pause{0, static_cast<long>(backoff_us) * 1000};
++  while (nanosleep(&pause, &pause) == -1 && errno == EINTR) {
++  }
++#endif
+ }
+ 
+ void SyncMemory() {

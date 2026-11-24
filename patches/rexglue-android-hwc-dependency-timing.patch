@@ -1,0 +1,168 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3810,6 +3810,9 @@
+       phase = GpuTimingPhase::kBoardDepth;
+     } else if (pass == 0x0C && targets[0] == 0x002082E0 && targets[1] == 0x00008000) {
+       phase = GpuTimingPhase::kBoardComposite;
++    } else if (WantsGpuDependencyTiming() && pass == 0x8E &&
++               targets[0] == 0x00708300 && targets[1] == 0x00108000) {
++      phase = GpuTimingPhase::kAuxiliaryMsaa;
+     }
+     SetGpuTimingPhase(phase);
+   }
+@@ -4955,7 +4958,7 @@
+ u32 VulkanCommandProcessor::BeginGpuTimestampProbe(VkCommandBuffer command_buffer, u64 submission) {
+   char enabled[PROP_VALUE_MAX] = {};
+   __system_property_get("debug.hleig.gpu_timestamps", enabled);
+-  if (enabled[0] < '1' || enabled[0] > '4') {
++  if (enabled[0] < '1' || enabled[0] > '5') {
+     return UINT32_MAX;
+   }
+   if (!gpu_timestamp_probe_initialized_) {
+@@ -5017,7 +5020,9 @@
+           ANDROID_LOG_INFO, "HLEIG-GPU-TIME",
+           "phases submission=%llu frame=%llu closes=%d boundaries=%u valid=%d "
+           "guest_draws_us=%.3f resolve_us=%.3f output_us=%.3f ownership_us=%.3f "
+-          "board_color_us=%.3f board_depth_us=%.3f board_composite_us=%.3f",
++          "board_color_us=%.3f board_depth_us=%.3f board_composite_us=%.3f "
++          "board_pair_ownership_us=%.3f split_color_resolve_us=%.3f depth_atlas_resolve_us=%.3f "
++          "auxiliary_msaa_us=%.3f",
+           static_cast<unsigned long long>(sample.submission),
+           static_cast<unsigned long long>(sample.frame), sample.closes_frame, boundaries.count,
+           ordered && !boundaries.truncated,
+@@ -5034,6 +5039,14 @@
+           static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kBoardDepth)]) *
+               us_per_tick,
+           static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kBoardComposite)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kBoardPairOwnership)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kSplitColorResolve)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kDepthAtlasResolve)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kAuxiliaryMsaa)]) *
+               us_per_tick);
+     }
+     sample = {};
+@@ -5226,9 +5239,10 @@
+     gpu_timing_boundaries_ = {};
+     char timing_mode[PROP_VALUE_MAX] = {};
+     __system_property_get("debug.hleig.gpu_timestamps", timing_mode);
+-    gpu_timing_boundaries_.enabled = timing_mode[0] >= '2' && timing_mode[0] <= '4';
+-    gpu_timing_boundaries_.include_ownership = timing_mode[0] == '3' || timing_mode[0] == '4';
+-    gpu_timing_boundaries_.include_board_passes = timing_mode[0] == '4';
++    gpu_timing_boundaries_.enabled = timing_mode[0] >= '2' && timing_mode[0] <= '5';
++    gpu_timing_boundaries_.include_ownership = timing_mode[0] >= '3' && timing_mode[0] <= '5';
++    gpu_timing_boundaries_.include_board_passes = timing_mode[0] == '4' || timing_mode[0] == '5';
++    gpu_timing_boundaries_.include_dependency_phases = timing_mode[0] == '5';
+ #endif
+ 
+     dynamic_viewport_update_needed_ = true;
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -478,7 +478,18 @@
+   } board_scissor_cull_stats_;
+ 
+   enum class GpuTimingPhase {
+-    kGuestDraws, kResolve, kOutput, kOwnership, kBoardColor, kBoardDepth, kBoardComposite, kCount
++    kGuestDraws,
++    kResolve,
++    kOutput,
++    kOwnership,
++    kBoardColor,
++    kBoardDepth,
++    kBoardComposite,
++    kBoardPairOwnership,
++    kSplitColorResolve,
++    kDepthAtlasResolve,
++    kAuxiliaryMsaa,
++    kCount
+   };
+   static constexpr u32 kGpuTimingMaxBoundaries = 192;
+   static constexpr u32 kGpuTimingQueriesPerSample = kGpuTimingMaxBoundaries + 2;
+@@ -489,6 +500,7 @@
+     bool enabled = false;
+     bool include_ownership = false;
+     bool include_board_passes = false;
++    bool include_dependency_phases = false;
+     bool truncated = false;
+   };
+ 
+@@ -497,6 +509,9 @@
+   void CollectGpuTimestamps();
+   void SetGpuTimingPhase(GpuTimingPhase phase);
+   bool WantsGpuOwnershipTiming() const { return gpu_timing_boundaries_.include_ownership; }
++  bool WantsGpuDependencyTiming() const {
++    return gpu_timing_boundaries_.include_dependency_phases;
++  }
+ 
+   struct GpuTimestampSample {
+     u64 submission = 0;
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1275,6 +1275,25 @@
+         resolve_info.GetCopyShader(GetDrawResolutionScaleX(), GetDrawResolutionScaleY(),
+                                    copy_shader_constants, copy_group_count_x, copy_group_count_y);
+     REX_ASSERT(copy_group_count_x && copy_group_count_y);
++#if REX_PLATFORM_ANDROID
++    if (command_processor_.WantsGpuDependencyTiming()) {
++      using Timing = VulkanCommandProcessor::GpuTimingPhase;
++      u32 base_tiles, row_length_tiles, rows, pitch_tiles;
++      resolve_info.GetCopyEDRAMTileSpan(base_tiles, row_length_tiles, rows, pitch_tiles);
++      // Identify the two recurring split color strips and the depth atlas by
++      // their guest copy shape. Enclose the full resolve, including its dump.
++      if (copy_shader == draw_state::ResolveCopyShaderIndex::kFull32bpp &&
++          !resolve_info.IsCopyingDepth() && resolve_info.color_original_base == 0 &&
++          row_length_tiles == 16 && pitch_tiles == 16 &&
++          ((base_tiles == 0 && rows == 46) || (base_tiles == 32 && rows == 44))) {
++        command_processor_.SetGpuTimingPhase(Timing::kSplitColorResolve);
++      } else if (copy_shader == draw_state::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA &&
++                 resolve_info.IsCopyingDepth() && base_tiles == 832 &&
++                 row_length_tiles == 13 && pitch_tiles == 13 && rows == 64) {
++        command_processor_.SetGpuTimingPhase(Timing::kDepthAtlasResolve);
++      }
++    }
++#endif
+     const u64 frame = command_processor_.GetCurrentFrame();
+     if (GetDrawIdentityProbeMode(frame) != DrawIdentityProbeMode::kOff) {
+       u32 base_tiles;
+@@ -1525,13 +1544,34 @@
+ #if REX_PLATFORM_ANDROID
+       bool time_ownership = false;
+       if (command_processor_.WantsGpuOwnershipTiming()) {
++        using Timing = VulkanCommandProcessor::GpuTimingPhase;
++        const bool split_board = command_processor_.WantsGpuDependencyTiming();
++        const auto is_board_attachment = [](const RenderTarget* target) {
++          return target && (target->GetKey().key == 0x00088000 ||
++                            target->GetKey().key == 0x00688300);
++        };
++        auto phase = Timing::kOwnership;
+         for (u32 index = 0; index <= xenos::kMaxColorRenderTargets; ++index) {
+-          if (depth_and_color_render_targets[index] && !transfers[index].empty()) {
+-            time_ownership = true;
+-            command_processor_.SetGpuTimingPhase(
+-                VulkanCommandProcessor::GpuTimingPhase::kOwnership);
++          const auto* target = depth_and_color_render_targets[index];
++          if (!target || transfers[index].empty()) {
++            continue;
++          }
++          time_ownership = true;
++          if (!split_board) {
+             break;
+           }
++          if (is_board_attachment(target) ||
++              std::any_of(transfers[index].begin(), transfers[index].end(),
++                          [&](const Transfer& transfer) {
++                            return is_board_attachment(transfer.source) ||
++                                   is_board_attachment(transfer.host_depth_source);
++                          })) {
++            phase = Timing::kBoardPairOwnership;
++            break;
++          }
++        }
++        if (time_ownership) {
++          command_processor_.SetGpuTimingPhase(phase);
+         }
+       }
+ #endif

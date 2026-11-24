@@ -1,0 +1,234 @@
+diff --git a/src/xam/leaderboard_store.cpp b/src/xam/leaderboard_store.cpp
+index f1ac122..53d7a18 100644
+--- a/src/xam/leaderboard_store.cpp
++++ b/src/xam/leaderboard_store.cpp
+@@ -1,7 +1,10 @@
+ #include "xam/leaderboard_store.h"
+ 
++#include <algorithm>
++#include <array>
+ #include <charconv>
+ #include <chrono>
++#include <cstdio>
+ #include <format>
+ #include <system_error>
+ #include <utility>
+@@ -9,6 +12,15 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/platform/file.h>
+ 
++#if defined(_WIN32)
++#include <io.h>
++#include <share.h>
++#else
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ #if defined(__ANDROID__)
+ #include <android/log.h>
+ #endif
+@@ -19,6 +31,98 @@ namespace {
+ 
+ constexpr u64 kFileTimeUnixEpoch = 116444736000000000ull;
+ 
++std::FILE* OpenScoreForSync(const std::filesystem::path& path) {
++#if defined(_WIN32)
++  std::error_code error;
++  if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error)) || error) {
++    return nullptr;
++  }
++  return _wfsopen(path.c_str(), L"r+b", _SH_DENYWR);
++#else
++  const int descriptor = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++  if (descriptor < 0) {
++    return nullptr;
++  }
++  struct stat info {};
++  std::FILE* file = fstat(descriptor, &info) == 0 && S_ISREG(info.st_mode)
++                        ? fdopen(descriptor, "r+b")
++                        : nullptr;
++  if (!file) {
++    close(descriptor);
++  }
++  return file;
++#endif
++}
++
++bool VerifyAndSyncFile(const std::filesystem::path& path, std::span<const u8> bytes) {
++  std::FILE* file = OpenScoreForSync(path);
++  if (!file) {
++    return false;
++  }
++  std::array<u8, 4096> buffer;
++  while (!bytes.empty()) {
++    const auto chunk = bytes.first(std::min(bytes.size(), buffer.size()));
++    if (std::fread(buffer.data(), 1, chunk.size(), file) != chunk.size() ||
++        !std::equal(chunk.begin(), chunk.end(), buffer.begin())) {
++      break;
++    }
++    bytes = bytes.subspan(chunk.size());
++  }
++  const bool exact = bytes.empty() && std::fgetc(file) == EOF && !std::ferror(file);
++#if defined(_WIN32)
++  // _commit flushes the file handle. It does not separately flush rename metadata.
++  const bool synced = exact && _commit(_fileno(file)) == 0;
++#else
++  const bool synced = exact && fsync(fileno(file)) == 0;
++#endif
++  return std::fclose(file) == 0 && synced;
++}
++
++#if !defined(_WIN32)
++std::filesystem::path FindExistingDirectory(const std::filesystem::path& path) {
++  std::error_code error;
++  auto directory = std::filesystem::absolute(path, error);
++  if (error) {
++    return {};
++  }
++  while (!std::filesystem::is_directory(directory, error)) {
++    const auto parent = directory.parent_path();
++    if (parent.empty() || parent == directory) {
++      return {};
++    }
++    directory = parent;
++  }
++  return directory;
++}
++
++bool SyncDirectories(const std::filesystem::path& path, const std::filesystem::path& root) {
++  std::error_code error;
++  auto directory = std::filesystem::absolute(path, error);
++  if (error || root.empty()) {
++    return false;
++  }
++  for (;;) {
++    const int descriptor = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    if (descriptor < 0) {
++      return false;
++    }
++    const bool synced = fsync(descriptor) == 0;
++    if (close(descriptor) != 0 || !synced) {
++      return false;
++    }
++    if (directory == root) {
++      return true;
++    }
++
++    const auto parent = directory.parent_path();
++    if (parent.empty() || parent == directory) {
++      return false;
++    }
++    directory = parent;
++  }
++}
++#endif
++
+ }  // namespace
+ 
+ LeaderboardStore::LeaderboardStore(std::filesystem::path user_content_root, u32 title_id,
+@@ -51,14 +155,45 @@ bool LeaderboardStore::WriteViews(u64 xuid, std::span<const LeaderboardViewInput
+     return false;
+   }
+   LeaderboardStatsCore candidate = core_;
+-  if (!candidate.WriteViews(xuid, views, CurrentFileTime()) || !SaveLocked(xuid, candidate)) {
++  if (!candidate.WriteViews(xuid, views, CurrentFileTime())) {
++    return false;
++  }
++#if !defined(_WIN32)
++  // The writer may create ancestors beyond the XUID directory on its first attempt.
++  if (directory_sync_root_.empty()) {
++    const auto title_directory = GetScorePath(xuid).parent_path().parent_path();
++    directory_sync_root_ = FindExistingDirectory(title_directory);
++  }
++#endif
++  if (!SaveLocked(xuid, candidate)) {
+     return false;
+   }
+   core_ = std::move(candidate);
+-  loaded_xuids_.insert_or_assign(xuid, LoadStatus::kLoaded);
++  loaded_xuids_.insert_or_assign(xuid, LoadStatus::kCommitted);
+   return true;
+ }
+ 
++std::optional<std::size_t> LeaderboardStore::Flush(u64 xuid) {
++  std::lock_guard lock(mutex_);
++  const auto found = loaded_xuids_.find(xuid);
++  if (found == loaded_xuids_.end() || found->second != LoadStatus::kCommitted) {
++    return std::nullopt;
++  }
++  const auto path = GetScorePath(xuid);
++  const auto bytes = core_.Serialize(xuid);
++  if (!VerifyAndSyncFile(path, bytes)) {
++    REXSYS_WARN("could not verify or sync committed leaderboard file: {}", path.string());
++    return std::nullopt;
++  }
++#if !defined(_WIN32)
++  if (!SyncDirectories(path.parent_path(), directory_sync_root_)) {
++    REXSYS_WARN("could not sync committed leaderboard directory chain: {}", path.string());
++    return std::nullopt;
++  }
++#endif
++  return bytes.size();
++}
++
+ bool LeaderboardStore::EncodeResults(u32 guest_buffer_address, u8* buffer, u32 buffer_size,
+                                      std::span<const LeaderboardColumnSpec> specs,
+                                      std::span<const u64> requested_xuids, bool by_rank, u64 pivot,
+@@ -111,7 +246,9 @@ LeaderboardStore::LoadStatus LeaderboardStore::EnsureLoadedLocked(u64 xuid, bool
+     return LoadStatus::kMissing;
+   }
+   const auto found = loaded_xuids_.find(xuid);
+-  if (found != loaded_xuids_.end() && (!retry_unloaded || found->second == LoadStatus::kLoaded)) {
++  if (found != loaded_xuids_.end() &&
++      (!retry_unloaded || found->second == LoadStatus::kLoaded ||
++       found->second == LoadStatus::kCommitted)) {
+     return found->second;
+   }
+   const LoadStatus status = LoadLocked(xuid);
+diff --git a/src/xam/leaderboard_store.h b/src/xam/leaderboard_store.h
+index 341503f..e0b8364 100644
+--- a/src/xam/leaderboard_store.h
++++ b/src/xam/leaderboard_store.h
+@@ -4,9 +4,11 @@
+ 
+ #pragma once
+ 
++#include <cstddef>
+ #include <filesystem>
+ #include <map>
+ #include <mutex>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <vector>
+@@ -27,6 +29,9 @@ class LeaderboardStore final {
+   LeaderboardStore& operator=(const LeaderboardStore&) = delete;
+ 
+   [[nodiscard]] bool WriteViews(u64 xuid, std::span<const LeaderboardViewInput> views);
++  // Confirms the last committed write in this store and syncs its exact file bytes.
++  // POSIX also syncs the directory chain for the published pathname.
++  [[nodiscard]] std::optional<std::size_t> Flush(u64 xuid);
+   [[nodiscard]] bool EncodeResults(u32 guest_buffer_address, u8* buffer, u32 buffer_size,
+                                    std::span<const LeaderboardColumnSpec> specs,
+                                    std::span<const u64> requested_xuids, bool by_rank, u64 pivot,
+@@ -36,7 +41,7 @@ class LeaderboardStore final {
+   [[nodiscard]] std::filesystem::path GetScorePath(u64 xuid) const;
+ 
+  private:
+-  enum class LoadStatus { kMissing, kLoaded, kUnreadable };
++  enum class LoadStatus { kMissing, kLoaded, kUnreadable, kCommitted };
+ 
+   LoadStatus EnsureLoadedLocked(u64 xuid, bool retry_unloaded = false);
+   void EnsureLoadedAllLocked();
+@@ -49,6 +54,9 @@ class LeaderboardStore final {
+   std::mutex mutex_;
+   LeaderboardStatsCore core_;
+   std::map<u64, LoadStatus> loaded_xuids_;
++#if !defined(_WIN32)
++  std::filesystem::path directory_sync_root_;
++#endif
+ };
+ 
+ }  // namespace rex::xam

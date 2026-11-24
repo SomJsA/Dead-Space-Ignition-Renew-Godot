@@ -1,0 +1,758 @@
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -51,6 +51,7 @@
+ #include <rex/xenos/fetch.h>
+ #include <rex/xenos/format.h>
+ #include <rex/xenos/state.h>
++#include <rex/xenos/texture.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include <rex/bit.h>
+@@ -266,6 +267,9 @@ namespace shaders {
+ #include "../shaders/vulkan_spirv/resolve_full_16bpp_cs.h"
+ #include "../shaders/vulkan_spirv/resolve_full_16bpp_scaled_cs.h"
+ #include "../shaders/vulkan_spirv/resolve_full_32bpp_cs.h"
++#if REX_PLATFORM_ANDROID
++#include "../shaders/vulkan_spirv/resolve_board_native_2x_cs.h"
++#endif
+ #include "../shaders/vulkan_spirv/resolve_full_32bpp_scaled_cs.h"
+ #include "../shaders/vulkan_spirv/resolve_full_64bpp_cs.h"
+ #include "../shaders/vulkan_spirv/resolve_full_64bpp_scaled_cs.h"
+@@ -1133,6 +1137,22 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
+     }
+   }
+   direct_resolve_pipelines_.clear();
++#if REX_PLATFORM_ANDROID
++  if (board_resolve_check_mapping_) {
++    dfn.vkUnmapMemory(device, board_resolve_check_memory_);
++    board_resolve_check_mapping_ = nullptr;
++  }
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
++                                             board_resolve_check_buffer_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkFreeMemory, device,
++                                             board_resolve_check_memory_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
++                                             board_resolve_pipeline_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
++                                             board_resolve_check_pipeline_);
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
++                                             board_resolve_check_layout_);
++#endif
+   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                              direct_resolve_pipeline_layout_depth_);
+   gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+@@ -1233,6 +1253,9 @@ void VulkanRenderTargetCache::ClearCache() {
+ }
+ 
+ void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
++#if REX_PLATFORM_ANDROID
++  ReadBoardResolveChecks();
++#endif
+   if (transfer_vertex_buffer_pool_) {
+     transfer_vertex_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
+   }
+@@ -1334,9 +1357,31 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+     if (copy_shader != draw_state::ResolveCopyShaderIndex::kUnknown) {
+       const draw_state::ResolveCopyShaderTraits& copy_shader_info =
+           draw_state::kResolveCopyShaderInfo[static_cast<size_t>(copy_shader)];
++      [[maybe_unused]] char board_resolve_mode = 0;
++      bool try_board_resolve = false;
++#if REX_PLATFORM_ANDROID
++      if (GetPath() == Path::kHostRenderTargets && !draw_resolution_scaled &&
++          copy_shader == draw_state::ResolveCopyShaderIndex::kFull32bpp &&
++          resolve_info.copy_dest_info.value == 0x01000302) {
++        char mode[PROP_VALUE_MAX] = {};
++        __system_property_get("debug.hleig.hwc_resolve_direct", mode);
++        board_resolve_mode = mode[0];
++        try_board_resolve = board_resolve_mode == '1' &&
++                            board_resolve_checks_completed_ == kBoardResolveChecks &&
++                            !board_resolve_check_failed_;
++      }
++#endif
++      const bool log_resolve_ownership = copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage;
++      auto dump_copy_source = [&]() {
++        u32 base;
++        u32 row_length;
++        u32 rows;
++        u32 pitch;
++        resolve_info.GetCopyEDRAMTileSpan(base, row_length, rows, pitch);
++        return DumpRenderTargets(base, row_length, rows, pitch, log_resolve_ownership);
++      };
+       bool direct_resolved = false;
+-      if (GetPath() == Path::kHostRenderTargets) {
+-        const bool log_resolve_ownership = copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage;
++      if (GetPath() == Path::kHostRenderTargets && !try_board_resolve) {
+         if (command_processor_.GetXenosSettings().direct_host_resolve.Get()) {
+           direct_resolved =
+               TryDirectResolve(resolve_info, copy_shader, draw_resolution_scaled, log_resolve_ownership);
+@@ -1346,17 +1391,9 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+             ++direct_resolve_fallback_count_;
+           }
+         }
+-        if (!direct_resolved) {
+-          u32 dump_base;
+-          u32 dump_row_length_used;
+-          u32 dump_rows;
+-          u32 dump_pitch;
+-          resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+-          if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
+-                                 log_resolve_ownership)) {
+-            REXGPU_FAIL(false,
+-                        "VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+-          }
++        if (!direct_resolved && !dump_copy_source()) {
++          REXGPU_FAIL(false,
++                      "VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+         }
+       }
+ 
+@@ -1423,28 +1460,61 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+                               std::pair<u32, u32>(static_cast<u32>(copy_dest_use_start),
+                                                   static_cast<u32>(copy_dest_use_length)));
+           }
+-          UseEDRAMBuffer(EDRAMBufferUsage::kComputeRead);
+-          command_processor_.BindExternalComputePipeline(
+-              resolve_copy_pipelines_[static_cast<size_t>(copy_shader)]);
+-          VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
+-          descriptor_sets[kResolveCopyDescriptorSetEDRAM] = edram_storage_buffer_descriptor_set_;
+-          descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
+-          command_buffer.CmdVkBindDescriptorSets(
+-              VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
+-              static_cast<u32>(rex::CountOf(descriptor_sets)), descriptor_sets, 0, nullptr);
+-          if (draw_resolution_scaled) {
+-            command_buffer.CmdVkPushConstants(
+-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants.dest_relative), &copy_shader_constants.dest_relative);
+-          } else {
+-            copy_shader_constants.dest_base -=
+-                static_cast<u32>(write_descriptor_set_dest_buffer_info.offset);
+-            command_buffer.CmdVkPushConstants(
+-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+-                sizeof(copy_shader_constants), &copy_shader_constants);
++          bool used_board_resolve = false;
++#if REX_PLATFORM_ANDROID
++          if (try_board_resolve) {
++            BoardResolveConstants constants{};
++            if (auto* source = GetBoardResolveSource(resolve_info, copy_dest_range_length,
++                                                     constants)) {
++              if (const auto pipeline = GetBoardResolvePipeline(false)) {
++                DispatchBoardResolve(*source, constants, descriptor_set_dest, pipeline, false);
++                used_board_resolve = true;
++                ++board_resolve_fast_copies_;
++                if (board_resolve_fast_copies_ <= 12 || (board_resolve_fast_copies_ & 63) == 0) {
++                  __android_log_print(
++                      ANDROID_LOG_INFO, "HLEIG-DIRECT-RESOLVE",
++                      "kind=fast frame=%llu copies=%llu dst=%08X texels=%u",
++                      static_cast<unsigned long long>(command_processor_.GetCurrentFrame()),
++                      static_cast<unsigned long long>(board_resolve_fast_copies_),
++                      resolve_info.copy_dest_extent_start, constants.width * constants.height);
++                }
++              }
++            }
++          }
++#endif
++          if (!used_board_resolve) {
++            if (try_board_resolve && !dump_copy_source()) {
++              REXGPU_FAIL(false,
++                          "VulkanRenderTargetCache: Failed to dump host render targets for resolve");
++            }
++            UseEDRAMBuffer(EDRAMBufferUsage::kComputeRead);
++            command_processor_.BindExternalComputePipeline(
++                resolve_copy_pipelines_[static_cast<size_t>(copy_shader)]);
++            VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
++            descriptor_sets[kResolveCopyDescriptorSetEDRAM] = edram_storage_buffer_descriptor_set_;
++            descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
++            command_buffer.CmdVkBindDescriptorSets(
++                VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
++                static_cast<u32>(rex::CountOf(descriptor_sets)), descriptor_sets, 0, nullptr);
++            if (draw_resolution_scaled) {
++              command_buffer.CmdVkPushConstants(
++                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants.dest_relative), &copy_shader_constants.dest_relative);
++            } else {
++              copy_shader_constants.dest_base -=
++                  static_cast<u32>(write_descriptor_set_dest_buffer_info.offset);
++              command_buffer.CmdVkPushConstants(
++                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                  sizeof(copy_shader_constants), &copy_shader_constants);
++            }
++            command_processor_.SubmitBarriers(true);
++            command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
++#if REX_PLATFORM_ANDROID
++            if (board_resolve_mode == '2') {
++              CheckBoardResolve(resolve_info, shared_memory, copy_dest_range_length);
++            }
++#endif
+           }
+-          command_processor_.SubmitBarriers(true);
+-          command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
+ 
+           texture_cache.MarkRangeAsResolved(resolve_info.copy_dest_extent_start,
+                                             resolve_info.copy_dest_extent_length);
+@@ -6167,6 +6237,227 @@ bool VulkanRenderTargetCache::TryDirectResolve(const draw_state::ResolveRequest&
+                            log_resolve_ownership);
+ }
+ 
++#if REX_PLATFORM_ANDROID
++VulkanRenderTargetCache::VulkanRenderTarget* VulkanRenderTargetCache::GetBoardResolveSource(
++    const draw_state::ResolveRequest& resolve_info, u64 destination_length,
++    BoardResolveConstants& constants) {
++  const auto& edram = resolve_info.color_edram_info;
++  const auto& rect = resolve_info.coordinate_info;
++  const auto& dest = resolve_info.copy_dest_coordinate_info;
++  if (!msaa_2x_attachments_supported_ || resolve_info.IsCopyingDepth() ||
++      resolve_info.color_original_base != 0 || edram.msaa_samples != xenos::MSAASamples::k2X ||
++      edram.format != static_cast<u32>(xenos::ColorRenderTargetFormat::k_8_8_8_8) ||
++      dest.copy_sample_select != xenos::CopySampleSelect::k01 ||
++      rect.width_div_8 != 160 || rect.edram_offset_x_div_8 || rect.edram_offset_y_div_8 ||
++      dest.pitch_aligned_div_32 != 40 || dest.height_aligned_div_32 != 23 || dest.offset_x_div_8) {
++    return nullptr;
++  }
++  u32 base, row_length, rows, pitch;
++  resolve_info.GetCopyEDRAMTileSpan(base, row_length, rows, pitch);
++  const bool upper = base == 0 && rows == 46 && dest.offset_y_div_8 == 0;
++  const bool lower = base == 32 && rows == 44 && dest.offset_y_div_8 == 2;
++  if (row_length != 16 || pitch != 16 || !(upper || lower) || resolve_info.height_div_8 != rows) {
++    return nullptr;
++  }
++  constants.width = rect.width_div_8 * 8;
++  constants.height = resolve_info.height_div_8 * 8;
++  constants.source_y = (base / pitch) * (xenos::kEDRAMTileHeightSamples / 2);
++  constants.dest_y = dest.offset_y_div_8 * 8;
++  constants.dest_pitch_tiles = dest.pitch_aligned_div_32;
++  if (xenos::GetTiledAddressUpperBound2D(constants.width, constants.dest_y + constants.height,
++                                        constants.dest_pitch_tiles * 32, 2) > destination_length) {
++    return nullptr;
++  }
++
++  GetResolveCopyRectanglesToDump(base, row_length, rows, pitch, dump_rectangles_);
++  if (dump_rectangles_.size() != 1) {
++    return nullptr;
++  }
++  const auto& rectangle = dump_rectangles_.front();
++  auto* source = static_cast<VulkanRenderTarget*>(rectangle.render_target);
++  const auto key = source->GetKey();
++  if (rectangle.row_first || rectangle.row_first_start || rectangle.rows != rows ||
++      rectangle.row_last_end != row_length || key.is_depth || key.base_tiles != 0 ||
++      key.pitch_tiles_at_32bpp != pitch || key.resource_format != edram.format ||
++      key.msaa_samples != xenos::MSAASamples::k2X) {
++    return nullptr;
++  }
++  return source;
++}
++
++VkPipeline VulkanRenderTargetCache::GetBoardResolvePipeline(bool verify) {
++  VkPipeline& pipeline = verify ? board_resolve_check_pipeline_ : board_resolve_pipeline_;
++  if (board_resolve_pipeline_requested_[verify]) {
++    return pipeline;
++  }
++  board_resolve_pipeline_requested_[verify] = true;
++  const auto* vulkan_device = command_processor_.GetVulkanDevice();
++  VkPipelineLayout layout = direct_resolve_pipeline_layout_color_;
++  if (verify) {
++    const auto& dfn = vulkan_device->GetFunctions();
++    const VkDescriptorSetLayout layouts[] = {
++        command_processor_.GetSingleTransientDescriptorLayout(
++            VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferPairCompute),
++        descriptor_set_layout_sampled_image_,
++    };
++    const VkPushConstantRange push_constants{
++        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BoardResolveConstants)};
++    VkPipelineLayoutCreateInfo info{};
++    info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++    info.setLayoutCount = static_cast<u32>(rex::CountOf(layouts));
++    info.pSetLayouts = layouts;
++    info.pushConstantRangeCount = 1;
++    info.pPushConstantRanges = &push_constants;
++    if (dfn.vkCreatePipelineLayout(vulkan_device->GetDevice(), &info, nullptr,
++                                   &board_resolve_check_layout_) != VK_SUCCESS) {
++      board_resolve_check_layout_ = VK_NULL_HANDLE;
++      return VK_NULL_HANDLE;
++    }
++    layout = board_resolve_check_layout_;
++  }
++  static_assert(sizeof(BoardResolveConstants) <= sizeof(DirectResolvePushConstants));
++  if (layout != VK_NULL_HANDLE) {
++    const u32* code = verify ? shaders::kCheckResolveBoardNative2xCS : shaders::kResolveBoardNative2xCS;
++    const size_t size = verify ? sizeof(shaders::kCheckResolveBoardNative2xCS)
++                               : sizeof(shaders::kResolveBoardNative2xCS);
++    pipeline = gpu::vulkan::objects::CreateComputePipeline(vulkan_device, layout, code, size);
++  }
++  return pipeline;
++}
++
++void VulkanRenderTargetCache::DispatchBoardResolve(VulkanRenderTarget& source,
++                                                    const BoardResolveConstants& constants,
++                                                    VkDescriptorSet destination,
++                                                    VkPipeline pipeline, bool verify) {
++  const auto image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++  command_processor_.PushImageMemoryBarrier(
++      source.GetImage(), gpu::vulkan::objects::BuildSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT),
++      source.GetCurrentStageMask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++      source.GetCurrentAccessMask(), VK_ACCESS_SHADER_READ_BIT, source.GetCurrentLayout(),
++      image_layout);
++  source.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, image_layout);
++  command_processor_.BindExternalComputePipeline(pipeline);
++  auto& commands = command_processor_.GetDeferredCommandBuffer();
++  const VkDescriptorSet descriptor_sets[] = {destination, source.GetDescriptorSetTransferSource()};
++  const auto layout = verify ? board_resolve_check_layout_ : direct_resolve_pipeline_layout_color_;
++  commands.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
++                                    static_cast<u32>(rex::CountOf(descriptor_sets)), descriptor_sets,
++                                    0, nullptr);
++  commands.CmdVkPushConstants(layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
++  command_processor_.SubmitBarriers(true);
++  commands.CmdVkDispatch(constants.width / 8, constants.height / 8, 1);
++}
++
++void VulkanRenderTargetCache::CheckBoardResolve(const draw_state::ResolveRequest& resolve_info,
++                                                VulkanSharedMemory& shared_memory,
++                                                u64 destination_length) {
++  if (board_resolve_check_failed_ || board_resolve_checks_queued_ == kBoardResolveChecks) {
++    return;
++  }
++  BoardResolveConstants constants{};
++  auto* source = GetBoardResolveSource(resolve_info, destination_length, constants);
++  if (!source) {
++    return;
++  }
++  const auto pipeline = GetBoardResolvePipeline(true);
++  if (pipeline == VK_NULL_HANDLE) {
++    board_resolve_check_failed_ = true;
++    REXGPU_ERROR("Failed to create the board resolve verification pipeline");
++    return;
++  }
++
++  const auto* vulkan_device = command_processor_.GetVulkanDevice();
++  const auto& dfn = vulkan_device->GetFunctions();
++  const auto device = vulkan_device->GetDevice();
++  constexpr VkDeviceSize result_size = sizeof(u32) * 2 * kBoardResolveChecks;
++  if (board_resolve_check_buffer_ == VK_NULL_HANDLE) {
++    if (!gpu::vulkan::objects::CreateDedicatedAllocationBuffer(
++            vulkan_device, result_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
++            gpu::vulkan::objects::MemoryPurpose::kReadback, board_resolve_check_buffer_,
++            board_resolve_check_memory_) ||
++        dfn.vkMapMemory(device, board_resolve_check_memory_, 0, VK_WHOLE_SIZE, 0,
++                        reinterpret_cast<void**>(&board_resolve_check_mapping_)) != VK_SUCCESS) {
++      board_resolve_check_failed_ = true;
++      REXGPU_ERROR("Failed to map the board resolve verification results");
++      return;
++    }
++    std::memset(board_resolve_check_mapping_, 0, result_size);
++    VkMappedMemoryRange range{};
++    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++    range.memory = board_resolve_check_memory_;
++    range.size = VK_WHOLE_SIZE;
++    if (dfn.vkFlushMappedMemoryRanges(device, 1, &range) != VK_SUCCESS) {
++      board_resolve_check_failed_ = true;
++      REXGPU_ERROR("Failed to initialize the board resolve verification results");
++      return;
++    }
++  }
++  const auto descriptor_set = command_processor_.AllocateSingleTransientDescriptor(
++      VulkanCommandProcessor::SingleTransientDescriptorLayout::kStorageBufferPairCompute);
++  if (descriptor_set == VK_NULL_HANDLE) {
++    return;
++  }
++  const VkDescriptorBufferInfo buffers[] = {
++      {shared_memory.GetBuffer(), resolve_info.copy_dest_base, destination_length},
++      {board_resolve_check_buffer_, 0, result_size},
++  };
++  VkWriteDescriptorSet writes[2]{};
++  for (u32 i = 0; i < 2; ++i) {
++    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++    writes[i].dstSet = descriptor_set;
++    writes[i].dstBinding = i;
++    writes[i].descriptorCount = 1;
++    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++    writes[i].pBufferInfo = &buffers[i];
++  }
++  dfn.vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
++  constants.result_index = board_resolve_checks_queued_;
++  const VkDeviceSize result_offset = sizeof(u32) * 2 * constants.result_index;
++  shared_memory.Use(VulkanSharedMemory::Usage::kRead);
++  DispatchBoardResolve(*source, constants, descriptor_set, pipeline, true);
++  command_processor_.PushBufferMemoryBarrier(
++      board_resolve_check_buffer_, result_offset, sizeof(u32) * 2,
++      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++      VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
++  command_processor_.SubmitBarriers(true);
++  board_resolve_checks_[board_resolve_checks_queued_++] = {
++      command_processor_.GetCurrentSubmission(), command_processor_.GetCurrentFrame(),
++      resolve_info.copy_dest_extent_start, constants.width * constants.height};
++}
++
++void VulkanRenderTargetCache::ReadBoardResolveChecks() {
++  if (board_resolve_check_failed_ || board_resolve_checks_completed_ ||
++      board_resolve_checks_queued_ != kBoardResolveChecks ||
++      board_resolve_checks_.back().submission > command_processor_.GetCompletedSubmission()) {
++    return;
++  }
++  const auto* vulkan_device = command_processor_.GetVulkanDevice();
++  VkMappedMemoryRange range{};
++  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++  range.memory = board_resolve_check_memory_;
++  range.size = VK_WHOLE_SIZE;
++  if (vulkan_device->GetFunctions().vkInvalidateMappedMemoryRanges(vulkan_device->GetDevice(), 1,
++                                                                  &range) != VK_SUCCESS) {
++    board_resolve_check_failed_ = true;
++    REXGPU_ERROR("Failed to read board resolve verification results");
++    return;
++  }
++  for (const auto& check : board_resolve_checks_) {
++    const u32 index = board_resolve_checks_completed_++;
++    const u32 mismatches = board_resolve_check_mapping_[2 * index];
++    const u32 checked = board_resolve_check_mapping_[2 * index + 1] * 64;
++    board_resolve_check_failed_ |= mismatches != 0 || checked != check.texels;
++    __android_log_print(
++        ANDROID_LOG_INFO, "HLEIG-DIRECT-RESOLVE",
++        "kind=check frame=%llu index=%u dst=%08X texels=%u checked=%u mismatches=%u",
++        static_cast<unsigned long long>(check.frame), index, check.destination, check.texels, checked,
++        mismatches);
++  }
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-DIRECT-RESOLVE", "kind=gate verified=%u passed=%u",
++                      board_resolve_checks_completed_, !board_resolve_check_failed_);
++}
++#endif
++
+ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_length_used,
+                                                 u32 dump_rows, u32 dump_pitch,
+                                                 bool log_resolve_ownership) {
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -827,6 +827,44 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch,
+                          bool log_resolve_ownership);
+ 
++#if REX_PLATFORM_ANDROID
++  struct BoardResolveConstants {
++    u32 width, height;
++    u32 source_x, source_y;
++    u32 dest_x, dest_y;
++    u32 dest_pitch_tiles;
++    u32 result_index;
++  };
++  struct BoardResolveCheck {
++    u64 submission;
++    u64 frame;
++    u32 destination;
++    u32 texels;
++  };
++  static constexpr u32 kBoardResolveChecks = 12;
++  VulkanRenderTarget* GetBoardResolveSource(const draw_state::ResolveRequest& resolve_info,
++                                            u64 destination_length,
++                                            BoardResolveConstants& constants);
++  VkPipeline GetBoardResolvePipeline(bool verify);
++  void DispatchBoardResolve(VulkanRenderTarget& source, const BoardResolveConstants& constants,
++                            VkDescriptorSet destination, VkPipeline pipeline, bool verify);
++  void CheckBoardResolve(const draw_state::ResolveRequest& resolve_info,
++                         VulkanSharedMemory& shared_memory, u64 destination_length);
++  void ReadBoardResolveChecks();
++  VkPipeline board_resolve_pipeline_ = VK_NULL_HANDLE;
++  VkPipeline board_resolve_check_pipeline_ = VK_NULL_HANDLE;
++  VkPipelineLayout board_resolve_check_layout_ = VK_NULL_HANDLE;
++  bool board_resolve_pipeline_requested_[2] = {};
++  VkBuffer board_resolve_check_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory board_resolve_check_memory_ = VK_NULL_HANDLE;
++  u32* board_resolve_check_mapping_ = nullptr;
++  std::array<BoardResolveCheck, kBoardResolveChecks> board_resolve_checks_{};
++  u32 board_resolve_checks_queued_ = 0;
++  u32 board_resolve_checks_completed_ = 0;
++  bool board_resolve_check_failed_ = false;
++  u64 board_resolve_fast_copies_ = 0;
++#endif
++
+   bool gamma_render_target_as_unorm16_ = false;
+ 
+   bool depth_unorm24_vulkan_format_supported_ = false;
+--- a/src/gpu/xenos/vulkan/shared_memory.cpp
++++ b/src/gpu/xenos/vulkan/shared_memory.cpp
+@@ -328,7 +328,11 @@ void VulkanSharedMemory::GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_
+   switch (usage) {
+     case Usage::kComputeWrite:
+       stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++#if REX_PLATFORM_ANDROID
++      access_mask = VK_ACCESS_SHADER_WRITE_BIT;
++#else
+       access_mask = VK_ACCESS_SHADER_READ_BIT;
++#endif
+       return;
+     case Usage::kTransferDestination:
+       stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+--- /dev/null
++++ b/src/gpu/xenos/shaders/resolve_board_native_2x.comp
+@@ -0,0 +1,59 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++#ifdef VERIFY
++layout(set = 0, binding = 0, std430) readonly buffer Destination {
++  uint words[];
++};
++layout(set = 0, binding = 1, std430) buffer Results {
++  uvec2 results[];
++};
++#else
++layout(set = 0, binding = 0, std430) writeonly buffer Destination {
++  uint words[];
++};
++#endif
++layout(set = 1, binding = 0) uniform texture2DMS source_color;
++
++layout(push_constant) uniform Copy {
++  uvec2 size;
++  uvec2 source_origin;
++  uvec2 destination_origin;
++  uint destination_pitch_tiles;
++  uint result_index;
++};
++
++// GetTiledOffset2D for four bytes per pixel and pitch in 32-pixel tiles.
++uint tiled_offset(uvec2 xy) {
++  uint macro = ((xy.x >> 5) + (xy.y >> 5) * destination_pitch_tiles) << 9;
++  uint micro = ((xy.x & 7u) + ((xy.y & 14u) << 2)) << 2;
++  uint offset = macro + ((micro & ~15u) << 1) + (micro & 15u) + ((xy.y & 1u) << 4);
++  return ((offset & ~511u) << 3) + ((xy.y & 16u) << 7) + ((offset & 448u) << 2) +
++         (((((xy.y & 8u) >> 2) + (xy.x >> 3)) & 3u) << 6) + (offset & 63u);
++}
++
++void main() {
++  uvec2 xy = gl_GlobalInvocationID.xy;
++  if (any(greaterThanEqual(xy, size))) {
++    return;
++  }
++  ivec2 source_xy = ivec2(source_origin + xy);
++  uvec4 sample0 = uvec4(texelFetch(source_color, source_xy, 0) * 255.0 + vec4(0.5));
++  uvec4 sample1 = uvec4(texelFetch(source_color, source_xy, 1) * 255.0 + vec4(0.5));
++  // Native 2x uses both host samples. Match the RGBA8 resolve's rounding.
++  uvec4 rgba = (sample0 + sample1 + uvec4(1u)) >> 1;
++  // The traced destination swaps red and blue and uses endian mode 8-in-32.
++  uint word = (rgba.b << 24) | (rgba.g << 16) | (rgba.r << 8) | rgba.a;
++  uint index = tiled_offset(destination_origin + xy) >> 2;
++#ifdef VERIFY
++  if (word != words[index]) {
++    atomicAdd(results[result_index].x, 1u);
++  }
++  if (gl_LocalInvocationIndex == 0u) {
++    atomicAdd(results[result_index].y, 1u);
++  }
++#else
++  words[index] = word;
++#endif
++}
+--- /dev/null
++++ b/src/gpu/xenos/shaders/vulkan_spirv/resolve_board_native_2x_cs.h
+@@ -0,0 +1,213 @@
++// Generated from resolve_board_native_2x.comp with glslc -O --target-env=vulkan1.1.
++
++const u32 kResolveBoardNative2xCS[] = {
++    0x07230203, 0x00010300, 0x000D000A, 0x00000119, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
++    0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
++    0x0006000F, 0x00000005, 0x00000004, 0x6E69616D, 0x00000000, 0x0000006A, 0x00060010, 0x00000004,
++    0x00000011, 0x00000008, 0x00000008, 0x00000001, 0x00050048, 0x00000019, 0x00000000, 0x00000023,
++    0x00000000, 0x00050048, 0x00000019, 0x00000001, 0x00000023, 0x00000008, 0x00050048, 0x00000019,
++    0x00000002, 0x00000023, 0x00000010, 0x00050048, 0x00000019, 0x00000003, 0x00000023, 0x00000018,
++    0x00050048, 0x00000019, 0x00000004, 0x00000023, 0x0000001C, 0x00030047, 0x00000019, 0x00000002,
++    0x00040047, 0x0000006A, 0x0000000B, 0x0000001C, 0x00040047, 0x00000087, 0x00000022, 0x00000001,
++    0x00040047, 0x00000087, 0x00000021, 0x00000000, 0x00040047, 0x000000BD, 0x00000006, 0x00000004,
++    0x00040048, 0x000000BE, 0x00000000, 0x00000019, 0x00050048, 0x000000BE, 0x00000000, 0x00000023,
++    0x00000000, 0x00030047, 0x000000BE, 0x00000002, 0x00040047, 0x000000C0, 0x00000022, 0x00000000,
++    0x00040047, 0x000000C0, 0x00000021, 0x00000000, 0x00040047, 0x000000C5, 0x0000000B, 0x00000019,
++    0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006, 0x00000020,
++    0x00000000, 0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x0004002B, 0x00000006, 0x0000000F,
++    0x00000000, 0x00040015, 0x00000012, 0x00000020, 0x00000001, 0x0004002B, 0x00000012, 0x00000013,
++    0x00000005, 0x0004002B, 0x00000006, 0x00000015, 0x00000001, 0x0007001E, 0x00000019, 0x00000007,
++    0x00000007, 0x00000007, 0x00000006, 0x00000006, 0x00040020, 0x0000001A, 0x00000009, 0x00000019,
++    0x0004003B, 0x0000001A, 0x0000001B, 0x00000009, 0x0004002B, 0x00000012, 0x0000001C, 0x00000003,
++    0x00040020, 0x0000001D, 0x00000009, 0x00000006, 0x0004002B, 0x00000012, 0x00000022, 0x00000009,
++    0x0004002B, 0x00000006, 0x00000027, 0x00000007, 0x0004002B, 0x00000006, 0x0000002B, 0x0000000E,
++    0x0004002B, 0x00000012, 0x0000002D, 0x00000002, 0x0004002B, 0x00000006, 0x00000034, 0xFFFFFFF0,
++    0x0004002B, 0x00000012, 0x00000036, 0x00000001, 0x0004002B, 0x00000006, 0x0000003A, 0x0000000F,
++    0x0004002B, 0x00000012, 0x00000040, 0x00000004, 0x0004002B, 0x00000006, 0x00000044, 0xFFFFFE00,
++    0x0004002B, 0x00000006, 0x00000049, 0x00000010, 0x0004002B, 0x00000012, 0x0000004B, 0x00000007,
++    0x0004002B, 0x00000006, 0x0000004F, 0x000001C0, 0x0004002B, 0x00000006, 0x00000055, 0x00000008,
++    0x0004002B, 0x00000006, 0x0000005C, 0x00000003, 0x0004002B, 0x00000012, 0x0000005E, 0x00000006,
++    0x0004002B, 0x00000006, 0x00000062, 0x0000003F, 0x00040017, 0x00000068, 0x00000006, 0x00000003,
++    0x00040020, 0x00000069, 0x00000001, 0x00000068, 0x0004003B, 0x00000069, 0x0000006A, 0x00000001,
++    0x0004002B, 0x00000012, 0x0000006E, 0x00000000, 0x00040020, 0x0000006F, 0x00000009, 0x00000007,
++    0x00020014, 0x00000072, 0x00040017, 0x00000073, 0x00000072, 0x00000002, 0x00040017, 0x00000079,
++    0x00000012, 0x00000002, 0x00040017, 0x00000081, 0x00000006, 0x00000004, 0x00030016, 0x00000084,
++    0x00000020, 0x00090019, 0x00000085, 0x00000084, 0x00000001, 0x00000000, 0x00000000, 0x00000001,
++    0x00000001, 0x00000000, 0x00040020, 0x00000086, 0x00000000, 0x00000085, 0x0004003B, 0x00000086,
++    0x00000087, 0x00000000, 0x00040017, 0x0000008A, 0x00000084, 0x00000004, 0x0004002B, 0x00000084,
++    0x0000008C, 0x437F0000, 0x0004002B, 0x00000084, 0x0000008E, 0x3F000000, 0x0007002C, 0x0000008A,
++    0x0000008F, 0x0000008E, 0x0000008E, 0x0000008E, 0x0000008E, 0x0007002C, 0x00000081, 0x0000009D,
++    0x00000015, 0x00000015, 0x00000015, 0x00000015, 0x00040017, 0x0000009F, 0x00000012, 0x00000004,
++    0x0004002B, 0x00000012, 0x000000A6, 0x00000018, 0x0004002B, 0x00000012, 0x000000AA, 0x00000010,
++    0x0004002B, 0x00000012, 0x000000AF, 0x00000008, 0x0003001D, 0x000000BD, 0x00000006, 0x0003001E,
++    0x000000BE, 0x000000BD, 0x00040020, 0x000000BF, 0x0000000C, 0x000000BE, 0x0004003B, 0x000000BF,
++    0x000000C0, 0x0000000C, 0x00040020, 0x000000C3, 0x0000000C, 0x00000006, 0x0006002C, 0x00000068,
++    0x000000C5, 0x00000055, 0x00000055, 0x00000015, 0x0007002C, 0x0000009F, 0x00000118, 0x00000036,
++    0x00000036, 0x00000036, 0x00000036, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
++    0x000200F8, 0x00000005, 0x000300F7, 0x000000C6, 0x00000000, 0x000300FB, 0x0000000F, 0x000000C7,
++    0x000200F8, 0x000000C7, 0x0004003D, 0x00000068, 0x0000006B, 0x0000006A, 0x0007004F, 0x00000007,
++    0x0000006C, 0x0000006B, 0x0000006B, 0x00000000, 0x00000001, 0x00050041, 0x0000006F, 0x00000070,
++    0x0000001B, 0x0000006E, 0x0004003D, 0x00000007, 0x00000071, 0x00000070, 0x000500AE, 0x00000073,
++    0x00000074, 0x0000006C, 0x00000071, 0x0004009A, 0x00000072, 0x00000075, 0x00000074, 0x000300F7,
++    0x00000077, 0x00000000, 0x000400FA, 0x00000075, 0x00000076, 0x00000077, 0x000200F8, 0x00000076,
++    0x000200F9, 0x000000C6, 0x000200F8, 0x00000077, 0x00050041, 0x0000006F, 0x0000007C, 0x0000001B,
++    0x00000036, 0x0004003D, 0x00000007, 0x0000007D, 0x0000007C, 0x00050080, 0x00000007, 0x0000007F,
++    0x0000007D, 0x0000006C, 0x0004007C, 0x00000079, 0x00000080, 0x0000007F, 0x0004003D, 0x00000085,
++    0x00000088, 0x00000087, 0x0007005F, 0x0000008A, 0x0000008B, 0x00000088, 0x00000080, 0x00000040,
++    0x0000006E, 0x0005008E, 0x0000008A, 0x0000008D, 0x0000008B, 0x0000008C, 0x00050081, 0x0000008A,
++    0x00000090, 0x0000008D, 0x0000008F, 0x0004006D, 0x00000081, 0x00000091, 0x00000090, 0x0007005F,
++    0x0000008A, 0x00000095, 0x00000088, 0x00000080, 0x00000040, 0x00000036, 0x0005008E, 0x0000008A,
++    0x00000096, 0x00000095, 0x0000008C, 0x00050081, 0x0000008A, 0x00000097, 0x00000096, 0x0000008F,
++    0x0004006D, 0x00000081, 0x00000098, 0x00000097, 0x00050080, 0x00000081, 0x0000009C, 0x00000091,
++    0x00000098, 0x00050080, 0x00000081, 0x0000009E, 0x0000009C, 0x0000009D, 0x000500C2, 0x00000081,
++    0x000000A1, 0x0000009E, 0x00000118, 0x00050051, 0x00000006, 0x000000A5, 0x000000A1, 0x00000002,
++    0x000500C4, 0x00000006, 0x000000A7, 0x000000A5, 0x000000A6, 0x00050051, 0x00000006, 0x000000A9,
++    0x000000A1, 0x00000001, 0x000500C4, 0x00000006, 0x000000AB, 0x000000A9, 0x000000AA, 0x000500C5,
++    0x00000006, 0x000000AC, 0x000000A7, 0x000000AB, 0x00050051, 0x00000006, 0x000000AE, 0x000000A1,
++    0x00000000, 0x000500C4, 0x00000006, 0x000000B0, 0x000000AE, 0x000000AF, 0x000500C5, 0x00000006,
++    0x000000B1, 0x000000AC, 0x000000B0, 0x00050051, 0x00000006, 0x000000B3, 0x000000A1, 0x00000003,
++    0x000500C5, 0x00000006, 0x000000B4, 0x000000B1, 0x000000B3, 0x00050041, 0x0000006F, 0x000000B6,
++    0x0000001B, 0x0000002D, 0x0004003D, 0x00000007, 0x000000B7, 0x000000B6, 0x00050080, 0x00000007,
++    0x000000B9, 0x000000B7, 0x0000006C, 0x00050051, 0x00000006, 0x000000D2, 0x000000B9, 0x00000000,
++    0x000500C2, 0x00000006, 0x000000D3, 0x000000D2, 0x00000013, 0x00050051, 0x00000006, 0x000000D5,
++    0x000000B9, 0x00000001, 0x000500C2, 0x00000006, 0x000000D6, 0x000000D5, 0x00000013, 0x00050041,
++    0x0000001D, 0x000000D7, 0x0000001B, 0x0000001C, 0x0004003D, 0x00000006, 0x000000D8, 0x000000D7,
++    0x00050084, 0x00000006, 0x000000D9, 0x000000D6, 0x000000D8, 0x00050080, 0x00000006, 0x000000DA,
++    0x000000D3, 0x000000D9, 0x000500C4, 0x00000006, 0x000000DB, 0x000000DA, 0x00000022, 0x000500C7,
++    0x00000006, 0x000000DE, 0x000000D2, 0x00000027, 0x000500C7, 0x00000006, 0x000000E1, 0x000000D5,
++    0x0000002B, 0x000500C4, 0x00000006, 0x000000E2, 0x000000E1, 0x0000002D, 0x00050080, 0x00000006,
++    0x000000E3, 0x000000DE, 0x000000E2, 0x000500C4, 0x00000006, 0x000000E4, 0x000000E3, 0x0000002D,
++    0x000500C7, 0x00000006, 0x000000E7, 0x000000E4, 0x00000034, 0x000500C4, 0x00000006, 0x000000E8,
++    0x000000E7, 0x00000036, 0x00050080, 0x00000006, 0x000000E9, 0x000000DB, 0x000000E8, 0x000500C7,
++    0x00000006, 0x000000EB, 0x000000E4, 0x0000003A, 0x00050080, 0x00000006, 0x000000EC, 0x000000E9,
++    0x000000EB, 0x000500C7, 0x00000006, 0x000000EF, 0x000000D5, 0x00000015, 0x000500C4, 0x00000006,
++    0x000000F0, 0x000000EF, 0x00000040, 0x00050080, 0x00000006, 0x000000F1, 0x000000EC, 0x000000F0,
++    0x000500C7, 0x00000006, 0x000000F3, 0x000000F1, 0x00000044, 0x000500C4, 0x00000006, 0x000000F4,
++    0x000000F3, 0x0000001C, 0x000500C7, 0x00000006, 0x000000F7, 0x000000D5, 0x00000049, 0x000500C4,
++    0x00000006, 0x000000F8, 0x000000F7, 0x0000004B, 0x00050080, 0x00000006, 0x000000F9, 0x000000F4,
++    0x000000F8, 0x000500C7, 0x00000006, 0x000000FB, 0x000000F1, 0x0000004F, 0x000500C4, 0x00000006,
++    0x000000FC, 0x000000FB, 0x0000002D, 0x00050080, 0x00000006, 0x000000FD, 0x000000F9, 0x000000FC,
++    0x000500C7, 0x00000006, 0x00000100, 0x000000D5, 0x00000055, 0x000500C2, 0x00000006, 0x00000101,
++    0x00000100, 0x0000002D, 0x000500C2, 0x00000006, 0x00000104, 0x000000D2, 0x0000001C, 0x00050080,
++    0x00000006, 0x00000105, 0x00000101, 0x00000104, 0x000500C7, 0x00000006, 0x00000106, 0x00000105,
++    0x0000005C, 0x000500C4, 0x00000006, 0x00000107, 0x00000106, 0x0000005E, 0x00050080, 0x00000006,
++    0x00000108, 0x000000FD, 0x00000107, 0x000500C7, 0x00000006, 0x0000010A, 0x000000F1, 0x00000062,
++    0x00050080, 0x00000006, 0x0000010B, 0x00000108, 0x0000010A, 0x000500C2, 0x00000006, 0x000000BC,
++    0x0000010B, 0x0000002D, 0x00060041, 0x000000C3, 0x000000C4, 0x000000C0, 0x0000006E, 0x000000BC,
++    0x0003003E, 0x000000C4, 0x000000B4, 0x000200F9, 0x000000C6, 0x000200F8, 0x000000C6, 0x000100FD,
++    0x00010038,
++};
++
++const u32 kCheckResolveBoardNative2xCS[] = {
++    0x07230203, 0x00010300, 0x000D000A, 0x0000012F, 0x00000000, 0x00020011, 0x00000001, 0x0006000B,
++    0x00000001, 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000, 0x0003000E, 0x00000000, 0x00000001,
++    0x0007000F, 0x00000005, 0x00000004, 0x6E69616D, 0x00000000, 0x0000006A, 0x000000D2, 0x00060010,
++    0x00000004, 0x00000011, 0x00000008, 0x00000008, 0x00000001, 0x00050048, 0x00000019, 0x00000000,
++    0x00000023, 0x00000000, 0x00050048, 0x00000019, 0x00000001, 0x00000023, 0x00000008, 0x00050048,
++    0x00000019, 0x00000002, 0x00000023, 0x00000010, 0x00050048, 0x00000019, 0x00000003, 0x00000023,
++    0x00000018, 0x00050048, 0x00000019, 0x00000004, 0x00000023, 0x0000001C, 0x00030047, 0x00000019,
++    0x00000002, 0x00040047, 0x0000006A, 0x0000000B, 0x0000001C, 0x00040047, 0x00000087, 0x00000022,
++    0x00000001, 0x00040047, 0x00000087, 0x00000021, 0x00000000, 0x00040047, 0x000000BE, 0x00000006,
++    0x00000004, 0x00040048, 0x000000BF, 0x00000000, 0x00000018, 0x00050048, 0x000000BF, 0x00000000,
++    0x00000023, 0x00000000, 0x00030047, 0x000000BF, 0x00000002, 0x00040047, 0x000000C1, 0x00000022,
++    0x00000000, 0x00040047, 0x000000C1, 0x00000021, 0x00000000, 0x00040047, 0x000000C9, 0x00000006,
++    0x00000008, 0x00050048, 0x000000CA, 0x00000000, 0x00000023, 0x00000000, 0x00030047, 0x000000CA,
++    0x00000002, 0x00040047, 0x000000CC, 0x00000022, 0x00000000, 0x00040047, 0x000000CC, 0x00000021,
++    0x00000001, 0x00040047, 0x000000D2, 0x0000000B, 0x0000001D, 0x00040047, 0x000000DB, 0x0000000B,
++    0x00000019, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00040015, 0x00000006,
++    0x00000020, 0x00000000, 0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x0004002B, 0x00000006,
++    0x0000000F, 0x00000000, 0x00040015, 0x00000012, 0x00000020, 0x00000001, 0x0004002B, 0x00000012,
++    0x00000013, 0x00000005, 0x0004002B, 0x00000006, 0x00000015, 0x00000001, 0x0007001E, 0x00000019,
++    0x00000007, 0x00000007, 0x00000007, 0x00000006, 0x00000006, 0x00040020, 0x0000001A, 0x00000009,
++    0x00000019, 0x0004003B, 0x0000001A, 0x0000001B, 0x00000009, 0x0004002B, 0x00000012, 0x0000001C,
++    0x00000003, 0x00040020, 0x0000001D, 0x00000009, 0x00000006, 0x0004002B, 0x00000012, 0x00000022,
++    0x00000009, 0x0004002B, 0x00000006, 0x00000027, 0x00000007, 0x0004002B, 0x00000006, 0x0000002B,
++    0x0000000E, 0x0004002B, 0x00000012, 0x0000002D, 0x00000002, 0x0004002B, 0x00000006, 0x00000034,
++    0xFFFFFFF0, 0x0004002B, 0x00000012, 0x00000036, 0x00000001, 0x0004002B, 0x00000006, 0x0000003A,
++    0x0000000F, 0x0004002B, 0x00000012, 0x00000040, 0x00000004, 0x0004002B, 0x00000006, 0x00000044,
++    0xFFFFFE00, 0x0004002B, 0x00000006, 0x00000049, 0x00000010, 0x0004002B, 0x00000012, 0x0000004B,
++    0x00000007, 0x0004002B, 0x00000006, 0x0000004F, 0x000001C0, 0x0004002B, 0x00000006, 0x00000055,
++    0x00000008, 0x0004002B, 0x00000006, 0x0000005C, 0x00000003, 0x0004002B, 0x00000012, 0x0000005E,
++    0x00000006, 0x0004002B, 0x00000006, 0x00000062, 0x0000003F, 0x00040017, 0x00000068, 0x00000006,
++    0x00000003, 0x00040020, 0x00000069, 0x00000001, 0x00000068, 0x0004003B, 0x00000069, 0x0000006A,
++    0x00000001, 0x0004002B, 0x00000012, 0x0000006E, 0x00000000, 0x00040020, 0x0000006F, 0x00000009,
++    0x00000007, 0x00020014, 0x00000072, 0x00040017, 0x00000073, 0x00000072, 0x00000002, 0x00040017,
++    0x00000079, 0x00000012, 0x00000002, 0x00040017, 0x00000081, 0x00000006, 0x00000004, 0x00030016,
++    0x00000084, 0x00000020, 0x00090019, 0x00000085, 0x00000084, 0x00000001, 0x00000000, 0x00000000,
++    0x00000001, 0x00000001, 0x00000000, 0x00040020, 0x00000086, 0x00000000, 0x00000085, 0x0004003B,
++    0x00000086, 0x00000087, 0x00000000, 0x00040017, 0x0000008A, 0x00000084, 0x00000004, 0x0004002B,
++    0x00000084, 0x0000008C, 0x437F0000, 0x0004002B, 0x00000084, 0x0000008E, 0x3F000000, 0x0007002C,
++    0x0000008A, 0x0000008F, 0x0000008E, 0x0000008E, 0x0000008E, 0x0000008E, 0x0007002C, 0x00000081,
++    0x0000009D, 0x00000015, 0x00000015, 0x00000015, 0x00000015, 0x00040017, 0x0000009F, 0x00000012,
++    0x00000004, 0x0004002B, 0x00000012, 0x000000A6, 0x00000018, 0x0004002B, 0x00000012, 0x000000AA,
++    0x00000010, 0x0004002B, 0x00000012, 0x000000AF, 0x00000008, 0x0003001D, 0x000000BE, 0x00000006,
++    0x0003001E, 0x000000BF, 0x000000BE, 0x00040020, 0x000000C0, 0x0000000C, 0x000000BF, 0x0004003B,
++    0x000000C0, 0x000000C1, 0x0000000C, 0x00040020, 0x000000C3, 0x0000000C, 0x00000006, 0x0003001D,
++    0x000000C9, 0x00000007, 0x0003001E, 0x000000CA, 0x000000C9, 0x00040020, 0x000000CB, 0x0000000C,
++    0x000000CA, 0x0004003B, 0x000000CB, 0x000000CC, 0x0000000C, 0x00040020, 0x000000D1, 0x00000001,
++    0x00000006, 0x0004003B, 0x000000D1, 0x000000D2, 0x00000001, 0x0006002C, 0x00000068, 0x000000DB,
++    0x00000055, 0x00000055, 0x00000015, 0x0007002C, 0x0000009F, 0x0000012E, 0x00000036, 0x00000036,
++    0x00000036, 0x00000036, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200F8,
++    0x00000005, 0x000300F7, 0x000000DC, 0x00000000, 0x000300FB, 0x0000000F, 0x000000DD, 0x000200F8,
++    0x000000DD, 0x0004003D, 0x00000068, 0x0000006B, 0x0000006A, 0x0007004F, 0x00000007, 0x0000006C,
++    0x0000006B, 0x0000006B, 0x00000000, 0x00000001, 0x00050041, 0x0000006F, 0x00000070, 0x0000001B,
++    0x0000006E, 0x0004003D, 0x00000007, 0x00000071, 0x00000070, 0x000500AE, 0x00000073, 0x00000074,
++    0x0000006C, 0x00000071, 0x0004009A, 0x00000072, 0x00000075, 0x00000074, 0x000300F7, 0x00000077,
++    0x00000000, 0x000400FA, 0x00000075, 0x00000076, 0x00000077, 0x000200F8, 0x00000076, 0x000200F9,
++    0x000000DC, 0x000200F8, 0x00000077, 0x00050041, 0x0000006F, 0x0000007C, 0x0000001B, 0x00000036,
++    0x0004003D, 0x00000007, 0x0000007D, 0x0000007C, 0x00050080, 0x00000007, 0x0000007F, 0x0000007D,
++    0x0000006C, 0x0004007C, 0x00000079, 0x00000080, 0x0000007F, 0x0004003D, 0x00000085, 0x00000088,
++    0x00000087, 0x0007005F, 0x0000008A, 0x0000008B, 0x00000088, 0x00000080, 0x00000040, 0x0000006E,
++    0x0005008E, 0x0000008A, 0x0000008D, 0x0000008B, 0x0000008C, 0x00050081, 0x0000008A, 0x00000090,
++    0x0000008D, 0x0000008F, 0x0004006D, 0x00000081, 0x00000091, 0x00000090, 0x0007005F, 0x0000008A,
++    0x00000095, 0x00000088, 0x00000080, 0x00000040, 0x00000036, 0x0005008E, 0x0000008A, 0x00000096,
++    0x00000095, 0x0000008C, 0x00050081, 0x0000008A, 0x00000097, 0x00000096, 0x0000008F, 0x0004006D,
++    0x00000081, 0x00000098, 0x00000097, 0x00050080, 0x00000081, 0x0000009C, 0x00000091, 0x00000098,
++    0x00050080, 0x00000081, 0x0000009E, 0x0000009C, 0x0000009D, 0x000500C2, 0x00000081, 0x000000A1,
++    0x0000009E, 0x0000012E, 0x00050051, 0x00000006, 0x000000A5, 0x000000A1, 0x00000002, 0x000500C4,
++    0x00000006, 0x000000A7, 0x000000A5, 0x000000A6, 0x00050051, 0x00000006, 0x000000A9, 0x000000A1,
++    0x00000001, 0x000500C4, 0x00000006, 0x000000AB, 0x000000A9, 0x000000AA, 0x000500C5, 0x00000006,
++    0x000000AC, 0x000000A7, 0x000000AB, 0x00050051, 0x00000006, 0x000000AE, 0x000000A1, 0x00000000,
++    0x000500C4, 0x00000006, 0x000000B0, 0x000000AE, 0x000000AF, 0x000500C5, 0x00000006, 0x000000B1,
++    0x000000AC, 0x000000B0, 0x00050051, 0x00000006, 0x000000B3, 0x000000A1, 0x00000003, 0x000500C5,
++    0x00000006, 0x000000B4, 0x000000B1, 0x000000B3, 0x00050041, 0x0000006F, 0x000000B6, 0x0000001B,
++    0x0000002D, 0x0004003D, 0x00000007, 0x000000B7, 0x000000B6, 0x00050080, 0x00000007, 0x000000B9,
++    0x000000B7, 0x0000006C, 0x00050051, 0x00000006, 0x000000E8, 0x000000B9, 0x00000000, 0x000500C2,
++    0x00000006, 0x000000E9, 0x000000E8, 0x00000013, 0x00050051, 0x00000006, 0x000000EB, 0x000000B9,
++    0x00000001, 0x000500C2, 0x00000006, 0x000000EC, 0x000000EB, 0x00000013, 0x00050041, 0x0000001D,
++    0x000000ED, 0x0000001B, 0x0000001C, 0x0004003D, 0x00000006, 0x000000EE, 0x000000ED, 0x00050084,
++    0x00000006, 0x000000EF, 0x000000EC, 0x000000EE, 0x00050080, 0x00000006, 0x000000F0, 0x000000E9,
++    0x000000EF, 0x000500C4, 0x00000006, 0x000000F1, 0x000000F0, 0x00000022, 0x000500C7, 0x00000006,
++    0x000000F4, 0x000000E8, 0x00000027, 0x000500C7, 0x00000006, 0x000000F7, 0x000000EB, 0x0000002B,
++    0x000500C4, 0x00000006, 0x000000F8, 0x000000F7, 0x0000002D, 0x00050080, 0x00000006, 0x000000F9,
++    0x000000F4, 0x000000F8, 0x000500C4, 0x00000006, 0x000000FA, 0x000000F9, 0x0000002D, 0x000500C7,
++    0x00000006, 0x000000FD, 0x000000FA, 0x00000034, 0x000500C4, 0x00000006, 0x000000FE, 0x000000FD,
++    0x00000036, 0x00050080, 0x00000006, 0x000000FF, 0x000000F1, 0x000000FE, 0x000500C7, 0x00000006,
++    0x00000101, 0x000000FA, 0x0000003A, 0x00050080, 0x00000006, 0x00000102, 0x000000FF, 0x00000101,
++    0x000500C7, 0x00000006, 0x00000105, 0x000000EB, 0x00000015, 0x000500C4, 0x00000006, 0x00000106,
++    0x00000105, 0x00000040, 0x00050080, 0x00000006, 0x00000107, 0x00000102, 0x00000106, 0x000500C7,
++    0x00000006, 0x00000109, 0x00000107, 0x00000044, 0x000500C4, 0x00000006, 0x0000010A, 0x00000109,
++    0x0000001C, 0x000500C7, 0x00000006, 0x0000010D, 0x000000EB, 0x00000049, 0x000500C4, 0x00000006,
++    0x0000010E, 0x0000010D, 0x0000004B, 0x00050080, 0x00000006, 0x0000010F, 0x0000010A, 0x0000010E,
++    0x000500C7, 0x00000006, 0x00000111, 0x00000107, 0x0000004F, 0x000500C4, 0x00000006, 0x00000112,
++    0x00000111, 0x0000002D, 0x00050080, 0x00000006, 0x00000113, 0x0000010F, 0x00000112, 0x000500C7,
++    0x00000006, 0x00000116, 0x000000EB, 0x00000055, 0x000500C2, 0x00000006, 0x00000117, 0x00000116,
++    0x0000002D, 0x000500C2, 0x00000006, 0x0000011A, 0x000000E8, 0x0000001C, 0x00050080, 0x00000006,
++    0x0000011B, 0x00000117, 0x0000011A, 0x000500C7, 0x00000006, 0x0000011C, 0x0000011B, 0x0000005C,
++    0x000500C4, 0x00000006, 0x0000011D, 0x0000011C, 0x0000005E, 0x00050080, 0x00000006, 0x0000011E,
++    0x00000113, 0x0000011D, 0x000500C7, 0x00000006, 0x00000120, 0x00000107, 0x00000062, 0x00050080,
++    0x00000006, 0x00000121, 0x0000011E, 0x00000120, 0x000500C2, 0x00000006, 0x000000BC, 0x00000121,
++    0x0000002D, 0x00060041, 0x000000C3, 0x000000C4, 0x000000C1, 0x0000006E, 0x000000BC, 0x0004003D,
++    0x00000006, 0x000000C5, 0x000000C4, 0x000500AB, 0x00000072, 0x000000C6, 0x000000B4, 0x000000C5,
++    0x000300F7, 0x000000C8, 0x00000000, 0x000400FA, 0x000000C6, 0x000000C7, 0x000000C8, 0x000200F8,
++    0x000000C7, 0x00050041, 0x0000001D, 0x000000CD, 0x0000001B, 0x00000040, 0x0004003D, 0x00000006,
++    0x000000CE, 0x000000CD, 0x00070041, 0x000000C3, 0x000000CF, 0x000000CC, 0x0000006E, 0x000000CE,
++    0x0000000F, 0x000700EA, 0x00000006, 0x000000D0, 0x000000CF, 0x00000015, 0x0000000F, 0x00000015,
++    0x000200F9, 0x000000C8, 0x000200F8, 0x000000C8, 0x0004003D, 0x00000006, 0x000000D3, 0x000000D2,
++    0x000500AA, 0x00000072, 0x000000D4, 0x000000D3, 0x0000000F, 0x000300F7, 0x000000D6, 0x00000000,
++    0x000400FA, 0x000000D4, 0x000000D5, 0x000000D6, 0x000200F8, 0x000000D5, 0x00050041, 0x0000001D,
++    0x000000D7, 0x0000001B, 0x00000040, 0x0004003D, 0x00000006, 0x000000D8, 0x000000D7, 0x00070041,
++    0x000000C3, 0x000000D9, 0x000000CC, 0x0000006E, 0x000000D8, 0x00000015, 0x000700EA, 0x00000006,
++    0x000000DA, 0x000000D9, 0x00000015, 0x0000000F, 0x00000015, 0x000200F9, 0x000000D6, 0x000200F8,
++    0x000000D6, 0x000200F9, 0x000000DC, 0x000200F8, 0x000000DC, 0x000100FD, 0x00010038,
++};

@@ -1,0 +1,381 @@
+diff --git a/include/rex/gpu/android_present_phase_trace.h b/include/rex/gpu/android_present_phase_trace.h
+index 8b827af..1f80752 100644
+--- a/include/rex/gpu/android_present_phase_trace.h
++++ b/include/rex/gpu/android_present_phase_trace.h
+@@ -38,10 +38,25 @@ enum class EffectiveAndroidPresentMode : u32 {
+   kGuestOutputThreadImmediately,
+ };
+ 
++enum class DrawEntryClass : u32 {
++  kRaster,
++  kEdramCopy,
++  kNotRasterized,
++  kNoRasterizationDone,
++  kZeroSurfacePitch,
++  kNoGeometry,
++  kFailure,
++  kCount,
++};
++
++constexpr u32 kAndroidTransferModeCount = 10;
++constexpr i32 kNoTransferModeAblation = -1;
++
+ struct AndroidPresentPhaseTraceConfig {
+   bool phase_trace = false;
+   DrawAblationMode draw_ablation = DrawAblationMode::kOff;
+   AndroidPresentMode present_mode = AndroidPresentMode::kInline;
++  i32 transfer_ablation_mode = kNoTransferModeAblation;
+ };
+ 
+ enum class Phase : u32 {
+@@ -74,6 +89,18 @@ bool IsAndroidPresentPhaseTraceEnabled();
+ /** Adds a phase duration and count to the current frame without logging. */
+ void RecordDuration(Phase phase, TraceClock::duration duration, u64 count = 1);
+ 
++/** Classifies one IssueDraw entry without changing its behavior. */
++void RecordDrawEntryClass(DrawEntryClass entry_class);
++
++/** Counts one final render-target ownership transfer draw. */
++void RecordTransferMode(u32 mode);
++
++/** Counts one transfer whose final draw was skipped by the diagnostic mode. */
++void RecordAblatedTransfer();
++
++/** Returns whether a selected transfer mode should skip its final draw. */
++bool IsTransferModeAblated(u32 mode);
++
+ /**
+  * Stores the actual presenter paint mode and logs one bounded line when it
+  * changes. This is called from the presenter state machine, not per draw.
+diff --git a/src/gpu/xenos/host/android_present_phase_trace.cpp b/src/gpu/xenos/host/android_present_phase_trace.cpp
+index 28a127b..2a79d4a 100644
+--- a/src/gpu/xenos/host/android_present_phase_trace.cpp
++++ b/src/gpu/xenos/host/android_present_phase_trace.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include <rex/gpu/android_present_phase_trace.h>
+@@ -25,16 +26,26 @@ namespace rex::gpu::diagnostics {
+ namespace {
+ 
+ constexpr size_t kPhaseCount = static_cast<size_t>(Phase::kCount);
++constexpr size_t kDrawEntryClassCount = static_cast<size_t>(DrawEntryClass::kCount);
+ 
+ struct FrameTrace {
+   std::array<std::atomic<u64>, kPhaseCount> durations_us{};
+   std::array<std::atomic<u64>, kPhaseCount> counts{};
++  std::array<std::atomic<u64>, kDrawEntryClassCount> draw_entry_classes{};
++  std::array<std::atomic<u64>, kAndroidTransferModeCount> transfer_modes{};
++  std::atomic<u64> ablated_transfers{0};
+ 
+   FrameTrace() {
+     for (size_t i = 0; i < kPhaseCount; ++i) {
+       durations_us[i].store(0, std::memory_order_relaxed);
+       counts[i].store(0, std::memory_order_relaxed);
+     }
++    for (size_t i = 0; i < kDrawEntryClassCount; ++i) {
++      draw_entry_classes[i].store(0, std::memory_order_relaxed);
++    }
++    for (size_t i = 0; i < kAndroidTransferModeCount; ++i) {
++      transfer_modes[i].store(0, std::memory_order_relaxed);
++    }
+   }
+ };
+ 
+@@ -79,6 +90,17 @@ AndroidPresentPhaseTraceConfig BuildConfig() {
+     config.present_mode = AndroidPresentMode::kGuestThread;
+   }
+ 
++  const char* transfer_ablation = GetProperty("debug.hleig.transfer_ablation_mode");
++  if (transfer_ablation[0]) {
++    char* transfer_ablation_end = nullptr;
++    const long transfer_ablation_mode = std::strtol(transfer_ablation, &transfer_ablation_end, 10);
++    if (transfer_ablation_end != transfer_ablation && *transfer_ablation_end == '\0' &&
++        transfer_ablation_mode >= 0 &&
++        transfer_ablation_mode < static_cast<long>(kAndroidTransferModeCount)) {
++      config.transfer_ablation_mode = static_cast<i32>(transfer_ablation_mode);
++    }
++  }
++
+   return config;
+ }
+ 
+@@ -154,6 +176,34 @@ void RecordDuration(Phase phase, TraceClock::duration duration, u64 count) {
+   g_frame_trace.counts[index].fetch_add(count, std::memory_order_relaxed);
+ }
+ 
++void RecordDrawEntryClass(DrawEntryClass entry_class) {
++  if (!IsAndroidPresentPhaseTraceEnabled() || entry_class >= DrawEntryClass::kCount) {
++    return;
++  }
++  g_frame_trace.draw_entry_classes[static_cast<size_t>(entry_class)].fetch_add(
++      1, std::memory_order_relaxed);
++}
++
++void RecordTransferMode(u32 mode) {
++  if (!IsAndroidPresentPhaseTraceEnabled() || mode >= kAndroidTransferModeCount) {
++    return;
++  }
++  g_frame_trace.transfer_modes[mode].fetch_add(1, std::memory_order_relaxed);
++}
++
++void RecordAblatedTransfer() {
++  if (!IsAndroidPresentPhaseTraceEnabled()) {
++    return;
++  }
++  g_frame_trace.ablated_transfers.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool IsTransferModeAblated(u32 mode) {
++  const AndroidPresentPhaseTraceConfig& config = GetAndroidPresentPhaseTraceConfig();
++  return config.transfer_ablation_mode >= 0 &&
++         static_cast<u32>(config.transfer_ablation_mode) == mode;
++}
++
+ ScopedPhase::ScopedPhase(Phase phase, u64 count)
+     : phase_(phase),
+       count_(count),
+@@ -199,10 +249,20 @@ void EndFrame() {
+ 
+   std::array<u64, kPhaseCount> durations_us;
+   std::array<u64, kPhaseCount> counts;
++  std::array<u64, kDrawEntryClassCount> draw_entry_classes;
++  std::array<u64, kAndroidTransferModeCount> transfer_modes;
+   for (size_t i = 0; i < kPhaseCount; ++i) {
+     durations_us[i] = ReadAndReset(g_frame_trace.durations_us[i]);
+     counts[i] = ReadAndReset(g_frame_trace.counts[i]);
+   }
++  for (size_t i = 0; i < kDrawEntryClassCount; ++i) {
++    draw_entry_classes[i] = ReadAndReset(g_frame_trace.draw_entry_classes[i]);
++  }
++  for (size_t i = 0; i < kAndroidTransferModeCount; ++i) {
++    transfer_modes[i] = ReadAndReset(g_frame_trace.transfer_modes[i]);
++  }
++  const u64 ablated_transfers =
++      ReadAndReset(g_frame_trace.ablated_transfers);
+ 
+   const auto get_duration = [&durations_us](Phase phase) {
+     return static_cast<unsigned long long>(durations_us[static_cast<size_t>(phase)]);
+@@ -210,22 +270,32 @@ void EndFrame() {
+   const auto get_count = [&counts](Phase phase) {
+     return static_cast<unsigned long long>(counts[static_cast<size_t>(phase)]);
+   };
++  const auto get_draw_entry_class = [&draw_entry_classes](DrawEntryClass entry_class) {
++    return static_cast<unsigned long long>(
++        draw_entry_classes[static_cast<size_t>(entry_class)]);
++  };
+ 
+   const EffectiveAndroidPresentMode effective_present_mode =
+       g_effective_present_mode.load(std::memory_order_relaxed);
+ 
+-  char line[1152];
++  char line[2048];
+   std::snprintf(
+       line, sizeof(line),
+       "event=frame frame=%llu requested_present_mode=%s effective_present_mode=%s "
+-      "draw_ablation=%s "
++      "draw_ablation=%s transfer_ablation_mode=%d "
+       "pm4_us=%llu pm4_calls=%llu "
+       "draw_parse_us=%llu draw_parse_skips=%llu "
+       "draw_entry_us=%llu draw_entries=%llu "
++      "draw_raster_entries=%llu draw_copy_entries=%llu "
++      "draw_not_raster_entries=%llu draw_no_raster_out_entries=%llu "
++      "draw_zero_pitch_entries=%llu draw_no_geometry_entries=%llu "
++      "draw_fail_entries=%llu "
+       "draw_early_us=%llu draw_early_skips=%llu "
+       "draw_late_us=%llu draw_late_skips=%llu "
+       "rt_update_us=%llu rt_updates=%llu "
+       "transfer_us=%llu transfer_calls=%llu "
++      "ablated_transfers=%llu "
++      "transfer_modes=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+       "resolve_us=%llu resolve_calls=%llu "
+       "submit_wait_us=%llu submit_wait_calls=%llu "
+       "submit_us=%llu submit_calls=%llu "
+@@ -238,13 +308,32 @@ void EndFrame() {
+       static_cast<unsigned long long>(g_frame_index.fetch_add(1, std::memory_order_relaxed)),
+       AndroidPresentModeName(config.present_mode),
+       EffectiveAndroidPresentModeName(effective_present_mode),
+-      DrawAblationModeName(config.draw_ablation), get_duration(Phase::kPm4), get_count(Phase::kPm4),
++      DrawAblationModeName(config.draw_ablation), config.transfer_ablation_mode,
++      get_duration(Phase::kPm4), get_count(Phase::kPm4),
+       get_duration(Phase::kDrawParse), get_count(Phase::kDrawParse),
+       get_duration(Phase::kDrawEntry), get_count(Phase::kDrawEntry),
++      get_draw_entry_class(DrawEntryClass::kRaster),
++      get_draw_entry_class(DrawEntryClass::kEdramCopy),
++      get_draw_entry_class(DrawEntryClass::kNotRasterized),
++      get_draw_entry_class(DrawEntryClass::kNoRasterizationDone),
++      get_draw_entry_class(DrawEntryClass::kZeroSurfacePitch),
++      get_draw_entry_class(DrawEntryClass::kNoGeometry),
++      get_draw_entry_class(DrawEntryClass::kFailure),
+       get_duration(Phase::kDrawEarly), get_count(Phase::kDrawEarly), get_duration(Phase::kDrawLate),
+       get_count(Phase::kDrawLate), get_duration(Phase::kRenderTargetUpdate),
+       get_count(Phase::kRenderTargetUpdate), get_duration(Phase::kTransfer),
+-      get_count(Phase::kTransfer), get_duration(Phase::kResolve), get_count(Phase::kResolve),
++      get_count(Phase::kTransfer), static_cast<unsigned long long>(ablated_transfers),
++      static_cast<unsigned long long>(transfer_modes[0]),
++      static_cast<unsigned long long>(transfer_modes[1]),
++      static_cast<unsigned long long>(transfer_modes[2]),
++      static_cast<unsigned long long>(transfer_modes[3]),
++      static_cast<unsigned long long>(transfer_modes[4]),
++      static_cast<unsigned long long>(transfer_modes[5]),
++      static_cast<unsigned long long>(transfer_modes[6]),
++      static_cast<unsigned long long>(transfer_modes[7]),
++      static_cast<unsigned long long>(transfer_modes[8]),
++      static_cast<unsigned long long>(transfer_modes[9]),
++      get_duration(Phase::kResolve), get_count(Phase::kResolve),
+       get_duration(Phase::kSubmitWait), get_count(Phase::kSubmitWait), get_duration(Phase::kSubmit),
+       get_count(Phase::kSubmit), get_duration(Phase::kSwapRefresh), get_count(Phase::kSwapRefresh),
+       get_duration(Phase::kGuestOutputSubmit), get_count(Phase::kGuestOutputSubmit),
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index d40496a..ca72acb 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3509,6 +3509,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   const xenos::RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
+   auto draw_fail = [&](const char* stage) {
++    diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kFailure);
+     auto vgt_draw_initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+     REXGPU_FAIL(
+         false,
+@@ -3525,6 +3526,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+ 
+   xenos::EDRAMMode edram_mode = regs.Get<xenos::reg::RB_MODECONTROL>().edram_mode;
+   if (edram_mode == xenos::EDRAMMode::kCopy) {
++    diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kEdramCopy);
+     return IssueCopy();
+   }
+ 
+@@ -3554,6 +3556,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   bool is_rasterization_done =
+       draw_state::IsRasterizationPotentiallyDone(regs, primitive_polygonal);
+   if (surface_pitch_is_zero && is_rasterization_done) {
++    diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kZeroSurfacePitch);
+     return true;
+   }
+   VulkanShader* pixel_shader = nullptr;
+@@ -3571,6 +3574,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+   } else {
+     // The pipeline cache requires the pixel shader disabled here.
+     if (!memexport_used_vertex) {
++      diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kNotRasterized);
+       return true;
+     }
+   }
+@@ -3581,6 +3585,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+     pixel_shader = nullptr;
+     memexport_used_pixel = false;
+     if (!memexport_used_vertex) {
++      diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kNoRasterizationDone);
+       return true;
+     }
+   }
+@@ -3620,6 +3625,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       return draw_fail("primitive_processing");
+     }
+     if (!primitive_processing_result.host_draw_vertex_count) {
++      diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kNoGeometry);
+       return true;
+     }
+     if (primitive_processing_result.host_primitive_type == xenos::PrimitiveType::kTriangleFan) {
+@@ -3635,6 +3641,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+         host_vertex_shader_type != Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
+         host_vertex_shader_type != Shader::HostVertexShaderType::kRectangleListAsTriangleStrip &&
+         !Shader::IsHostVertexShaderTypeDomain(host_vertex_shader_type)) {
++      diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kFailure);
+       REXGPU_FAIL(false, "Unsupported Vulkan host vertex shader type {}",
+                   static_cast<u32>(host_vertex_shader_type));
+     }
+@@ -3734,6 +3741,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+                                     normalized_color_mask, *vertex_shader)) {
+     return draw_fail("render_target_update");
+   }
++  diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kRaster);
+   render_target_cache_->LogDrawIdentity(vertex_shader->GetUcodeDataHash(),
+                                         pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
+                                         pixel_shader != nullptr, prim_type, index_count,
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 6df4f3c..256c6c1 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -4780,10 +4780,15 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+         auto host_depth_source_vulkan_rt =
+             static_cast<VulkanRenderTarget*>(it->transfer.host_depth_source);
+         TransferShaderKey transfer_shader_key = it->shader_key;
++        diagnostics::RecordTransferMode(static_cast<u32>(transfer_shader_key.mode));
+         if (dead_depth_transfer_mode_mask_ &
+             (UINT32_C(1) << static_cast<u32>(transfer_shader_key.mode))) {
+           continue;
+         }
++        if (diagnostics::IsTransferModeAblated(static_cast<u32>(transfer_shader_key.mode))) {
++          diagnostics::RecordAblatedTransfer();
++          continue;
++        }
+         const TransferModeInfo& transfer_mode_info =
+             kTransferModes[static_cast<size_t>(transfer_shader_key.mode)];
+         TransferPipelineLayoutIndex transfer_pipeline_layout_index =
+diff --git a/tools/check_android_present_phase_trace.ps1 b/tools/check_android_present_phase_trace.ps1
+index 1c1290f..839a453 100644
+--- a/tools/check_android_present_phase_trace.ps1
++++ b/tools/check_android_present_phase_trace.ps1
+@@ -23,6 +23,7 @@ $TraceHeader = Read-Required "include/rex/gpu/android_present_phase_trace.h"
+ $TraceSource = Read-Required "src/gpu/xenos/host/android_present_phase_trace.cpp"
+ $CommandProcessor = Read-Required "src/gpu/xenos/command_processor.cpp"
+ $VulkanCommandProcessor = Read-Required "src/gpu/xenos/vulkan/command_processor.cpp"
++$VulkanRenderTargetCache = Read-Required "src/gpu/xenos/vulkan/render_target_cache.cpp"
+ $Presenter = Read-Required "src/gpu/xenos/host/presenter.cpp"
+ $NotifySource = Read-Required "src/gpu/xenos/xenos_graphics_driver_base.cpp"
+ $VulkanPresenter = Read-Required "src/gpu/xenos/host/vulkan/vulkan_presenter.cpp"
+@@ -34,12 +35,16 @@ Assert-True ($TraceHeader -match "draw_ablation = DrawAblationMode::kOff;") `
+   "draw ablation defaults off"
+ Assert-True ($TraceHeader -match "present_mode = AndroidPresentMode::kInline;") `
+   "Android present defaults inline"
++Assert-True ($TraceHeader -match "transfer_ablation_mode = kNoTransferModeAblation;") `
++  "transfer ablation defaults off"
+ Assert-True ($TraceSource -match '"debug\.hleig\.phase_trace"') `
+   "phase trace property is cached by the trace config"
+ Assert-True ($TraceSource -match '"debug\.hleig\.draw_ablation"') `
+   "draw ablation property is cached by the trace config"
+ Assert-True ($TraceSource -match '"debug\.hleig\.android_present_mode"') `
+   "Android present mode property is cached by the trace config"
++Assert-True ($TraceSource -match '"debug\.hleig\.transfer_ablation_mode"') `
++  "transfer ablation property is cached by the trace config"
+ $HasAllAblationModes = ($TraceSource -match '"parse"') -and
+   ($TraceSource -match '"early"') -and ($TraceSource -match '"late"')
+ Assert-True $HasAllAblationModes "all draw ablation modes are parsed"
+@@ -64,6 +69,21 @@ $VkDrawIndex = $VulkanCommandProcessor.IndexOf("CmdVkDraw(", $LateIndex)
+ Assert-True ($LateIndex -ge 0 -and $LateIndex -lt $VkDrawIndex) `
+   "late ablation is before Vulkan draw encoding"
+ 
++Assert-True ($VulkanCommandProcessor -match "DrawEntryClass::kEdramCopy") `
++  "EDRAM copy entries are classified"
++Assert-True ($VulkanCommandProcessor -match "DrawEntryClass::kNotRasterized") `
++  "non-rasterized draw entries are classified"
++Assert-True ($VulkanCommandProcessor -match "DrawEntryClass::kZeroSurfacePitch") `
++  "zero-pitch draw entries are classified"
++Assert-True ($VulkanCommandProcessor -match "DrawEntryClass::kRaster") `
++  "draws reaching render-target update are classified as raster"
++Assert-True ($VulkanRenderTargetCache -match "RecordTransferMode") `
++  "ownership transfer modes are counted"
++Assert-True ($VulkanRenderTargetCache -match "IsTransferModeAblated") `
++  "selected ownership transfer modes can be ablated"
++Assert-True ($VulkanRenderTargetCache -match "RecordAblatedTransfer") `
++  "ablated ownership transfers are counted"
++
+ $UiModeIndex = $Presenter.IndexOf("AndroidPresentMode::kUiThread")
+ $PaintModeReturnIndex = $Presenter.IndexOf("return PaintMode::kUIThreadOnRequest;", $UiModeIndex)
+ Assert-True ($UiModeIndex -ge 0 -and $PaintModeReturnIndex -gt $UiModeIndex) `
+@@ -96,5 +116,9 @@ $OtherLogOccurrences = [regex]::Matches(
+ ).Count
+ Assert-True ($TraceLogOccurrences -eq 2) "phase logs are bounded to frame and paint-mode changes"
+ Assert-True ($OtherLogOccurrences -eq 0) "draw and command sources have no phase log statements"
++Assert-True ($TraceSource -match "draw_raster_entries=%llu draw_copy_entries=%llu") `
++  "phase lines expose draw entry classes"
++Assert-True ($TraceSource -match "transfer_modes=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu") `
++  "phase lines expose all transfer mode counts"
+ 
+ Write-Output "Android present phase trace static checks passed."

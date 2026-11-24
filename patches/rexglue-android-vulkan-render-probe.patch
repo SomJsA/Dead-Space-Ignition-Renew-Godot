@@ -1,0 +1,221 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 97d4eff..c415bc8 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -27,6 +27,7 @@
+ #include <glslang/Public/ShaderLang.h>
+ #include <glslang/build_info.h>
+ #include <rex/assert.h>
++#include <rex/platform.h>
+ #include <rex/platform/perf.h>
+ #include <rex/bit.h>
+ #include <rex/logging/log_category.h>
+@@ -50,6 +51,10 @@
+ #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
+ #include "gpu/xenos/host/vulkan/vulkan_objects.h"
+ 
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#endif
++
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
+ 
+ namespace rex::gpu::vulkan {
+@@ -2134,6 +2139,10 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                        u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
++#if REX_PLATFORM_ANDROID
++  static unsigned android_swap_index = 0;
++  const unsigned current_android_swap_index = android_swap_index++;
++#endif
+   vertex_buffers_in_sync_[0] = 0;
+   vertex_buffers_in_sync_[1] = 0;
+ 
+@@ -2177,6 +2186,17 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
+       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
+   if (swap_texture_view == VK_NULL_HANDLE) {
++#if REX_PLATFORM_ANDROID
++    if (current_android_swap_index < 12 || (current_android_swap_index % 120) == 0) {
++      __android_log_print(
++          ANDROID_LOG_INFO, "HLEIG-SWAP",
++          "swap #%u result=null frontbuffer=%08X packet=%ux%u src_scaled=%ux%u "
++          "src_unscaled=%ux%u format=%u",
++          current_android_swap_index, frontbuffer_ptr, frontbuffer_width, frontbuffer_height,
++          frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_width_unscaled,
++          frontbuffer_height_unscaled, static_cast<u32>(frontbuffer_format));
++    }
++#endif
+     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+     return;
+   }
+@@ -2263,11 +2283,24 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+       frontbuffer_height_unscaled, guest_output_width, guest_output_height,
+       static_cast<u32>(frontbuffer_format));
+ 
++#if REX_PLATFORM_ANDROID
++  if (current_android_swap_index < 12 || (current_android_swap_index % 120) == 0) {
++    __android_log_print(
++        ANDROID_LOG_INFO, "HLEIG-SWAP",
++        "swap #%u view=%p frontbuffer=%08X packet=%ux%u src_scaled=%ux%u "
++        "src_unscaled=%ux%u guest=%ux%u format=%u",
++        current_android_swap_index, static_cast<void*>(swap_texture_view), frontbuffer_ptr,
++        frontbuffer_width, frontbuffer_height, frontbuffer_width_scaled, frontbuffer_height_scaled,
++        frontbuffer_width_unscaled, frontbuffer_height_unscaled, guest_output_width,
++        guest_output_height, static_cast<u32>(frontbuffer_format));
++  }
++#endif
++
+   const VideoMode video_mode = title_info_.video_mode;
+   u32 display_width = std::max(static_cast<u32>(1), video_mode.width);
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+ 
+-  presenter->RefreshGuestOutput(
++  [[maybe_unused]] bool guest_output_refreshed = presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+        swap_post_effect,
+@@ -2752,6 +2785,15 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         return true;
+       });
+ 
++#if REX_PLATFORM_ANDROID
++  if (current_android_swap_index < 12 || (current_android_swap_index % 120) == 0) {
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-SWAP",
++                        "swap #%u refreshed=%d display=%ux%u",
++                        current_android_swap_index, guest_output_refreshed ? 1 : 0, display_width,
++                        display_height);
++  }
++#endif
++
+   // The frame ends even without presenting, otherwise per frame resources leak.
+   EndSubmission(true);
+ }
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 5645de1..fa8896a 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
+@@ -1033,14 +1096,30 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   GuestOutputProperties guest_output_properties;
+   GuestOutputPaintConfig guest_output_paint_config;
+   std::shared_ptr<GuestOutputImage> guest_output_image;
++  u32 guest_output_mailbox_index = UINT32_MAX;
+   {
+-    u32 guest_output_mailbox_index;
+     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
+         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
+     if (guest_output_mailbox_index != UINT32_MAX) {
+       REX_ASSERT(guest_output_images_[guest_output_mailbox_index].ever_successfully_refreshed);
+       guest_output_image = guest_output_images_[guest_output_mailbox_index].image;
+     }
++#if REX_PLATFORM_ANDROID
++    static u32 android_last_guest_output_mailbox = UINT32_MAX - 1;
++    if (android_paint_index < 20 ||
++        guest_output_mailbox_index != android_last_guest_output_mailbox ||
++        (android_paint_index % 120) == 0) {
++      __android_log_print(
++          ANDROID_LOG_INFO, "HLEIG-GUEST",
++          "paint #%u mailbox=%u image=%d properties=%ux%u aspect=%u:%u 8bpc=%d",
++          android_paint_index, guest_output_mailbox_index, guest_output_image ? 1 : 0,
++          guest_output_properties.frontbuffer_width, guest_output_properties.frontbuffer_height,
++          guest_output_properties.display_aspect_ratio_x,
++          guest_output_properties.display_aspect_ratio_y,
++          guest_output_properties.is_8bpc ? 1 : 0);
++      android_last_guest_output_mailbox = guest_output_mailbox_index;
++    }
++#endif
+     // Holding the reference makes leaving the consumer critical section safe.
+   }
+ 
+@@ -1051,6 +1130,21 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+         guest_output_properties, paint_context_.swapchain_extent.width,
+         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
+         max_framebuffer_extent.height, guest_output_paint_config);
++#if REX_PLATFORM_ANDROID
++    static bool android_last_guest_output_has_effect = false;
++    if (android_paint_index < 20 ||
++        guest_output_flow.has_effect != android_last_guest_output_has_effect ||
++        (android_paint_index % 120) == 0) {
++      __android_log_print(
++          ANDROID_LOG_INFO, "HLEIG-GUEST",
++          "paint #%u flow effect=%d output=%dx%d at %d,%d letterboxes=%zu",
++          android_paint_index, guest_output_flow.has_effect ? 1 : 0,
++          static_cast<int>(guest_output_flow.effect_output_size.first),
++          static_cast<int>(guest_output_flow.effect_output_size.second), guest_output_flow.output_x,
++          guest_output_flow.output_y, guest_output_flow.letterbox_clear_rectangle_count);
++      android_last_guest_output_has_effect = guest_output_flow.has_effect;
++    }
++#endif
+     if (guest_output_flow.has_effect) {
+       size_t guest_output_image_paint_ref_index = SIZE_MAX;
+       size_t guest_output_image_paint_ref_new_index = SIZE_MAX;
+@@ -1331,6 +1425,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       ui_fence_acquisition = ui_submission_tracker_.AcquireFenceToAdvanceSubmission();
+     }
+     VkResult submit_result;
++    const auto submit_start = std::chrono::steady_clock::now();
+     {
+       const VulkanDevice::Queue::Acquisition queue_acquisition =
+           vulkan_device_->AcquireQueue(vulkan_device_->GetQueueFamilyGraphicsCompute(), 0);
+@@ -1343,6 +1438,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+         }
+       }
+     }
++    const auto submit_end = std::chrono::steady_clock::now();
+     if (submit_result != VK_SUCCESS) {
+       REXUI_ERROR("VulkanPresenter: Failed to submit command buffers");
+       fence_acquisition.SubmissionFailedOrDiscarded();
+@@ -1355,6 +1451,18 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       // An acquired image stays acquired, so request a new swapchain, not kNotPresented.
+       return PaintResult::kNotPresentedConnectionOutdated;
+     }
++#if REX_PLATFORM_ANDROID
++    if (android_paint_index < 20 || (android_paint_index % 120) == 0) {
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",
++                          "submit #%u result=%d commands=%u us=%lld",
++                          android_paint_index, static_cast<int>(submit_result),
++                          command_buffer_count,
++                          static_cast<long long>(
++                              std::chrono::duration_cast<std::chrono::microseconds>(
++                                  submit_end - submit_start)
++                                  .count()));
++    }
++#endif
+   }
+ 
+   VkPresentInfoKHR present_info;
+@@ -1367,11 +1475,25 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   present_info.pImageIndices = &swapchain_image_index;
+   present_info.pResults = nullptr;
+   VkResult present_result;
++  const auto present_start = std::chrono::steady_clock::now();
+   {
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+     present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
+   }
++  const auto present_end = std::chrono::steady_clock::now();
++#if REX_PLATFORM_ANDROID
++  if (android_paint_index < 20 || (android_paint_index % 120) == 0) {
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",
++                        "present #%u result=%d image=%u us=%lld",
++                        android_paint_index, static_cast<int>(present_result),
++                        swapchain_image_index,
++                        static_cast<long long>(
++                            std::chrono::duration_cast<std::chrono::microseconds>(
++                                present_end - present_start)
++                                .count()));
++  }
++#endif
+   switch (present_result) {
+     case VK_SUCCESS:
+       return PaintResult::kPresented;

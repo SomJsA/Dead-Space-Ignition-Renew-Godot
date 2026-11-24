@@ -1,0 +1,54 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -21,6 +21,7 @@
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+@@ -76,6 +77,15 @@
+ namespace {
+ HostMovieOutputLease host_movie_output_lease;
+ thread_local u32 last_host_movie_output_token = 0;
++
++bool HostMovieGpuYieldEnabled() {
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX]{};
++    return __system_property_get("debug.hleig.host_movie_gpu_yield", value) == 1 &&
++           value[0] == '1';
++  }();
++  return enabled;
++}
+ }  // namespace
+ 
+ extern "C" __attribute__((visibility("default"))) int32_t rexgpu_host_movie_output_lease_v1(
+@@ -6904,6 +6914,27 @@
+     fences_free_.pop_back();
+ 
+     submission_open_ = false;
++#if REX_PLATFORM_ANDROID
++    // The movie owns the output. Finish the submitted game work and leave
++    // the shared GPU available to the compositor before issuing more work.
++    if (const u32 token = host_movie_output_lease.Read(); token && HostMovieGpuYieldEnabled()) {
++      const auto start = std::chrono::steady_clock::now();
++      CheckSubmissionFenceAndDeviceLoss(submission_current);
++      const auto retired = std::chrono::steady_clock::now();
++      if (submission_completed_ >= submission_current && host_movie_output_lease.Read() == token) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(32));
++        if (submission_current % 32 == 0) {
++          using Micros = std::chrono::microseconds;
++          __android_log_print(ANDROID_LOG_INFO, "HLEIG-MOVIE-OUTPUT",
++              "kind=gpu_breathing token=%u submission=%llu wait_us=%lld idle_us=%lld",
++              token, static_cast<unsigned long long>(submission_current),
++              static_cast<long long>(std::chrono::duration_cast<Micros>(retired - start).count()),
++              static_cast<long long>(std::chrono::duration_cast<Micros>(
++                  std::chrono::steady_clock::now() - retired).count()));
++        }
++      }
++    }
++#endif
+   }
+ 
+   if (is_closing_frame) {

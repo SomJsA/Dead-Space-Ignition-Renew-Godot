@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "ui_locales": [
+    "en",
+    "zh-CN"
+  ],
+  "default_language_tag": "system",
+  "guest_text": {
+    "language_preference": "guest_text_language_tag",
+    "language_preference_applied": false,
+    "localized_data_variants": ["zh-CN"],
+    "builder": "tools/xbox360_game_chinese.py",
+    "localized_data_marker": "hleig-zh-cn-v3"
+  },
+  "subtitles": {
+    "enabled_default": false,
+    "format": "srt",
+    "encoding": "utf-8",
+    "follow_system_locale": "captured_device_locale",
+    "search_root": "Android/data/com.hleig.xbox360/files/host_movies",
+    "patterns": [
+      "{movie}.{language_tag}.srt",
+      "{movie}.{parent_language_tag}.srt",
+      "{movie}.srt"
+    ]
+  },
+  "read_only_reference": {
+    "project": "C:/Users/somjs/Documents/ChatGPT/HLEIG",
+    "localization_corpus": "localization",
+    "tooling": "tools/ignition_l10n",
+    "promoted": false
+  }
+}

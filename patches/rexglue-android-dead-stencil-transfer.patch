@@ -1,0 +1,85 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 97d4eff..44175cb 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3618,6 +3618,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->RequestTextures(used_texture_mask);
+
++  render_target_cache_->SetPendingFullscreenDepthStencilWrite(
++      is_rasterization_done && !pixel_shader && normalized_color_mask == 0 &&
++      normalized_depth_control.z_write_enable && prim_type == xenos::PrimitiveType::kRectangleList &&
++      index_count == 3 &&
++      vertex_shader->GetUcodeDataHash() == UINT64_C(0x1E6883FCCDE1F688));
++
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 388026e..eea0c11 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1277,6 +1277,21 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
+                                      xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                                      u32 normalized_color_mask, const Shader& vertex_shader) {
++  const bool probe_stencil_write_possible =
++      normalized_depth_control.stencil_enable &&
++      (normalized_depth_control.stencilfail != xenos::StencilOp::kKeep ||
++       normalized_depth_control.stencilzpass != xenos::StencilOp::kKeep ||
++       normalized_depth_control.stencilzfail != xenos::StencilOp::kKeep ||
++       normalized_depth_control.stencilfail_bf != xenos::StencilOp::kKeep ||
++       normalized_depth_control.stencilzpass_bf != xenos::StencilOp::kKeep ||
++       normalized_depth_control.stencilzfail_bf != xenos::StencilOp::kKeep);
++  const bool pending_fullscreen_depth_stencil_write = pending_fullscreen_depth_stencil_write_;
++  dead_depth_transfer_mode_mask_ =
++      pending_fullscreen_depth_stencil_write && probe_stencil_write_possible
++          ? ((UINT32_C(1) << 4) | (UINT32_C(1) << 5))
++          : 0;
++  pending_fullscreen_depth_stencil_write_ = false;
++
+   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
+                                  normalized_color_mask, vertex_shader)) {
+     return false;
+@@ -4609,6 +4624,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+         auto host_depth_source_vulkan_rt =
+             static_cast<VulkanRenderTarget*>(it->transfer.host_depth_source);
+         TransferShaderKey transfer_shader_key = it->shader_key;
++        if (dead_depth_transfer_mode_mask_ &
++            (UINT32_C(1) << static_cast<u32>(transfer_shader_key.mode))) {
++          continue;
++        }
+         const TransferModeInfo& transfer_mode_info =
+             kTransferModes[static_cast<size_t>(transfer_shader_key.mode)];
+         TransferPipelineLayoutIndex transfer_pipeline_layout_index =
+@@ -4940,6 +4959,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+       command_buffer.CmdVkClearAttachments(1, &resolve_clear_attachment, 1, &resolve_clear_rect);
+     }
+   }
++  dead_depth_transfer_mode_mask_ = 0;
+ }
+
+ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+index 54a531a..161982b 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -116,6 +116,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+                                          u32* color_attachment_count_out,
+                                          VkRenderingAttachmentInfo* depth_attachment,
+                                          VkRenderingAttachmentInfo* stencil_attachment) const;
++  void SetPendingFullscreenDepthStencilWrite(bool enabled) {
++    pending_fullscreen_depth_stencil_write_ = enabled;
++  }
+
+   /**
+    * Reports whether R16G16_SNORM is used, which covers -1 to 1 rather than the needed -32 to 32.
+@@ -856,6 +859,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+
+   /** Temporary storage for PerformTransfersAndResolveClears. */
+   std::vector<TransferInvocation> current_transfer_invocations_;
++  u32 dead_depth_transfer_mode_mask_ = 0;
++  bool pending_fullscreen_depth_stencil_write_ = false;
+
+   /** Temporary storage for DumpRenderTargets. */
+   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;

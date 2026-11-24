@@ -1,0 +1,424 @@
+--- a/src/gpu/xenos/draw_extent_estimator.cpp
++++ b/src/gpu/xenos/draw_extent_estimator.cpp
+@@ -10,8 +10,10 @@
+  */
+ 
+ #include <algorithm>
++#include <array>
+ #include <bit>
+ #include <cfloat>
++#include <cmath>
+ #include <cstdint>
+ 
+ #include <rex/bit.h>
+@@ -211,6 +213,182 @@
+           ((rb_surface_info.msaa_samples == xenos::MSAASamples::k1X) ? 127 : 255)) >>
+          8;
+ }
++
++#if REX_PLATFORM_ANDROID
++namespace {
++
++// The five audited shaders each export oPos = x*c0 + y*c1 + z*c2 + c3
++// from the first three float32 components of their only vertex binding.
++u32 GetBoardPositionStride(u64 shader_hash) {
++  switch (shader_hash) {
++    case 0x090437658DDE7F91ull:
++    case 0x9A67C55A42E9936Dull:
++      return 5;
++    case 0x0098C512876ECECDull:
++    case 0x8C330D0E5A1A4E7Dull:
++      return 6;
++    case 0x5A0221CF9CEC23AFull:
++      return 7;
++    default:
++      return 0;
++  }
++}
++
++f32 BoardPositionComponent(f32 x, f32 y, f32 z, const std::array<f32, 4>& c) {
++  const auto mul = [](f32 a, f32 b) { return a != 0.0f && b != 0.0f ? a * b : 0.0f; };
++  return mul(x, c[0]) + (mul(y, c[1]) + (mul(z, c[2]) + c[3]));
++}
++
++}  // namespace
++
++std::optional<DrawExtentEstimator::VertexYSpan> DrawExtentEstimator::EstimateTriangleVertexYSpan(
++    const Shader& vertex_shader, bool affine_position, const char** failure_reason) {
++  const auto fail = [&](const char* reason) -> std::optional<VertexYSpan> {
++    if (failure_reason) {
++      *failure_reason = reason;
++    }
++    if (!affine_position) {
++      shader_interpreter_.SetExportSink(nullptr);
++    }
++    return std::nullopt;
++  };
++  const auto& regs = register_file_;
++  const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
++  const auto mode = regs.Get<xenos::reg::PA_SU_SC_MODE_CNTL>();
++  if (initiator.prim_type != xenos::PrimitiveType::kTriangleList ||
++      initiator.source_select != xenos::SourceSelect::kDMA ||
++      regs.Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>().path_select ==
++          xenos::VGTOutputPath::kTessellationEnable ||
++      mode.multi_prim_ib_ena || !initiator.num_indices || initiator.num_indices > 16384 ||
++      !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
++    return fail("draw_mode");
++  }
++
++  const auto dma = regs.Get<xenos::reg::VGT_DMA_SIZE>();
++  if (dma.num_words < initiator.num_indices) {
++    return fail("index_count");
++  }
++  const bool index_16 = initiator.index_size == xenos::IndexFormat::kInt16;
++  const u32 index_size = index_16 ? sizeof(u16) : sizeof(u32);
++  const u32 index_base =
++      regs[std::to_underlying(xenos::Register::VGT_DMA_BASE)] & ~(index_size - 1);
++  const auto* indices =
++      GetPhysicalForRead(physical_memory_, index_base, initiator.num_indices * index_size);
++  if (!indices) {
++    return fail("index_memory");
++  }
++  auto endian = dma.swap_mode;
++  if (index_16) {
++    if (endian == xenos::Endian::k8in32) {
++      endian = xenos::Endian::k8in16;
++    } else if (endian == xenos::Endian::k16in32) {
++      endian = xenos::Endian::kNone;
++    }
++  }
++  const u32 vertex_offset = regs.Get<xenos::reg::VGT_INDX_OFFSET>().indx_offset;
++  const u32 vertex_min = regs.Get<xenos::reg::VGT_MIN_VTX_INDX>().min_indx;
++  const u32 vertex_max = regs.Get<xenos::reg::VGT_MAX_VTX_INDX>().max_indx;
++  if (vertex_min > vertex_max) {
++    return fail("index_bounds");
++  }
++
++  const u32 stride = affine_position ? GetBoardPositionStride(vertex_shader.GetUcodeDataHash()) : 0;
++  xenos::VertexFetch fetch{};
++  const u32* vertex_words = nullptr;
++  std::array<f32, 4> transform_y{}, transform_w{};
++  if (affine_position) {
++    if (!stride) {
++      return fail("shader");
++    }
++    const auto& bindings = vertex_shader.GetVertexBindings();
++    if (bindings.size() != 1 || bindings.front().stride_words != stride) {
++      return fail("shader_binding");
++    }
++    // The disassembler prints VF registers in reverse index order.
++    fetch = regs.GetVertexFetch(bindings.front().fetch_constant);
++    if (fetch.type != xenos::FetchConstantType::kVertex &&
++        !(fetch.type == xenos::FetchConstantType::kInvalidVertex &&
++          settings_.allow_invalid_fetch_constants.Get())) {
++      return fail("vertex_type");
++    }
++    if (fetch.size < 3 || fetch.size > (kPhysicalAddressMask + 1) / sizeof(u32)) {
++      return fail("vertex_size");
++    }
++    vertex_words = GetPhysicalForRead<u32>(physical_memory_, fetch.address << 2, fetch.size << 2);
++    const auto constants = regs.Get<xenos::reg::SQ_VS_CONST>();
++    if (!vertex_words) {
++      return fail("vertex_memory");
++    }
++    // Match the interpreter's constant-bank behavior for unbound components.
++    for (u32 i = 0; i < 4 && i <= constants.size && constants.base + i < 512; ++i) {
++      const u32 word = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) +
++                       (constants.base + i) * 4;
++      transform_y[i] = std::bit_cast<f32>(regs[word + 1]);
++      transform_w[i] = std::bit_cast<f32>(regs[word + 3]);
++      if (!std::isfinite(transform_y[i]) || !std::isfinite(transform_w[i])) {
++        return fail("vertex_constants");
++      }
++    }
++  }
++
++  const auto transform = regs.Get<xenos::reg::PA_CL_VTE_CNTL>();
++  std::array<u32, 1024> visited;
++  visited.fill(UINT32_MAX);
++  VertexYSpan result{FLT_MAX, -FLT_MAX, 0};
++  PositionYExportSink position;
++  if (!affine_position) {
++    shader_interpreter_.SetShader(vertex_shader);
++    shader_interpreter_.SetExportSink(&position);
++  }
++  for (u32 i = 0; i < initiator.num_indices; ++i) {
++    const u32 index = index_16 ? xenos::GPUSwap(reinterpret_cast<const u16*>(indices)[i], endian)
++                               : xenos::GPUSwap(reinterpret_cast<const u32*>(indices)[i], endian);
++    const u32 vertex =
++        std::clamp((index + vertex_offset) & 0xFFFFFF, vertex_min, vertex_max);
++    auto& slot = visited[vertex % visited.size()];
++    if (slot == vertex) {
++      continue;
++    }
++    slot = vertex;
++    std::optional<f32> output_y;
++    std::optional<f32> output_w;
++    if (affine_position) {
++      const u32 at = vertex * stride;
++      if (at > fetch.size - 3) {
++        return fail("vertex_bounds");
++      }
++      const f32 x = std::bit_cast<f32>(xenos::GPUSwap(vertex_words[at], fetch.endian));
++      const f32 y = std::bit_cast<f32>(xenos::GPUSwap(vertex_words[at + 1], fetch.endian));
++      const f32 z = std::bit_cast<f32>(xenos::GPUSwap(vertex_words[at + 2], fetch.endian));
++      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
++        return fail("vertex_data");
++      }
++      output_y = BoardPositionComponent(x, y, z, transform_y);
++      output_w = BoardPositionComponent(x, y, z, transform_w);
++    } else {
++      position.Reset();
++      shader_interpreter_.GetTempRegisters()[0] = static_cast<f32>(vertex);
++      shader_interpreter_.Execute();
++      output_y = position.GetPositionY();
++      output_w = position.GetPositionW();
++    }
++    if (!output_y || !output_w || !std::isfinite(*output_w) || *output_w <= 0.0f ||
++        position.GetVertexKill().value_or(0) != 0) {
++      return fail("clip_export");
++    }
++    const f32 w = transform.vtx_w0_fmt ? *output_w : 1.0f / *output_w;
++    const f32 y = transform.vtx_xy_fmt ? *output_y : *output_y / w;
++    if (!std::isfinite(y) || w < 0.01f || w > 65536.0f || std::abs(y) > 16.0f) {
++      return fail("clip_divide");
++    }
++    result.minimum = std::min(result.minimum, y);
++    result.maximum = std::max(result.maximum, y);
++    ++result.vertices;
++  }
++  shader_interpreter_.SetExportSink(nullptr);
++  return result;
++}
++#endif
+ 
+ u32 DrawExtentEstimator::EstimateMaxY(bool try_to_estimate_vertex_max_y,
+                                       const Shader& vertex_shader) {
+--- a/src/gpu/xenos/draw_extent_estimator.h
++++ b/src/gpu/xenos/draw_extent_estimator.h
+@@ -48,6 +48,20 @@
+    */
+   u32 EstimateMaxY(bool try_to_estimate_vertex_max_y, const Shader& vertex_shader);
+ 
++#if REX_PLATFORM_ANDROID
++  struct VertexYSpan {
++    f32 minimum;
++    f32 maximum;
++    u32 vertices;
++  };
++
++  // Interprets indexed triangles and projects Y into guest normalized
++  // coordinates. This is a diagnostic estimate, not a rasterization proof.
++  std::optional<VertexYSpan> EstimateTriangleVertexYSpan(const Shader& vertex_shader,
++                                                       bool affine_position = false,
++                                                       const char** failure_reason = nullptr);
++#endif
++
+  private:
+   class PositionYExportSink : public ShaderInterpreter::ExportSink {
+    public:
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -433,6 +433,15 @@
+     return last_update_transfers_;
+   }
+ 
++#if REX_PLATFORM_ANDROID
++  std::optional<DrawExtentEstimator::VertexYSpan> EstimateTriangleVertexYSpan(
++      const Shader& vertex_shader, bool affine_position = false,
++      const char** failure_reason = nullptr) {
++    return draw_extent_estimator_.EstimateTriangleVertexYSpan(
++        vertex_shader, affine_position, failure_reason);
++  }
++#endif
++
+   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
+       u32 pitch_tiles, bool msaa_2x_supported) const {
+     HostDepthStoreRenderTargetConstant constant;
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3753,9 +3753,9 @@
+     return draw_fail("render_target_update");
+   }
+   diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kRaster);
+-  render_target_cache_->LogDrawIdentity(*vertex_shader, pixel_shader, prim_type, index_count,
+-                                        normalized_color_mask, normalized_depth_control,
+-                                        used_texture_mask, physical_memory_);
++  [[maybe_unused]] const u32 observed_draw = render_target_cache_->LogDrawIdentity(
++      *vertex_shader, pixel_shader, prim_type, index_count, normalized_color_mask,
++      normalized_depth_control, used_texture_mask, physical_memory_);
+ 
+   rex::gpu::XenosGuestDrawLeaseDrawKey guest_draw_lease_key;
+   guest_draw_lease_key.field_mask =
+@@ -3890,6 +3890,12 @@
+       normalized_depth_control,
+       host_render_targets_used && render_target_cache_->IsDepthFloat24ConvertedInPixelShader(),
+       host_render_targets_used, pixel_shader && pixel_shader->IsDepthWritten(), viewport_info);
++
++#if REX_PLATFORM_ANDROID
++  if (observed_draw & rex::gpu::kXenosGuestDrawShadowCandidate) {
++    render_target_cache_->ProbeBoardScissorCoverage(*vertex_shader, viewport_info);
++  }
++#endif
+ 
+   UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
+ 
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -1646,7 +1647,7 @@
+   return true;
+ }
+ 
+-void VulkanRenderTargetCache::LogDrawIdentity(
++u32 VulkanRenderTargetCache::LogDrawIdentity(
+     const Shader& vertex_shader, const Shader* pixel_shader,
+     xenos::PrimitiveType primitive_type, u32 index_count, u32 normalized_color_mask,
+     xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+@@ -1656,7 +1657,7 @@
+   const DrawIdentityProbeMode probe_mode = GetDrawIdentityProbeMode(frame);
+   const auto* observer = GetXenosGuestDrawShadowObserver();
+   if (!observer && probe_mode == DrawIdentityProbeMode::kOff) {
+-    return;
++    return 0;
+   }
+   const u64 vertex_shader_hash = vertex_shader.GetUcodeDataHash();
+   const u64 pixel_shader_hash = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
+@@ -1696,7 +1697,7 @@
+     shadow_result = observer->observe_draw(&sample);
+   }
+   if (probe_mode == DrawIdentityProbeMode::kOff) {
+-    return;
++    return 0;
+   }
+   using DrawIdentityTuple =
+       std::tuple<u64, u64, u32, u32, u32>;
+@@ -1705,7 +1706,7 @@
+   if (probe_mode == DrawIdentityProbeMode::kUnique) {
+     std::lock_guard lock(seen_identity_mutex);
+     if (seen_identities.size() >= 512) {
+-      return;
++      return 0;
+     }
+     if (!seen_identities
+              .emplace(
+@@ -1715,7 +1716,7 @@
+                  index_count,
+                  normalized_color_mask)
+              .second) {
+-      return;
++      return 0;
+     }
+   }
+ 
+@@ -1778,6 +1779,7 @@
+     message += std::format(" hwc_shadow={}", shadow_result);
+   }
+   DrawIdentityProbeLog(frame, "draw", message);
++  return probe_mode == DrawIdentityProbeMode::kPacketOrigin ? shadow_result : 0;
+ #else
+   (void)vertex_shader;
+   (void)pixel_shader;
+@@ -1787,8 +1789,76 @@
+   (void)normalized_depth_control;
+   (void)used_texture_mask;
+   (void)memory;
++  return 0;
+ #endif
+ }
++
++#if REX_PLATFORM_ANDROID
++void VulkanRenderTargetCache::ProbeBoardScissorCoverage(
++    const Shader& vertex_shader, const draw_state::HostViewport& viewport) {
++  char property[PROP_VALUE_MAX] = {};
++  if (__system_property_get("debug.hleig.hwc_clip_probe", property) == 0 ||
++      (property[0] != '1' && property[0] != '2')) {
++    return;
++  }
++  draw_state::Scissor scissor;
++  draw_state::GetScissor(GetRegisterFile(), scissor);
++  const u32 top = scissor.offset[1] * GetDrawResolutionScaleY();
++  const u32 bottom = (scissor.offset[1] + scissor.extent[1]) * GetDrawResolutionScaleY();
++  const auto started = std::chrono::steady_clock::now();
++  const auto span = EstimateTriangleVertexYSpan(vertex_shader);
++  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
++      std::chrono::steady_clock::now() - started).count();
++  const auto project = [&](f32 guest_y) {
++    const f32 ndc_y = guest_y * viewport.ndc_scale[1] + viewport.ndc_offset[1];
++    return f32(viewport.xy_offset[1]) + f32(viewport.xy_extent[1]) * (0.5f * ndc_y + 0.5f);
++  };
++  const auto classify = [&](f32 minimum, f32 maximum) {
++    constexpr f32 kMarginPixels = 2.0f;
++    return maximum + kMarginPixels < f32(top) ? "above" :
++           minimum - kMarginPixels > f32(bottom) ? "below" : "overlap";
++  };
++  const bool valid_viewport = viewport.xy_extent[0] && viewport.xy_extent[1] && top < bottom;
++  const char* coverage = "unavailable";
++  f32 ymin = 0.0f, ymax = 0.0f;
++  if (span && valid_viewport) {
++    const f32 y0 = project(span->minimum);
++    const f32 y1 = project(span->maximum);
++    ymin = std::min(y0, y1);
++    ymax = std::max(y0, y1);
++    coverage = classify(ymin, ymax);
++  }
++  long long affine_us = 0;
++  const char* affine_coverage = "unavailable";
++  const char* affine_failure = "none";
++  f32 affine_delta = 0.0f;
++  if (property[0] == '2' && valid_viewport) {
++    const auto affine_started = std::chrono::steady_clock::now();
++    const auto affine = EstimateTriangleVertexYSpan(vertex_shader, true, &affine_failure);
++    affine_us = std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now() - affine_started).count();
++    if (affine) {
++      const f32 y0 = project(affine->minimum);
++      const f32 y1 = project(affine->maximum);
++      affine_coverage = classify(std::min(y0, y1), std::max(y0, y1));
++      if (span) {
++        affine_delta = std::max(std::abs(ymin - std::min(y0, y1)),
++                                std::abs(ymax - std::max(y0, y1)));
++      }
++    }
++  }
++  const auto& origin = command_processor_.GetDrawPacketOrigin();
++  __android_log_print(
++      ANDROID_LOG_INFO, "HLEIG-DRAWID",
++      "kind=clip pm4_addr=%08X pm4_parent=%08X result=%s y_min=%.3f y_max=%.3f top=%u bottom=%u "
++      "vertices=%u estimate_us=%lld affine=%s affine_reason=%s affine_us=%lld delta_px=%.6f frame=%llu",
++      origin.physical_address, origin.parent_packet, coverage, static_cast<double>(ymin),
++      static_cast<double>(ymax), top, bottom, span ? span->vertices : 0,
++      static_cast<long long>(us), affine_coverage, affine_failure, affine_us,
++      static_cast<double>(affine_delta),
++      static_cast<unsigned long long>(command_processor_.GetCurrentFrame()));
++}
++#endif
+ 
+ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
+     VkRenderingAttachmentInfo* color_attachments, u32* color_attachment_count_out,
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -117,11 +117,15 @@
+     }
+     return last_update_framebuffer_attachments_[index]->GetKey().key;
+   }
+-  void LogDrawIdentity(const Shader& vertex_shader, const Shader* pixel_shader,
++  u32 LogDrawIdentity(const Shader& vertex_shader, const Shader* pixel_shader,
+                        xenos::PrimitiveType primitive_type, u32 index_count,
+                        u32 normalized_color_mask,
+                        xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                        u32 used_texture_mask, IPhysicalMemory& memory) const;
++#if REX_PLATFORM_ANDROID
++  void ProbeBoardScissorCoverage(const Shader& vertex_shader,
++                                 const draw_state::HostViewport& viewport);
++#endif
+   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
+   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
+   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,

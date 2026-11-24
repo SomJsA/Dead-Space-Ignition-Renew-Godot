@@ -1,0 +1,139 @@
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@
+   u32 used_texture_mask =
+       vertex_shader->GetUsedTextureMaskAfterTranslation() |
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->RequestTextures(used_texture_mask);
++  texture_cache_->LogDrawTextureBindings(
++      vertex_shader->GetUcodeDataHash(), pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
++      used_texture_mask, primitive_type, index_count,
++      primitive_processing_result.host_draw_vertex_count);
+ 
+   // Bind the pipeline after everything that may bind other pipelines.
+   if (current_guest_pipeline_ != pipeline_handle) {
+diff --git a/src/gpu/xenos/d3d12/texture_cache.h b/src/gpu/xenos/d3d12/texture_cache.h
+--- a/src/gpu/xenos/d3d12/texture_cache.h
++++ b/src/gpu/xenos/d3d12/texture_cache.h
+@@
+   void RequestTextures(u32 used_texture_mask) override;
+ 
++  /**
++   * Writes unique draw texture bindings to the runtime capture directory when
++   * HLEIG_TEXTURE_BINDINGS=1.
++   */
++  void LogDrawTextureBindings(u64 vertex_shader_hash, u64 pixel_shader_hash,
++                              u32 used_texture_mask, xenos::PrimitiveType primitive_type,
++                              u32 index_count, u32 host_vertex_count);
++
+   /**
+    * Reports whether stored texture SRV keys match the current bindings and host shader binding
+    * layout.
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@
++#include <atomic>
++#include <cstdlib>
+ #include <filesystem>
+ #include <format>
+ #include <fstream>
+ #include <memory>
++#include <mutex>
++#include <set>
++#include <string>
+ #include <utility>
+ #include <vector>
+@@
++void D3D12TextureCache::LogDrawTextureBindings(u64 vertex_shader_hash, u64 pixel_shader_hash,
++                                               u32 used_texture_mask,
++                                               xenos::PrimitiveType primitive_type,
++                                               u32 index_count, u32 host_vertex_count) {
++  bool enabled = false;
++#if defined(_WIN32)
++  char* enabled_value = nullptr;
++  size_t enabled_value_size = 0;
++  _dupenv_s(&enabled_value, &enabled_value_size, "HLEIG_TEXTURE_BINDINGS");
++  enabled = enabled_value != nullptr && std::strcmp(enabled_value, "1") == 0;
++  std::free(enabled_value);
++#else
++  const char* enabled_value = std::getenv("HLEIG_TEXTURE_BINDINGS");
++  enabled = enabled_value != nullptr && std::strcmp(enabled_value, "1") == 0;
++#endif
++  if (!enabled) {
++    return;
++  }
++
++  std::string bindings;
++  u32 bindings_remaining = used_texture_mask;
++  u32 binding_index;
++  while (rex::bit_scan_forward(bindings_remaining, &binding_index)) {
++    bindings_remaining &= ~(UINT32_C(1) << binding_index);
++    const TextureBinding* binding = GetValidTextureBinding(binding_index);
++    if (binding == nullptr) {
++      bindings += std::format("{}:invalid;", binding_index);
++      continue;
++    }
++    const xenos::GuestTextureLayout& layout = binding->key.GetGuestLayout();
++    bindings += std::format(
++        "{}:{:08X}:{}x{}:fmt{:02X}:p{}:e{}:t{}:pm{}:mm{}:d{}:a{}:"
++        "b{}x{}x{}:bb{}:mb{}:s{:08X}:sg{:02X};",
++        binding_index, binding->key.base_page << 12, binding->key.GetWidth(),
++        binding->key.GetHeight(), static_cast<u32>(binding->key.format), binding->key.pitch << 5,
++        static_cast<u32>(binding->key.endianness), binding->key.tiled,
++        binding->key.packed_mips, binding->key.mip_max_level,
++        static_cast<u32>(binding->key.dimension), binding->key.GetDepthOrArraySize(),
++        layout.base.x_extent_blocks, layout.base.y_extent_blocks, layout.base.z_extent,
++        layout.base.level_data_extent_bytes, layout.mips_total_extent_bytes, binding->host_swizzle,
++        binding->swizzled_signs);
++  }
++
++  std::string line = std::format(
++      "vs={:016X} ps={:016X} mask={:08X} prim={} indices={} host_vertices={} bindings={}\n",
++      vertex_shader_hash, pixel_shader_hash, used_texture_mask,
++      static_cast<u32>(primitive_type), index_count, host_vertex_count, bindings);
++  const std::filesystem::path capture_dir = "xenos_texture_dumps";
++  static std::atomic<u64> draw_sequence{0};
++  static std::atomic<bool> capture_all_active{false};
++  const u64 sequence = ++draw_sequence;
++  if ((sequence & 15) == 0 || !capture_all_active.load(std::memory_order_relaxed)) {
++    std::error_code marker_error;
++    capture_all_active.store(
++        std::filesystem::exists(capture_dir / "capture_all_draws", marker_error),
++        std::memory_order_relaxed);
++  }
++
++  static std::mutex seen_mutex;
++  static std::set<std::string> seen_lines;
++  {
++    std::lock_guard lock(seen_mutex);
++    if (seen_lines.insert(line).second) {
++      std::error_code create_error;
++      std::filesystem::create_directories(capture_dir, create_error);
++      if (!create_error) {
++        const std::filesystem::path log_path = capture_dir / "draw_bindings.log";
++        std::ofstream log_file(log_path, std::ios::app);
++        if (log_file && log_file.tellp() == 0) {
++          log_file << "vs ps mask prim indices host_vertices bindings"
++                      " (index:guest:size:format:pitch:endian:tiled:packed:mip_max:dimension:"
++                      "array:base_blocks:base_bytes:mips_bytes:swizzle:signs)\n";
++        }
++        log_file << line;
++      }
++    }
++  }
++
++  if (capture_all_active.load(std::memory_order_relaxed)) {
++    const std::filesystem::path all_log_path = capture_dir / "draw_bindings_all.log";
++    std::ofstream all_log_file(all_log_path, std::ios::app);
++    if (all_log_file && all_log_file.tellp() == 0) {
++      all_log_file << "sequence vs ps mask prim indices host_vertices bindings"
++                      " (index:guest:size:format:pitch:endian:tiled:packed:mip_max:dimension:"
++                      "array:base_blocks:base_bytes:mips_bytes:swizzle:signs)\n";
++    }
++    all_log_file << "sequence=" << sequence << ' ' << line;
++  }
++}
++
+ bool D3D12TextureCache::IsActiveTextureSRVKeysUpToDate(

@@ -1,0 +1,164 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3767,7 +3767,7 @@
+   diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kRaster);
+   [[maybe_unused]] const u32 observed_draw = render_target_cache_->LogDrawIdentity(
+       *vertex_shader, pixel_shader, prim_type, index_count, normalized_color_mask,
+-      normalized_depth_control, used_texture_mask, physical_memory_);
++      normalized_depth_control, used_texture_mask, physical_memory_, *texture_cache_);
+ 
+   rex::gpu::XenosGuestDrawLeaseDrawKey guest_draw_lease_key;
+   guest_draw_lease_key.field_mask =
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -61,7 +61,7 @@
+ namespace {
+ 
+ enum class DrawIdentityProbeMode {
+-  kOff, kUnique, kFrameCapture, kBoardDependencies, kPacketOrigin
++  kOff, kUnique, kFrameCapture, kBoardDependencies, kPacketOrigin, kResolveCoverage
+ };
+ 
+ DrawIdentityProbeMode GetDrawIdentityProbeMode(u64 frame) {
+@@ -73,7 +73,7 @@
+   static thread_local u64 arm_frame = 0;
+   static thread_local u64 last_frame = 0;
+   static thread_local u32 rows = 0;
+-  if (enabled[0] != '2' && enabled[0] != '3' && enabled[0] != '4') {
++  if (enabled[0] != '2' && enabled[0] != '3' && enabled[0] != '4' && enabled[0] != '5') {
+     arm_frame = 0;
+     return enabled[0] == '1' ? DrawIdentityProbeMode::kUnique : DrawIdentityProbeMode::kOff;
+   }
+@@ -92,6 +92,9 @@
+     ++rows;
+     if (enabled[0] == '4') {
+       return DrawIdentityProbeMode::kPacketOrigin;
++    }
++    if (enabled[0] == '5') {
++      return DrawIdentityProbeMode::kResolveCoverage;
+     }
+     return enabled[0] == '3' ? DrawIdentityProbeMode::kBoardDependencies
+                              : DrawIdentityProbeMode::kFrameCapture;
+@@ -1267,6 +1270,7 @@
+   const VkDevice device = vulkan_device->GetDevice();
+   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+ 
++  DrawIdentityProbeMode copy_probe_mode = DrawIdentityProbeMode::kOff;
+   bool copied = false;
+   if (resolve_info.copy_dest_extent_length) {
+     draw_state::ResolveCopyShaderConstants copy_shader_constants;
+@@ -1295,7 +1299,8 @@
+     }
+ #endif
+     const u64 frame = command_processor_.GetCurrentFrame();
+-    if (GetDrawIdentityProbeMode(frame) != DrawIdentityProbeMode::kOff) {
++    copy_probe_mode = GetDrawIdentityProbeMode(frame);
++    if (copy_probe_mode != DrawIdentityProbeMode::kOff) {
+       u32 base_tiles;
+       u32 row_length_tiles;
+       u32 rows;
+@@ -1504,6 +1509,12 @@
+     cleared = true;
+   }
+ 
++  if (copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage && written_length_out) {
++    DrawIdentityProbeLog(
++        command_processor_.GetCurrentFrame(), "resolve_write",
++        std::format("extent={:08X}/{:08X} copied={} cleared={}", written_address_out,
++                    written_length_out, copied, cleared));
++  }
+   return copied && cleared;
+ }
+ 
+@@ -1691,7 +1702,7 @@
+     const Shader& vertex_shader, const Shader* pixel_shader,
+     xenos::PrimitiveType primitive_type, u32 index_count, u32 normalized_color_mask,
+     xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+-    u32 used_texture_mask, IPhysicalMemory& memory) const {
++    u32 used_texture_mask, IPhysicalMemory& memory, const VulkanTextureCache& texture_cache) const {
+ #if REX_PLATFORM_ANDROID
+   const u64 frame = command_processor_.GetCurrentFrame();
+   const DrawIdentityProbeMode probe_mode = GetDrawIdentityProbeMode(frame);
+@@ -1807,7 +1818,11 @@
+     AppendBoardDrawDependencies(message, frame, GetRegisterFile(), vertex_shader, pixel_shader,
+                                 index_count, used_texture_mask, memory);
+   }
+-  if (probe_mode == DrawIdentityProbeMode::kPacketOrigin) {
++  if (probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
++    texture_cache.AppendDrawTextureRanges(message, used_texture_mask);
++  }
++  if (probe_mode == DrawIdentityProbeMode::kPacketOrigin ||
++      probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
+     const auto& origin = command_processor_.GetDrawPacketOrigin();
+     message += std::format(" pm4_addr={:08X} pm4_buffer={:08X} pm4_header={:08X} pm4_draw={:08X}"
+                             " pm4_parent={:08X} pm4_root={:08X} pm4_root_words={}",
+@@ -1829,6 +1844,7 @@
+   (void)normalized_depth_control;
+   (void)used_texture_mask;
+   (void)memory;
++  (void)texture_cache;
+   return 0;
+ #endif
+ }
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -121,7 +121,8 @@
+                        xenos::PrimitiveType primitive_type, u32 index_count,
+                        u32 normalized_color_mask,
+                        xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+-                       u32 used_texture_mask, IPhysicalMemory& memory) const;
++                       u32 used_texture_mask, IPhysicalMemory& memory,
++                       const VulkanTextureCache& texture_cache) const;
+ #if REX_PLATFORM_ANDROID
+   void ProbeBoardScissorCoverage(const Shader& vertex_shader,
+                                  const draw_state::HostViewport& viewport);
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -625,6 +625,35 @@
+ #endif
+ }
+ 
++#if REX_PLATFORM_ANDROID
++void VulkanTextureCache::AppendDrawTextureRanges(std::string& message, u32 used_texture_mask) const {
++  message += " texture_ranges=";
++  bool any = false;
++  u32 index;
++  while (rex::bit_scan_forward(used_texture_mask, &index)) {
++    used_texture_mask &= ~(UINT32_C(1) << index);
++    const TextureBinding* binding = GetValidTextureBinding(index);
++    if (!binding) {
++      continue;
++    }
++    const Texture* texture = binding->texture ? binding->texture : binding->texture_signed;
++    if (!texture) {
++      continue;
++    }
++    if (any) {
++      message += ',';
++    }
++    message += std::format("{}:{:08X}+{:X}:{:08X}+{:X}", index, binding->key.base_page << 12,
++                           texture->GetGuestBaseSize(), binding->key.mip_page << 12,
++                           texture->GetGuestMipsSize());
++    any = true;
++  }
++  if (!any) {
++    message += "none";
++  }
++}
++#endif
++
+ VkImageView VulkanTextureCache::GetActiveBindingOrNullImageView(u32 fetch_constant_index,
+                                                                 xenos::FetchOpDimension dimension,
+                                                                 bool is_signed) {
+--- a/src/gpu/xenos/vulkan/texture_cache.h
++++ b/src/gpu/xenos/vulkan/texture_cache.h
+@@ -90,6 +90,9 @@
+    */
+   void RequestTextures(u32 used_texture_mask) override;
+   void LogDrawTextureBindings(const char* stage, u64 shader_hash, u32 used_texture_mask);
++#if REX_PLATFORM_ANDROID
++  void AppendDrawTextureRanges(std::string& message, u32 used_texture_mask) const;
++#endif
+ 
+   VkImageView GetActiveBindingOrNullImageView(u32 fetch_constant_index,
+                                               xenos::FetchOpDimension dimension, bool is_signed);

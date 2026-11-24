@@ -1,0 +1,35 @@
+diff --git a/src/gpu/xenos/vulkan/board_layer_probe_api.h b/src/gpu/xenos/vulkan/board_layer_probe_api.h
+--- a/src/gpu/xenos/vulkan/board_layer_probe_api.h
++++ b/src/gpu/xenos/vulkan/board_layer_probe_api.h
+@@ -29,6 +29,8 @@
+   static constexpr uint32_t kIterations = 8;
+   uint32_t iterations;
+   uint64_t layer_bytes;
++  uint64_t full_layer_bytes;
++  double crop_copy_ms;
+   std::array<uint32_t, 6> counters;
+   std::array<double, kIterations> direct_ms;
+   std::array<double, kIterations> merge_ms;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -6805,7 +6805,7 @@
+     const auto get_api = reinterpret_cast<const BoardLayerReplayApi* (*)()>(
+         dlsym(board_layer_replay_library_, "hleigGetBoardLayerReplayApi"));
+     board_layer_replay_api_ = get_api ? get_api() : nullptr;
+-    if (!board_layer_replay_api_ || board_layer_replay_api_->version != 4) {
++    if (!board_layer_replay_api_ || board_layer_replay_api_->version != 5) {
+       board_layer_replay_failed_ = true;
+       __android_log_print(ANDROID_LOG_ERROR, "HLEIG-LAYER-REPLAY", "probe ABI unavailable");
+       return;
+@@ -7007,6 +7007,10 @@
+           "timing iteration=%zu direct_ms=%.6f merge_ms=%.6f",
+           i, result.direct_ms[i], result.merge_ms[i]);
+     }
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-REPLAY",
++        "crop layer_bytes=%llu full_layer_bytes=%llu copy_ms=%.6f",
++        static_cast<unsigned long long>(result.layer_bytes),
++        static_cast<unsigned long long>(result.full_layer_bytes), result.crop_copy_ms);
+     if (board_layer_cache_build_ && !result.counters[0] && !result.counters[1] &&
+         !result.counters[2] && result.counters[3] && result.counters[3] + result.counters[4] == 942080) {
+       board_layer_cache_entries_.push_back(

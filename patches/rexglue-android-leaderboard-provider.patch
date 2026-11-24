@@ -1,0 +1,1443 @@
+diff --git a/src/xam/CMakeLists.txt b/src/xam/CMakeLists.txt
+index 8e87f1f..2d0bd62 100644
+--- a/src/xam/CMakeLists.txt
++++ b/src/xam/CMakeLists.txt
+@@ -4,6 +4,8 @@ set(REXXAM_SOURCES
+     xam_bodies.cpp
+     language.cpp
+     achievement_manager.cpp
++    leaderboard_store.cpp
++    leaderboard_stats_core.cpp
+     app_manager.cpp
+     enumerator_object.cpp
+     socket_object.cpp
+diff --git a/src/xam/xam_state.h b/src/xam/xam_state.h
+index 0f2f19c..76ec6c3 100644
+--- a/src/xam/xam_state.h
++++ b/src/xam/xam_state.h
+@@ -33,6 +33,7 @@
+ 
+ #include "xam/achievement_manager.h"
+ #include "xam/content_manager.h"
++#include "xam/leaderboard_store.h"
+ 
+ namespace rex::ui {
+ class IUISystem;
+@@ -79,6 +80,8 @@ class XAMState : public rex::NonCopyable {
+ 
+   AchievementManager& GetAchievementManager() { return *achievement_manager_; }
+ 
++  LeaderboardStore& GetLeaderboardStore() { return *leaderboard_store_; }
++
+   rex::xam::UserProfile& GetUserProfile() { return *user_profile_; }
+ 
+   rex::xam::AppManager& GetAppManager() { return *app_manager_; }
+@@ -163,6 +166,7 @@ class XAMState : public rex::NonCopyable {
+   std::unique_ptr<rex::xam::UserProfile> user_profile_;
+   std::unique_ptr<ContentManager> content_manager_;
+   std::unique_ptr<AchievementManager> achievement_manager_;
++  std::unique_ptr<LeaderboardStore> leaderboard_store_;
+   std::mutex heap_mutex_;
+   std::unordered_map<u32, u32> heap_blocks_;
+   rex::hid::IInputSystem* input_ = nullptr;
+diff --git a/src/xam/xam_state.cpp b/src/xam/xam_state.cpp
+index 851e7b5..ec6fd9f 100644
+--- a/src/xam/xam_state.cpp
++++ b/src/xam/xam_state.cpp
+@@ -7,6 +7,7 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/xam/title_lifecycle.h>
+ #include <rex/kernel/object/notification_broadcaster.h>
++#include <rex/string/text.h>
+ 
+ #include "xam/app/xam_apps.h"
+ 
+@@ -56,6 +57,9 @@ XAMState::XAMState(const XAMKernelInterfaces& title) : title_(title) {
+   user_profile_->SetContentManager(*content_manager_,
+                                    [this] { return content_manager_->GetTitleID(); });
+   achievement_manager_ = std::make_unique<AchievementManager>();
++  leaderboard_store_ = std::make_unique<LeaderboardStore>(
++      content_manager_->ResolveGameUserContentPath(), content_manager_->GetTitleID(),
++      rex::string::ToUTF16(user_profile_->GetName()));
+   app_manager_->RegisterApp(std::make_unique<apps::XMPApp>(title_));
+   app_manager_->RegisterApp(std::make_unique<apps::XGIApp>(title_, *achievement_manager_));
+   app_manager_->RegisterApp(std::make_unique<apps::XLiveBaseApp>(title_));
+diff --git a/src/xam/app/xgi_app.cpp b/src/xam/app/xgi_app.cpp
+index f0bed6d..f972c4e 100644
+--- a/src/xam/app/xgi_app.cpp
++++ b/src/xam/app/xgi_app.cpp
+@@ -17,7 +17,9 @@
+ #include <rex/xam/achievement_manager.h>
+ #include <rex/xam/app_manager.h>
+ #include <rex/xam/title_lifecycle.h>
++#include "xam/leaderboard_store.h"
+ #include "xam/stub_log.h"
++#include "xam/xam_state.h"
+ 
+ namespace rex {
+ namespace xam {
+@@ -460,7 +462,9 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
+       return kernel::X_E_SUCCESS;
+     }
+     case 0x000B0021: {
+-      REX_ASSERT(!buffer_length || buffer_length == 28);
++      if (buffer_length && buffer_length != 28) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
+ 
+       struct {
+         be_u32 title_id;
+@@ -483,50 +487,130 @@ kernel::X_HRESULT XGIApp::DispatchMessageSync(u32 message, u32 buffer_ptr, u32 b
+       REXXAM_DEBUG("XUserReadStats({}, {}, {:08X}, {}, {:08X}, {}, {:08X})", title_id, xuids_count,
+                    xuids_ptr, specs_count, specs_ptr, results_size, results_ptr);
+ 
++      if (!specs_count || specs_count > 10 || !specs_ptr || xuids_count > 4 || !results_ptr) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
++
++      std::vector<LeaderboardColumnSpec> specs;
++      specs.reserve(specs_count);
++      const u8* spec_bytes = membase_.TranslateVirtual<const u8*>(specs_ptr);
++      for (u32 i = 0; i < specs_count; ++i) {
++        LeaderboardColumnSpec spec;
++        if (!ParseLeaderboardColumnSpec(
++                spec_bytes + static_cast<size_t>(i) * kLeaderboardStatsSpecSize,
++                kLeaderboardStatsSpecSize, &spec)) {
++          return kernel::X_ERROR_INVALID_PARAMETER;
++        }
++        specs.push_back(std::move(spec));
++      }
++
++      std::vector<u64> xuids;
++      xuids.reserve(xuids_count);
++      if (xuids_count && !xuids_ptr) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
++      if (xuids_count) {
++        const be_u64* xuid_values = membase_.TranslateVirtual<const be_u64*>(xuids_ptr);
++        for (u32 i = 0; i < xuids_count; ++i) {
++          xuids.push_back(xuid_values[i]);
++        }
++      }
++      if (xuids.empty()) {
++        xuids.push_back(CurrentXAM().GetUserProfile().GetXUID());
++      }
++
++      u32 required_size = 0;
++      u8* results = membase_.TranslateVirtual<u8*>(results_ptr);
++      if (!CurrentXAM().GetLeaderboardStore().EncodeResults(
++              results_ptr, results, results_size, specs, xuids, false, 0, 100, &required_size)) {
++        REXXAM_DEBUG("XUserReadStats result needs {} bytes, caller supplied {}", required_size,
++                     results_size);
++        return kernel::X_ERROR_INSUFFICIENT_BUFFER;
++      }
+       return kernel::X_E_SUCCESS;
+     }
+     case 0x000B0025: {
+-      REX_ASSERT(!buffer_length || buffer_length == 20);
++      if (buffer_length && buffer_length != sizeof(LeaderboardWritePayload)) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
+ 
+-#pragma pack(push, 4)
+-      struct {
+-        be_u32 obj_ptr;
+-        be_u64 xuid;
+-        be_u32 num_views;
+-        be_u32 views_ptr;
+-      }* args = membase_.TranslateVirtual<decltype(args)>(buffer_ptr);
+-#pragma pack(pop)
+-      REX_STATIC_ASSERT_SIZE(decltype(*args), 20);
+-      u32 obj_ptr = args->obj_ptr;
+-      u64 xuid = args->xuid;
+-      u32 num_views = args->num_views;
+-      u32 views_ptr = args->views_ptr;
++      const u8* bytes = membase_.TranslateVirtual<const u8*>(buffer_ptr);
++      LeaderboardWritePayload payload;
++      if (!ParseLeaderboardWritePayload(
++              std::span(bytes, static_cast<size_t>(sizeof(LeaderboardWritePayload))), &payload)) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
+ 
+-      REXXAM_DEBUG("XSessionWriteStats({:08X}, {:016X}, {:08X}, {:08X})", obj_ptr, xuid, num_views,
+-                   views_ptr);
++      REXXAM_DEBUG("XSessionWriteStats({:08X}, {:016X}, {:08X}, {:08X})",
++                   payload.session_object_ptr, payload.xuid, payload.num_views, payload.views_ptr);
++      if (!payload.num_views) {
++        return kernel::X_E_SUCCESS;
++      }
+ 
++      std::vector<LeaderboardViewInput> views;
++      views.reserve(payload.num_views);
++      const u8* view_bytes =
++          payload.num_views ? membase_.TranslateVirtual<const u8*>(payload.views_ptr) : nullptr;
++      for (u32 i = 0; i < payload.num_views; ++i) {
++        const u8* view = view_bytes + static_cast<size_t>(i) * kLeaderboardWriteViewSize;
++        LeaderboardViewInput input;
++        input.view_id = (static_cast<u32>(view[0]) << 24) | (static_cast<u32>(view[1]) << 16) |
++                        (static_cast<u32>(view[2]) << 8) | static_cast<u32>(view[3]);
++        const u32 column_count = (static_cast<u32>(view[4]) << 24) |
++                                 (static_cast<u32>(view[5]) << 16) |
++                                 (static_cast<u32>(view[6]) << 8) | static_cast<u32>(view[7]);
++        const u32 columns_ptr = (static_cast<u32>(view[8]) << 24) |
++                                (static_cast<u32>(view[9]) << 16) |
++                                (static_cast<u32>(view[10]) << 8) | static_cast<u32>(view[11]);
++        if (!input.view_id || column_count > kLeaderboardStatsMaxColumns ||
++            (column_count && !columns_ptr)) {
++          continue;
++        }
++        const u8* columns =
++            column_count ? membase_.TranslateVirtual<const u8*>(columns_ptr) : nullptr;
++        input.values.reserve(column_count);
++        for (u32 column_index = 0; column_index < column_count; ++column_index) {
++          const u8* column =
++              columns + static_cast<size_t>(column_index) * kLeaderboardWriteColumnSize;
++          LeaderboardValue value;
++          value.column_id = (static_cast<u32>(column[0]) << 24) |
++                            (static_cast<u32>(column[1]) << 16) |
++                            (static_cast<u32>(column[2]) << 8) | static_cast<u32>(column[3]);
++          value.value_type = column[8];
++          if (value.value_type == 1) {
++            value.value_bits = (static_cast<u32>(column[16]) << 24) |
++                               (static_cast<u32>(column[17]) << 16) |
++                               (static_cast<u32>(column[18]) << 8) | static_cast<u32>(column[19]);
++          } else if (value.value_type == 3) {
++            for (u32 byte = 0; byte < 8; ++byte) {
++              value.value_bits = (value.value_bits << 8) | column[16 + byte];
++            }
++          }
++          if (value.column_id && (value.value_type == 1 || value.value_type == 3)) {
++            input.values.push_back(value);
++          }
++        }
++        if (!input.values.empty()) {
++          views.push_back(std::move(input));
++        }
++      }
++      if (!CurrentXAM().GetLeaderboardStore().WriteViews(payload.xuid, views)) {
++        return kernel::X_E_FAIL;
++      }
+       return kernel::X_E_SUCCESS;
+     }
+     case 0x000B0026: {
+-      REX_ASSERT(!buffer_length || buffer_length == 20);
+-
+-#pragma pack(push, 4)
+-      struct {
+-        be_u32 obj_ptr;
+-        be_u64 xuid;
+-        be_u32 num_views;
+-        be_u32 views_ptr;
+-      }* args = membase_.TranslateVirtual<decltype(args)>(buffer_ptr);
+-#pragma pack(pop)
+-      REX_STATIC_ASSERT_SIZE(decltype(*args), 20);
+-      u32 obj_ptr = args->obj_ptr;
+-      u64 xuid = args->xuid;
+-      u32 num_views = args->num_views;
+-      u32 views_ptr = args->views_ptr;
+-
+-      REXXAM_DEBUG("XSessionFlushStats({:08X}, {:016X}, {:08X}, {:08X})", obj_ptr, xuid, num_views,
+-                   views_ptr);
+-
++      if (buffer_length && buffer_length != sizeof(LeaderboardWritePayload)) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
++      const u8* bytes = membase_.TranslateVirtual<const u8*>(buffer_ptr);
++      LeaderboardWritePayload payload;
++      if (!ParseLeaderboardWritePayload(
++              std::span(bytes, static_cast<size_t>(sizeof(LeaderboardWritePayload))), &payload)) {
++        return kernel::X_ERROR_INVALID_PARAMETER;
++      }
++      REXXAM_DEBUG("XSessionFlushStats({:08X}, {:016X}, {:08X}, {:08X})",
++                   payload.session_object_ptr, payload.xuid, payload.num_views, payload.views_ptr);
+       return kernel::X_E_SUCCESS;
+     }
+     case 0x000B0036: {
+diff --git a/src/xam/xam_user.cpp b/src/xam/xam_user.cpp
+index 9da1adb..9e3d5e9 100644
+--- a/src/xam/xam_user.cpp
++++ b/src/xam/xam_user.cpp
+@@ -34,6 +34,7 @@
+ #include <rex/kernel/object/kernel_thread.h>
+ #include <rex/kernel/types/status.h>
+ #include "xam/stub_log.h"
++#include "xam/leaderboard_store.h"
+ #include <rex/kernel/types/content.h>
+ #include "xam/xam_bodies.h"
+ 
+@@ -635,14 +636,10 @@ constexpr u32 kStatsMaxRows = 100;
+ constexpr u32 kStatsMaxSpecs = 10;
+ constexpr u32 kStatsAttrsInSpec = 64;
+ constexpr u32 kStatsSpecSize = 8 + kStatsAttrsInSpec * 2;
+-constexpr u32 kStatsResultsSize = 8;
+-constexpr u32 kStatsViewSize = 16;
+-constexpr u32 kStatsRowSize = 48;
+-constexpr u32 kStatsColumnSize = 24;
+ 
+ }  // namespace
+ 
+-u32 XamUserCreateStatsEnumerator_entry([[maybe_unused]] u32 title_id, [[maybe_unused]] u32 by_rank,
++u32 XamUserCreateStatsEnumerator_entry([[maybe_unused]] u32 title_id, u32 by_rank,
+                                        [[maybe_unused]] u64 pivot, u32 row_count, u32 spec_count,
+                                        MappedVoid specs_ptr, MappedU32 buffer_size_ptr,
+                                        MappedU32 handle_ptr) {
+@@ -652,37 +649,43 @@ u32 XamUserCreateStatsEnumerator_entry([[maybe_unused]] u32 title_id, [[maybe_un
+   }
+ 
+   const u8* specs = specs_ptr.As<const u8*>();
+-  std::vector<u32> view_ids;
+-  u64 buffer_size = kStatsResultsSize;
++  std::vector<LeaderboardColumnSpec> parsed_specs;
++  parsed_specs.reserve(spec_count);
+   for (u32 i = 0; i < spec_count; ++i) {
+     const u8* spec = specs + static_cast<size_t>(i) * kStatsSpecSize;
+-    const u32 column_count = *reinterpret_cast<const be_u32*>(spec + 4);
+-    if (column_count > kStatsAttrsInSpec) {
++    LeaderboardColumnSpec parsed;
++    if (!ParseLeaderboardColumnSpec(spec, kStatsSpecSize, &parsed)) {
+       return kernel::X_ERROR_INVALID_PARAMETER;
+     }
+-    view_ids.push_back(*reinterpret_cast<const be_u32*>(spec));
+-    buffer_size += kStatsViewSize +
+-                   static_cast<u64>(row_count) * (kStatsRowSize + column_count * kStatsColumnSize);
++    parsed_specs.push_back(std::move(parsed));
++  }
++
++  const u64 local_xuid = CurrentXAM().GetUserProfile().GetXUID();
++  const std::span<const u64> xuids(&local_xuid, 1);
++  LeaderboardStore* store = &CurrentXAM().GetLeaderboardStore();
++  u32 buffer_size = 0;
++  (void)store->EncodeResults(0, nullptr, 0, parsed_specs, xuids, by_rank != 0, pivot, row_count,
++                             &buffer_size);
++  if (!buffer_size) {
++    return kernel::X_ERROR_INVALID_PARAMETER;
+   }
+ 
+   EnumeratorObject stats(
+-      1, static_cast<size_t>(buffer_size),
+-      [view_ids = std::move(view_ids), delivered = false](u32 buffer_ptr, u8* buffer_data,
+-                                                          u32* written_count) mutable -> u32 {
++      1, buffer_size,
++      [store, specs = std::move(parsed_specs), local_xuid, by_rank, pivot, row_count, buffer_size,
++       delivered = false](u32 buffer_ptr, u8* buffer_data, u32* written_count) mutable -> u32 {
+         if (delivered) {
+           return kernel::X_ERROR_NO_MORE_FILES;
+         }
+         delivered = true;
+-        const u32 view_count = static_cast<u32>(view_ids.size());
+-        std::memset(buffer_data, 0, kStatsResultsSize + view_count * kStatsViewSize);
+-        *reinterpret_cast<be_u32*>(buffer_data) = view_count;
+-        *reinterpret_cast<be_u32*>(buffer_data + 4) = buffer_ptr + kStatsResultsSize;
+-        for (u32 i = 0; i < view_count; ++i) {
+-          *reinterpret_cast<be_u32*>(buffer_data + kStatsResultsSize +
+-                                     static_cast<size_t>(i) * kStatsViewSize) = view_ids[i];
++        const std::span<const u64> requested_xuids(&local_xuid, 1);
++        u32 required_size = 0;
++        if (!store->EncodeResults(buffer_ptr, buffer_data, buffer_size, specs, requested_xuids,
++                                  by_rank != 0, pivot, row_count, &required_size)) {
++          return kernel::X_ERROR_INSUFFICIENT_BUFFER;
+         }
+         if (written_count) {
+-          *written_count = view_count;
++          *written_count = 1;
+         }
+         return kernel::X_ERROR_SUCCESS;
+       });
+@@ -697,7 +700,7 @@ u32 XamUserCreateStatsEnumerator_entry([[maybe_unused]] u32 title_id, [[maybe_un
+     return result;
+   }
+ 
+-  *buffer_size_ptr = static_cast<u32>(buffer_size);
++  *buffer_size_ptr = buffer_size;
+   *handle_ptr = handle;
+   return kernel::X_ERROR_SUCCESS;
+ }
+diff --git a/tests/unit/CMakeLists.txt b/tests/unit/CMakeLists.txt
+index 4b1a0cd..a33292b 100644
+--- a/tests/unit/CMakeLists.txt
++++ b/tests/unit/CMakeLists.txt
+@@ -182,6 +182,7 @@ add_executable(
+   kernel/object_block_test.cpp
+   kernel/module_object_test.cpp
+   xam/achievement_manager_test.cpp
++  xam/leaderboard_provider_test.cpp
+   xam/content_package_test.cpp
+   kernel/xcontent_test.cpp
+   kernel/xdbf_test.cpp
+diff --git a/src/xam/leaderboard_stats_core.h b/src/xam/leaderboard_stats_core.h
+new file mode 100644
+index 0000000..3a18340
+--- /dev/null
++++ b/src/xam/leaderboard_stats_core.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace rex::xam {
++
++inline constexpr std::uint32_t kDeadSpaceIgnitionTitleId = 0x58410A7Bu;
++inline constexpr std::uint32_t kLeaderboardStatsSpecSize = 136;
++inline constexpr std::uint32_t kLeaderboardStatsMaxColumns = 64;
++inline constexpr std::uint32_t kLeaderboardWriteViewSize = 12;
++inline constexpr std::uint32_t kLeaderboardWriteColumnSize = 48;
++
++inline constexpr std::uint32_t kLeaderboardResultsHeaderSize = 8;
++inline constexpr std::uint32_t kLeaderboardResultsViewSize = 16;
++inline constexpr std::uint32_t kLeaderboardResultsRowSize = 48;
++inline constexpr std::uint32_t kLeaderboardResultsColumnSize = 24;
++inline constexpr std::uint32_t kLeaderboardGamertagStorageSize = 32;
++
++struct LeaderboardWritePayload {
++  std::uint32_t session_object_ptr = 0;
++  std::uint32_t padding = 0;
++  std::uint64_t xuid = 0;
++  std::uint32_t num_views = 0;
++  std::uint32_t views_ptr = 0;
++};
++
++static_assert(sizeof(LeaderboardWritePayload) == 24);
++static_assert(offsetof(LeaderboardWritePayload, xuid) == 8);
++static_assert(offsetof(LeaderboardWritePayload, num_views) == 16);
++static_assert(offsetof(LeaderboardWritePayload, views_ptr) == 20);
++
++struct LeaderboardColumnSpec {
++  std::uint32_t view_id = 0;
++  std::vector<std::uint16_t> column_ids;
++};
++
++struct LeaderboardValue {
++  std::uint32_t column_id = 0;
++  std::uint32_t value_type = 0;
++  std::uint64_t value_bits = 0;
++};
++
++struct LeaderboardViewInput {
++  std::uint32_t view_id = 0;
++  std::vector<LeaderboardValue> values;
++};
++
++[[nodiscard]] bool ParseLeaderboardWritePayload(std::span<const std::uint8_t> bytes,
++                                                LeaderboardWritePayload* out);
++[[nodiscard]] bool ParseLeaderboardColumnSpec(const std::uint8_t* bytes, std::size_t size,
++                                              LeaderboardColumnSpec* out);
++
++/**
++ * Pure local leaderboard model. It has no host I/O and is shared by the XAM
++ * wrapper and the standalone regression tests.
++ */
++class LeaderboardStatsCore final {
++ public:
++  LeaderboardStatsCore(std::uint32_t title_id, std::u16string local_gamertag);
++
++  [[nodiscard]] bool WriteViews(std::uint64_t xuid, std::span<const LeaderboardViewInput> views,
++                                std::uint64_t submitted_filetime);
++  [[nodiscard]] bool EncodeResults(std::uint32_t guest_buffer_address, std::uint8_t* buffer,
++                                   std::uint32_t buffer_size,
++                                   std::span<const LeaderboardColumnSpec> specs,
++                                   std::span<const std::uint64_t> requested_xuids, bool by_rank,
++                                   std::uint64_t pivot, std::uint32_t max_rows,
++                                   std::uint32_t* required_size) const;
++
++  [[nodiscard]] std::vector<std::uint8_t> Serialize(std::uint64_t xuid) const;
++  [[nodiscard]] bool Deserialize(std::uint64_t xuid, std::span<const std::uint8_t> bytes);
++
++ private:
++  struct EntryKey {
++    std::uint32_t view_id = 0;
++    std::uint32_t column_id = 0;
++    std::uint64_t xuid = 0;
++
++    auto operator<=>(const EntryKey&) const = default;
++  };
++
++  struct Entry {
++    std::uint64_t xuid = 0;
++    std::uint32_t view_id = 0;
++    std::uint32_t column_id = 0;
++    std::uint32_t value_type = 0;
++    std::uint64_t value_bits = 0;
++    std::uint64_t submitted_filetime = 0;
++    std::u16string gamertag;
++  };
++
++  struct SnapshotRow {
++    std::uint64_t xuid = 0;
++    std::uint32_t view_id = 0;
++    std::uint64_t submitted_filetime = 0;
++    std::u16string gamertag;
++    std::vector<LeaderboardValue> values;
++    std::uint32_t rank = 0;
++  };
++
++  struct SnapshotView {
++    std::uint32_t view_id = 0;
++    std::vector<std::uint16_t> column_ids;
++    std::vector<SnapshotRow> rows;
++  };
++
++  [[nodiscard]] bool IsBetter(const Entry& candidate) const;
++  [[nodiscard]] std::vector<SnapshotView> BuildSnapshots(
++      std::span<const LeaderboardColumnSpec> specs, std::span<const std::uint64_t> requested_xuids,
++      bool by_rank, std::uint64_t pivot, std::uint32_t max_rows) const;
++  [[nodiscard]] static std::uint32_t SnapshotSize(std::span<const SnapshotView> snapshots);
++
++  std::uint32_t title_id_ = 0;
++  std::u16string local_gamertag_;
++  std::map<EntryKey, Entry> entries_;
++};
++
++}  // namespace rex::xam
+diff --git a/src/xam/leaderboard_stats_core.cpp b/src/xam/leaderboard_stats_core.cpp
+new file mode 100644
+index 0000000..42ef092
+--- /dev/null
++++ b/src/xam/leaderboard_stats_core.cpp
+@@ -0,0 +1,475 @@
++#include "xam/leaderboard_stats_core.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <set>
++#include <utility>
++
++namespace rex::xam {
++
++namespace {
++
++using u8 = std::uint8_t;
++using u16 = std::uint16_t;
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++
++constexpr std::array<u8, 8> kStoreMagic = {'H', 'L', 'B', 'M', '0', '0', '0', '1'};
++constexpr u32 kStoreVersion = 1;
++constexpr u32 kStoreHeaderSize = 32;
++constexpr u32 kStoreRecordSize = 64;
++constexpr u32 kMaxWriteViews = 10;
++constexpr u32 kMaxResultRows = 100;
++constexpr u32 kTitleResultCapacity = 2664;
++constexpr u32 kMaxGamertagChars = kLeaderboardGamertagStorageSize / sizeof(u16);
++constexpr u32 kStatsValueInteger = 1;
++constexpr u32 kStatsValueDouble = 3;
++
++u16 ReadBe16(const u8* bytes) {
++  return static_cast<u16>((static_cast<u16>(bytes[0]) << 8) | bytes[1]);
++}
++
++u32 ReadBe32(const u8* bytes) {
++  return (static_cast<u32>(bytes[0]) << 24) | (static_cast<u32>(bytes[1]) << 16) |
++         (static_cast<u32>(bytes[2]) << 8) | static_cast<u32>(bytes[3]);
++}
++
++u64 ReadBe64(const u8* bytes) {
++  return (static_cast<u64>(ReadBe32(bytes)) << 32) | ReadBe32(bytes + 4);
++}
++
++u16 ReadLe16(const u8* bytes) {
++  return static_cast<u16>(bytes[0] | (static_cast<u16>(bytes[1]) << 8));
++}
++
++u32 ReadLe32(const u8* bytes) {
++  return static_cast<u32>(bytes[0]) | (static_cast<u32>(bytes[1]) << 8) |
++         (static_cast<u32>(bytes[2]) << 16) | (static_cast<u32>(bytes[3]) << 24);
++}
++
++u64 ReadLe64(const u8* bytes) {
++  return static_cast<u64>(ReadLe32(bytes)) | (static_cast<u64>(ReadLe32(bytes + 4)) << 32);
++}
++
++void WriteBe16(u8* bytes, u16 value) {
++  bytes[0] = static_cast<u8>(value >> 8);
++  bytes[1] = static_cast<u8>(value);
++}
++
++void WriteBe32(u8* bytes, u32 value) {
++  bytes[0] = static_cast<u8>(value >> 24);
++  bytes[1] = static_cast<u8>(value >> 16);
++  bytes[2] = static_cast<u8>(value >> 8);
++  bytes[3] = static_cast<u8>(value);
++}
++
++void WriteBe64(u8* bytes, u64 value) {
++  WriteBe32(bytes, static_cast<u32>(value >> 32));
++  WriteBe32(bytes + 4, static_cast<u32>(value));
++}
++
++void WriteLe16(u8* bytes, u16 value) {
++  bytes[0] = static_cast<u8>(value);
++  bytes[1] = static_cast<u8>(value >> 8);
++}
++
++void WriteLe32(u8* bytes, u32 value) {
++  bytes[0] = static_cast<u8>(value);
++  bytes[1] = static_cast<u8>(value >> 8);
++  bytes[2] = static_cast<u8>(value >> 16);
++  bytes[3] = static_cast<u8>(value >> 24);
++}
++
++void WriteLe64(u8* bytes, u64 value) {
++  WriteLe32(bytes, static_cast<u32>(value));
++  WriteLe32(bytes + 4, static_cast<u32>(value >> 32));
++}
++
++bool IsSupportedValue(u32 value_type, u64 value_bits) {
++  if (value_type == kStatsValueDouble) {
++    return std::isfinite(std::bit_cast<double>(value_bits));
++  }
++  return value_type == kStatsValueInteger && value_bits <= std::numeric_limits<u32>::max();
++}
++
++bool BetterValue(u32 lhs_type, u64 lhs_bits, u64 lhs_time, u64 lhs_xuid, u32 rhs_type, u64 rhs_bits,
++                 u64 rhs_time, u64 rhs_xuid) {
++  if (lhs_type != rhs_type) {
++    return lhs_type == kStatsValueDouble;
++  }
++  if (lhs_type == kStatsValueDouble) {
++    const double lhs = std::bit_cast<double>(lhs_bits);
++    const double rhs = std::bit_cast<double>(rhs_bits);
++    if (lhs != rhs) {
++      return lhs < rhs;
++    }
++  } else if (static_cast<u32>(lhs_bits) != static_cast<u32>(rhs_bits)) {
++    return static_cast<u32>(lhs_bits) < static_cast<u32>(rhs_bits);
++  }
++  if (lhs_time != rhs_time) {
++    return lhs_time < rhs_time;
++  }
++  return lhs_xuid < rhs_xuid;
++}
++
++}  // namespace
++
++bool ParseLeaderboardWritePayload(std::span<const u8> bytes, LeaderboardWritePayload* out) {
++  if (!out || bytes.size() != sizeof(LeaderboardWritePayload)) {
++    return false;
++  }
++  out->session_object_ptr = ReadBe32(bytes.data());
++  out->padding = ReadBe32(bytes.data() + 4);
++  out->xuid = ReadBe64(bytes.data() + 8);
++  out->num_views = ReadBe32(bytes.data() + 16);
++  out->views_ptr = ReadBe32(bytes.data() + 20);
++  return out->num_views <= kMaxWriteViews && (out->num_views == 0 || out->views_ptr != 0);
++}
++
++bool ParseLeaderboardColumnSpec(const u8* bytes, size_t size, LeaderboardColumnSpec* out) {
++  if (!bytes || !out || size < kLeaderboardStatsSpecSize) {
++    return false;
++  }
++  const u32 column_count = ReadBe32(bytes + 4);
++  if (column_count > kLeaderboardStatsMaxColumns) {
++    return false;
++  }
++  out->view_id = ReadBe32(bytes);
++  out->column_ids.clear();
++  out->column_ids.reserve(column_count);
++  for (u32 i = 0; i < column_count; ++i) {
++    out->column_ids.push_back(ReadBe16(bytes + 8 + i * sizeof(u16)));
++  }
++  return true;
++}
++
++LeaderboardStatsCore::LeaderboardStatsCore(u32 title_id, std::u16string local_gamertag)
++    : title_id_(title_id), local_gamertag_(std::move(local_gamertag)) {
++  if (local_gamertag_.size() > kMaxGamertagChars) {
++    local_gamertag_.resize(kMaxGamertagChars);
++  }
++}
++
++bool LeaderboardStatsCore::IsBetter(const Entry& candidate) const {
++  const EntryKey key{candidate.view_id, candidate.column_id, candidate.xuid};
++  const auto found = entries_.find(key);
++  return found == entries_.end() ||
++         BetterValue(candidate.value_type, candidate.value_bits, candidate.submitted_filetime,
++                     candidate.xuid, found->second.value_type, found->second.value_bits,
++                     found->second.submitted_filetime, found->second.xuid);
++}
++
++bool LeaderboardStatsCore::WriteViews(u64 xuid, std::span<const LeaderboardViewInput> views,
++                                      u64 submitted_filetime) {
++  if (!xuid || views.empty()) {
++    return false;
++  }
++  bool saw_valid_value = false;
++  for (const LeaderboardViewInput& view : views) {
++    if (!view.view_id || view.values.empty() || view.values.size() > kLeaderboardStatsMaxColumns) {
++      continue;
++    }
++    for (const LeaderboardValue& value : view.values) {
++      if (!value.column_id || !IsSupportedValue(value.value_type, value.value_bits)) {
++        continue;
++      }
++      saw_valid_value = true;
++      Entry candidate;
++      candidate.xuid = xuid;
++      candidate.view_id = view.view_id;
++      candidate.column_id = value.column_id;
++      candidate.value_type = value.value_type;
++      candidate.value_bits = value.value_bits;
++      candidate.submitted_filetime = submitted_filetime;
++      candidate.gamertag = local_gamertag_;
++      if (!IsBetter(candidate)) {
++        continue;
++      }
++      entries_.insert_or_assign({candidate.view_id, candidate.column_id, candidate.xuid},
++                                std::move(candidate));
++    }
++  }
++  return saw_valid_value;
++}
++
++std::vector<LeaderboardStatsCore::SnapshotView> LeaderboardStatsCore::BuildSnapshots(
++    std::span<const LeaderboardColumnSpec> specs, std::span<const u64> requested_xuids,
++    bool by_rank, u64 pivot, u32 max_rows) const {
++  std::set<u64> allowed_xuids;
++  for (u64 xuid : requested_xuids) {
++    if (xuid) {
++      allowed_xuids.insert(xuid);
++    }
++  }
++
++  std::vector<SnapshotView> snapshots;
++  snapshots.reserve(specs.size());
++  for (const LeaderboardColumnSpec& spec : specs) {
++    if (!spec.view_id || spec.column_ids.empty()) {
++      continue;
++    }
++    SnapshotView snapshot;
++    snapshot.view_id = spec.view_id;
++    snapshot.column_ids.assign(spec.column_ids.begin(), spec.column_ids.end());
++    const u32 primary_column = spec.column_ids.front();
++
++    std::map<u64, SnapshotRow> grouped;
++    for (const auto& [key, entry] : entries_) {
++      if (entry.view_id != spec.view_id ||
++          (!allowed_xuids.empty() && !allowed_xuids.contains(entry.xuid)) ||
++          std::find(spec.column_ids.begin(), spec.column_ids.end(),
++                    static_cast<u16>(entry.column_id)) == spec.column_ids.end()) {
++        continue;
++      }
++      SnapshotRow& row = grouped[entry.xuid];
++      row.xuid = entry.xuid;
++      row.view_id = entry.view_id;
++      row.submitted_filetime = entry.submitted_filetime;
++      row.gamertag = entry.gamertag;
++      row.values.push_back({.column_id = entry.column_id,
++                            .value_type = entry.value_type,
++                            .value_bits = entry.value_bits});
++    }
++
++    std::vector<SnapshotRow> rows;
++    rows.reserve(grouped.size());
++    for (auto& [xuid, row] : grouped) {
++      if (std::none_of(row.values.begin(), row.values.end(),
++                       [primary_column](const LeaderboardValue& value) {
++                         return value.column_id == primary_column;
++                       })) {
++        continue;
++      }
++      std::sort(row.values.begin(), row.values.end(),
++                [](const LeaderboardValue& lhs, const LeaderboardValue& rhs) {
++                  return lhs.column_id < rhs.column_id;
++                });
++      rows.push_back(std::move(row));
++    }
++
++    std::sort(rows.begin(), rows.end(),
++              [primary_column](const SnapshotRow& lhs, const SnapshotRow& rhs) {
++                const auto value_for =
++                    [primary_column](const SnapshotRow& row) -> const LeaderboardValue& {
++                  return *std::find_if(row.values.begin(), row.values.end(),
++                                       [primary_column](const LeaderboardValue& value) {
++                                         return value.column_id == primary_column;
++                                       });
++                };
++                const LeaderboardValue& lhs_value = value_for(lhs);
++                const LeaderboardValue& rhs_value = value_for(rhs);
++                return BetterValue(lhs_value.value_type, lhs_value.value_bits,
++                                   lhs.submitted_filetime, lhs.xuid, rhs_value.value_type,
++                                   rhs_value.value_bits, rhs.submitted_filetime, rhs.xuid);
++              });
++
++    for (size_t i = 0; i < rows.size(); ++i) {
++      rows[i].rank = static_cast<u32>(i + 1);
++    }
++    if (by_rank) {
++      pivot = pivot ? pivot : 1;
++      if (pivot <= rows.size()) {
++        rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(pivot - 1));
++      } else {
++        rows.clear();
++      }
++    }
++    const u32 row_limit = std::min(max_rows, kMaxResultRows);
++    if (rows.size() > row_limit) {
++      rows.resize(row_limit);
++    }
++    snapshot.rows = std::move(rows);
++    snapshots.push_back(std::move(snapshot));
++  }
++  return snapshots;
++}
++
++u32 LeaderboardStatsCore::SnapshotSize(std::span<const SnapshotView> snapshots) {
++  u64 size = kLeaderboardResultsHeaderSize;
++  for (const SnapshotView& view : snapshots) {
++    size += kLeaderboardResultsViewSize;
++    size += static_cast<u64>(view.rows.size()) *
++            (kLeaderboardResultsRowSize +
++             static_cast<u64>(view.column_ids.size()) * kLeaderboardResultsColumnSize +
++             kLeaderboardGamertagStorageSize);
++  }
++  return size > std::numeric_limits<u32>::max() ? 0 : static_cast<u32>(size);
++}
++
++bool LeaderboardStatsCore::EncodeResults(u32 guest_buffer_address, u8* buffer, u32 buffer_size,
++                                         std::span<const LeaderboardColumnSpec> specs,
++                                         std::span<const u64> requested_xuids, bool by_rank,
++                                         u64 pivot, u32 max_rows, u32* required_size) const {
++  u32 safe_rows = std::min(max_rows, kMaxResultRows);
++  if (!specs.empty() &&
++      kLeaderboardResultsHeaderSize + static_cast<u64>(specs.size()) * kLeaderboardResultsViewSize <
++          kTitleResultCapacity) {
++    u64 largest_row = 0;
++    for (const LeaderboardColumnSpec& spec : specs) {
++      largest_row = std::max(largest_row, static_cast<u64>(kLeaderboardResultsRowSize) +
++                                              static_cast<u64>(spec.column_ids.size()) *
++                                                  kLeaderboardResultsColumnSize +
++                                              kLeaderboardGamertagStorageSize);
++    }
++    const u64 available = kTitleResultCapacity - kLeaderboardResultsHeaderSize -
++                          static_cast<u64>(specs.size()) * kLeaderboardResultsViewSize;
++    if (largest_row) {
++      safe_rows = std::min(safe_rows, static_cast<u32>(available / largest_row));
++    }
++  }
++  const std::vector<SnapshotView> snapshots =
++      BuildSnapshots(specs, requested_xuids, by_rank, pivot, safe_rows);
++  const u32 required = SnapshotSize(snapshots);
++  if (required_size) {
++    *required_size = required;
++  }
++  if (!required || !buffer || buffer_size < required ||
++      required > std::numeric_limits<u32>::max() - guest_buffer_address) {
++    return false;
++  }
++
++  std::memset(buffer, 0, required);
++  WriteBe32(buffer, static_cast<u32>(snapshots.size()));
++  WriteBe32(buffer + 4, guest_buffer_address + kLeaderboardResultsHeaderSize);
++  u32 view_offset = kLeaderboardResultsHeaderSize;
++  u32 tail_offset = kLeaderboardResultsHeaderSize +
++                    static_cast<u32>(snapshots.size()) * kLeaderboardResultsViewSize;
++
++  for (const SnapshotView& view : snapshots) {
++    u8* view_bytes = buffer + view_offset;
++    WriteBe32(view_bytes, view.view_id);
++    WriteBe32(view_bytes + 4, static_cast<u32>(view.rows.size()));
++    WriteBe32(view_bytes + 8, static_cast<u32>(view.column_ids.size()));
++    WriteBe32(view_bytes + 12, guest_buffer_address + tail_offset);
++
++    for (const SnapshotRow& row : view.rows) {
++      u8* row_bytes = buffer + tail_offset;
++      const u32 columns_offset = tail_offset + kLeaderboardResultsRowSize;
++      const u32 gamertag_offset =
++          columns_offset + static_cast<u32>(view.column_ids.size() * kLeaderboardResultsColumnSize);
++      WriteBe64(row_bytes, row.xuid);
++      WriteBe32(row_bytes + 8, row.rank);
++      WriteBe64(row_bytes + 16, row.submitted_filetime);
++      WriteBe32(row_bytes + 24, guest_buffer_address + gamertag_offset);
++      WriteBe32(row_bytes + 28, static_cast<u32>(row.gamertag.size()));
++      WriteBe32(row_bytes + 32, static_cast<u32>(row.gamertag.size() * sizeof(u16)));
++      WriteBe32(row_bytes + 40, guest_buffer_address + columns_offset);
++
++      for (size_t column_index = 0; column_index < view.column_ids.size(); ++column_index) {
++        u8* column_bytes = buffer + columns_offset +
++                           static_cast<u32>(column_index * kLeaderboardResultsColumnSize);
++        const u16 column_id = view.column_ids[column_index];
++        WriteBe32(column_bytes, column_id);
++        const auto value = std::find_if(
++            row.values.begin(), row.values.end(),
++            [column_id](const LeaderboardValue& item) { return item.column_id == column_id; });
++        if (value != row.values.end()) {
++          WriteBe32(column_bytes + 4, value->value_type);
++          WriteBe64(column_bytes + 16, value->value_bits);
++        }
++      }
++
++      for (size_t c = 0; c < row.gamertag.size(); ++c) {
++        WriteBe16(buffer + gamertag_offset + static_cast<u32>(c * sizeof(u16)),
++                  static_cast<u16>(row.gamertag[c]));
++      }
++      tail_offset += static_cast<u32>(kLeaderboardResultsRowSize +
++                                      view.column_ids.size() * kLeaderboardResultsColumnSize +
++                                      kLeaderboardGamertagStorageSize);
++    }
++    view_offset += kLeaderboardResultsViewSize;
++  }
++  return true;
++}
++
++std::vector<u8> LeaderboardStatsCore::Serialize(u64 xuid) const {
++  std::vector<u8> bytes(kStoreHeaderSize, 0);
++  std::memcpy(bytes.data(), kStoreMagic.data(), kStoreMagic.size());
++  WriteLe32(bytes.data() + 8, kStoreVersion);
++  WriteLe32(bytes.data() + 12, kStoreHeaderSize);
++  WriteLe32(bytes.data() + 16, title_id_);
++  u32 count = 0;
++
++  for (const auto& [key, entry] : entries_) {
++    if (key.xuid != xuid) {
++      continue;
++    }
++    const u32 gamertag_chars = static_cast<u32>(entry.gamertag.size());
++    const u32 record_size = kStoreRecordSize + static_cast<u32>(gamertag_chars * sizeof(u16));
++    const size_t offset = bytes.size();
++    bytes.resize(offset + record_size, 0);
++    u8* record = bytes.data() + offset;
++    WriteLe32(record, record_size);
++    WriteLe32(record + 4, entry.view_id);
++    WriteLe32(record + 8, entry.column_id);
++    WriteLe32(record + 12, entry.value_type);
++    WriteLe64(record + 16, entry.xuid);
++    WriteLe64(record + 24, entry.value_bits);
++    WriteLe64(record + 32, entry.submitted_filetime);
++    WriteLe32(record + 44, gamertag_chars);
++    for (u32 c = 0; c < gamertag_chars; ++c) {
++      WriteLe16(record + kStoreRecordSize + c * sizeof(u16), static_cast<u16>(entry.gamertag[c]));
++    }
++    ++count;
++  }
++  WriteLe32(bytes.data() + 20, count);
++  return bytes;
++}
++
++bool LeaderboardStatsCore::Deserialize(u64 xuid, std::span<const u8> bytes) {
++  if (bytes.size() < kStoreHeaderSize ||
++      std::memcmp(bytes.data(), kStoreMagic.data(), kStoreMagic.size()) != 0) {
++    return false;
++  }
++  const u32 version = ReadLe32(bytes.data() + 8);
++  const u32 header_size = ReadLe32(bytes.data() + 12);
++  const u32 title_id = ReadLe32(bytes.data() + 16);
++  const u32 record_count = ReadLe32(bytes.data() + 20);
++  if (version != kStoreVersion || header_size != kStoreHeaderSize || title_id != title_id_) {
++    return false;
++  }
++
++  std::map<EntryKey, Entry> loaded_entries;
++  size_t offset = header_size;
++  for (u32 i = 0; i < record_count; ++i) {
++    if (offset + kStoreRecordSize > bytes.size()) {
++      return false;
++    }
++    const u8* record = bytes.data() + offset;
++    const u32 record_size = ReadLe32(record);
++    if (record_size < kStoreRecordSize || offset + record_size > bytes.size()) {
++      return false;
++    }
++    Entry entry;
++    entry.view_id = ReadLe32(record + 4);
++    entry.column_id = ReadLe32(record + 8);
++    entry.value_type = ReadLe32(record + 12);
++    entry.xuid = ReadLe64(record + 16);
++    entry.value_bits = ReadLe64(record + 24);
++    entry.submitted_filetime = ReadLe64(record + 32);
++    const u32 gamertag_chars = ReadLe32(record + 44);
++    if (entry.xuid != xuid || !entry.view_id || !entry.column_id ||
++        !IsSupportedValue(entry.value_type, entry.value_bits) ||
++        gamertag_chars > kMaxGamertagChars ||
++        kStoreRecordSize + static_cast<size_t>(gamertag_chars) * sizeof(u16) > record_size) {
++      return false;
++    }
++    entry.gamertag.resize(gamertag_chars);
++    for (u32 c = 0; c < gamertag_chars; ++c) {
++      entry.gamertag[c] =
++          static_cast<char16_t>(ReadLe16(record + kStoreRecordSize + c * sizeof(u16)));
++    }
++    loaded_entries.insert_or_assign({entry.view_id, entry.column_id, entry.xuid}, std::move(entry));
++    offset += record_size;
++  }
++  for (auto& [key, entry] : loaded_entries) {
++    entries_.insert_or_assign(key, std::move(entry));
++  }
++  return true;
++}
++
++}  // namespace rex::xam
+diff --git a/src/xam/leaderboard_store.h b/src/xam/leaderboard_store.h
+new file mode 100644
+index 0000000..e3cb4c8
+--- /dev/null
++++ b/src/xam/leaderboard_store.h
+@@ -0,0 +1,49 @@
++/**
++ * Host I/O wrapper for the standard-library leaderboard stats core.
++ */
++
++#pragma once
++
++#include <filesystem>
++#include <map>
++#include <mutex>
++#include <span>
++#include <string>
++#include <vector>
++
++#include <rex/types.h>
++
++#include "xam/leaderboard_stats_core.h"
++
++namespace rex::xam {
++
++class LeaderboardStore final {
++ public:
++  LeaderboardStore(std::filesystem::path user_content_root, u32 title_id,
++                   std::u16string local_gamertag);
++  ~LeaderboardStore();
++
++  LeaderboardStore(const LeaderboardStore&) = delete;
++  LeaderboardStore& operator=(const LeaderboardStore&) = delete;
++
++  [[nodiscard]] bool WriteViews(u64 xuid, std::span<const LeaderboardViewInput> views);
++  [[nodiscard]] bool EncodeResults(u32 guest_buffer_address, u8* buffer, u32 buffer_size,
++                                   std::span<const LeaderboardColumnSpec> specs,
++                                   std::span<const u64> requested_xuids, bool by_rank, u64 pivot,
++                                   u32 max_rows, u32* required_size);
++  [[nodiscard]] std::filesystem::path GetScorePath(u64 xuid) const;
++
++ private:
++  void EnsureLoadedLocked(u64 xuid);
++  [[nodiscard]] bool LoadLocked(u64 xuid);
++  [[nodiscard]] bool SaveLocked(u64 xuid) const;
++  [[nodiscard]] static u64 CurrentFileTime();
++
++  std::filesystem::path user_content_root_;
++  u32 title_id_ = 0;
++  std::mutex mutex_;
++  LeaderboardStatsCore core_;
++  std::map<u64, bool> loaded_xuids_;
++};
++
++}  // namespace rex::xam
+diff --git a/src/xam/leaderboard_store.cpp b/src/xam/leaderboard_store.cpp
+new file mode 100644
+index 0000000..1e57d4d
+--- /dev/null
++++ b/src/xam/leaderboard_store.cpp
+@@ -0,0 +1,95 @@
++#include "xam/leaderboard_store.h"
++
++#include <chrono>
++#include <format>
++
++#include <rex/logging/log_category.h>
++#include <rex/platform/file.h>
++
++namespace rex::xam {
++
++namespace {
++
++constexpr u64 kFileTimeUnixEpoch = 116444736000000000ull;
++
++}  // namespace
++
++LeaderboardStore::LeaderboardStore(std::filesystem::path user_content_root, u32 title_id,
++                                   std::u16string local_gamertag)
++    : user_content_root_(std::move(user_content_root)),
++      title_id_(title_id),
++      core_(title_id, std::move(local_gamertag)) {}
++
++LeaderboardStore::~LeaderboardStore() = default;
++
++std::filesystem::path LeaderboardStore::GetScorePath(u64 xuid) const {
++  return user_content_root_ / "leaderboard" / std::format("{:08X}", title_id_) /
++         std::format("{:016X}", xuid) / "stats.bin";
++}
++
++u64 LeaderboardStore::CurrentFileTime() {
++  const auto since_epoch = std::chrono::system_clock::now().time_since_epoch();
++  const u64 ticks =
++      static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch).count()) /
++      100ull;
++  return ticks + kFileTimeUnixEpoch;
++}
++
++bool LeaderboardStore::WriteViews(u64 xuid, std::span<const LeaderboardViewInput> views) {
++  if (!xuid || views.empty()) {
++    return false;
++  }
++  std::lock_guard lock(mutex_);
++  EnsureLoadedLocked(xuid);
++  if (!core_.WriteViews(xuid, views, CurrentFileTime())) {
++    return false;
++  }
++  if (!SaveLocked(xuid)) {
++    REXSYS_WARN("leaderboard score was accepted in memory but not saved for {:016X}", xuid);
++  }
++  return true;
++}
++
++bool LeaderboardStore::EncodeResults(u32 guest_buffer_address, u8* buffer, u32 buffer_size,
++                                     std::span<const LeaderboardColumnSpec> specs,
++                                     std::span<const u64> requested_xuids, bool by_rank, u64 pivot,
++                                     u32 max_rows, u32* required_size) {
++  std::lock_guard lock(mutex_);
++  for (u64 xuid : requested_xuids) {
++    EnsureLoadedLocked(xuid);
++  }
++  return core_.EncodeResults(guest_buffer_address, buffer, buffer_size, specs, requested_xuids,
++                             by_rank, pivot, max_rows, required_size);
++}
++
++void LeaderboardStore::EnsureLoadedLocked(u64 xuid) {
++  if (!xuid || loaded_xuids_.contains(xuid)) {
++    return;
++  }
++  loaded_xuids_[xuid] = LoadLocked(xuid);
++}
++
++bool LeaderboardStore::LoadLocked(u64 xuid) {
++  const std::filesystem::path path = GetScorePath(xuid);
++  auto bytes = rex::platform::ReadHostFile(path);
++  if (!bytes) {
++    return false;
++  }
++  if (!core_.Deserialize(xuid, *bytes)) {
++    REXSYS_WARN("leaderboard store is invalid: {}", path.string());
++    return false;
++  }
++  return true;
++}
++
++bool LeaderboardStore::SaveLocked(u64 xuid) const {
++  const std::vector<u8> bytes = core_.Serialize(xuid);
++  auto written = rex::platform::WriteHostFile(GetScorePath(xuid), bytes);
++  if (!written) {
++    REXSYS_WARN("leaderboard store write failed for {:016X}: {}", xuid, written.error().message);
++    return false;
++  }
++  return true;
++}
++
++}  // namespace rex::xam
+diff --git a/tests/unit/xam/leaderboard_provider_test.cpp b/tests/unit/xam/leaderboard_provider_test.cpp
+new file mode 100644
+index 0000000..c1ec09e
+--- /dev/null
++++ b/tests/unit/xam/leaderboard_provider_test.cpp
+@@ -0,0 +1,147 @@
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "rex_test.h"
++#include "xam/leaderboard_stats_core.h"
++
++namespace {
++
++using u8 = std::uint8_t;
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++
++using rex::xam::LeaderboardColumnSpec;
++using rex::xam::LeaderboardStatsCore;
++using rex::xam::LeaderboardValue;
++using rex::xam::LeaderboardViewInput;
++
++constexpr u64 kLocalXuid = 0xF000000000000003;
++constexpr u64 kSecondXuid = 0xF000000000000001;
++
++void PutBe32(u8* bytes, u32 value) {
++  bytes[0] = static_cast<u8>(value >> 24);
++  bytes[1] = static_cast<u8>(value >> 16);
++  bytes[2] = static_cast<u8>(value >> 8);
++  bytes[3] = static_cast<u8>(value);
++}
++
++void PutBe64(u8* bytes, u64 value) {
++  PutBe32(bytes, static_cast<u32>(value >> 32));
++  PutBe32(bytes + 4, static_cast<u32>(value));
++}
++
++u32 ReadBe32(const u8* bytes) {
++  return (static_cast<u32>(bytes[0]) << 24) | (static_cast<u32>(bytes[1]) << 16) |
++         (static_cast<u32>(bytes[2]) << 8) | static_cast<u32>(bytes[3]);
++}
++
++u64 ReadBe64(const u8* bytes) {
++  return (static_cast<u64>(ReadBe32(bytes)) << 32) | ReadBe32(bytes + 4);
++}
++
++u64 DoubleBits(double value) {
++  return std::bit_cast<u64>(value);
++}
++
++std::array<u8, rex::xam::kLeaderboardStatsSpecSize> MakeSpec(u32 view_id,
++                                                             std::initializer_list<u16> columns) {
++  std::array<u8, rex::xam::kLeaderboardStatsSpecSize> bytes{};
++  PutBe32(bytes.data(), view_id);
++  PutBe32(bytes.data() + 4, static_cast<u32>(columns.size()));
++  u32 offset = 8;
++  for (u16 column : columns) {
++    bytes[offset++] = static_cast<u8>(column >> 8);
++    bytes[offset++] = static_cast<u8>(column);
++  }
++  return bytes;
++}
++
++LeaderboardViewInput MakeView(u32 view_id, double elapsed_ms, u32 source) {
++  LeaderboardViewInput view;
++  view.view_id = view_id;
++  view.values.push_back({.column_id = 2, .value_type = 3, .value_bits = DoubleBits(elapsed_ms)});
++  view.values.push_back({.column_id = 1, .value_type = 1, .value_bits = source});
++  return view;
++}
++
++}  // namespace
++
++REX_TEST_CASE("leaderboard write payload uses the natural 24-byte title ABI",
++              "[xam][leaderboard][abi]") {
++  std::array<u8, 24> aligned{};
++  PutBe32(aligned.data(), 0x11223344);
++  PutBe64(aligned.data() + 8, kLocalXuid);
++  PutBe32(aligned.data() + 16, 1);
++  PutBe32(aligned.data() + 20, 0x30001000);
++
++  rex::xam::LeaderboardWritePayload parsed;
++  REQUIRE(rex::xam::ParseLeaderboardWritePayload(aligned, &parsed));
++  CHECK(parsed.session_object_ptr == 0x11223344);
++  CHECK(parsed.padding == 0);
++  CHECK(parsed.xuid == kLocalXuid);
++  CHECK(parsed.num_views == 1);
++  CHECK(parsed.views_ptr == 0x30001000);
++
++  std::array<u8, 20> packed{};
++  std::memcpy(packed.data(), aligned.data(), packed.size());
++  CHECK_FALSE(rex::xam::ParseLeaderboardWritePayload(packed, &parsed));
++}
++
++REX_TEST_CASE("leaderboard spec preserves view id and configured column candidates",
++              "[xam][leaderboard][spec]") {
++  const auto bytes = MakeSpec(16, {2, 1, 0x100});
++  LeaderboardColumnSpec spec;
++  REQUIRE(rex::xam::ParseLeaderboardColumnSpec(bytes.data(), bytes.size(), &spec));
++  CHECK(spec.view_id == 16);
++  CHECK(spec.column_ids == std::vector<u16>({2, 1, 0x100}));
++}
++
++REX_TEST_CASE("leaderboard provider persists fixture rows and emits non-empty guest records",
++              "[xam][leaderboard][fixture]") {
++  LeaderboardStatsCore store(rex::xam::kDeadSpaceIgnitionTitleId, u"Local Gamma");
++
++  const std::array first{MakeView(13, 42100.0, 3)};
++  const std::array second{MakeView(13, 39550.0, 7)};
++  REQUIRE(store.WriteViews(kSecondXuid, first, 1));
++  REQUIRE(store.WriteViews(kLocalXuid, second, 2));
++  const std::vector<u8> persisted = store.Serialize(kLocalXuid);
++  REQUIRE(persisted.size() > 32);
++
++  const auto spec_bytes = MakeSpec(13, {2, 1});
++  LeaderboardColumnSpec spec;
++  REQUIRE(rex::xam::ParseLeaderboardColumnSpec(spec_bytes.data(), spec_bytes.size(), &spec));
++  const std::array specs{spec};
++  const std::array xuids{kLocalXuid, kSecondXuid};
++  std::array<u8, 4096> output{};
++  u32 required = 0;
++  REQUIRE(store.EncodeResults(0x40000000, output.data(), output.size(), specs, xuids, true, 1, 10,
++                              &required));
++  REQUIRE(required <= output.size());
++  CHECK(ReadBe32(output.data()) == 1);
++  CHECK(ReadBe32(output.data() + 8) == 13);
++  CHECK(ReadBe32(output.data() + 12) == 1);
++
++  const u32 rows = ReadBe32(output.data() + 12);
++  const u32 rows_ptr = ReadBe32(output.data() + 20);
++  REQUIRE(rows == 2);
++  REQUIRE(rows_ptr >= 0x40000000);
++  const u8* first_row = output.data() + (rows_ptr - 0x40000000);
++  CHECK(ReadBe64(first_row) == kLocalXuid);
++  CHECK(ReadBe32(first_row + 8) == 1);
++  CHECK(ReadBe64(first_row + 16) != 0);
++  CHECK(ReadBe32(first_row + 40) >= 0x40000000);
++
++  LeaderboardStatsCore reloaded(rex::xam::kDeadSpaceIgnitionTitleId, u"Local Gamma");
++  REQUIRE(reloaded.Deserialize(kLocalXuid, persisted));
++  REQUIRE(reloaded.Deserialize(kSecondXuid, store.Serialize(kSecondXuid)));
++  std::array<u8, 4096> reloaded_output{};
++  REQUIRE(reloaded.EncodeResults(0x40000000, reloaded_output.data(), reloaded_output.size(), specs,
++                                 xuids, true, 1, 10, &required));
++  CHECK(ReadBe32(reloaded_output.data() + 12) == 2);
++  const u32 reloaded_rows_ptr = ReadBe32(reloaded_output.data() + 20);
++  const u8* reloaded_first_row = reloaded_output.data() + (reloaded_rows_ptr - 0x40000000);
++  CHECK(ReadBe64(reloaded_first_row) == kLocalXuid);
++}
+diff --git a/tests/standalone/CMakeLists.txt b/tests/standalone/CMakeLists.txt
+new file mode 100644
+index 0000000..b1ce275
+--- /dev/null
++++ b/tests/standalone/CMakeLists.txt
+@@ -0,0 +1,14 @@
++cmake_minimum_required(VERSION 3.25)
++project(leaderboard_stats_core_test LANGUAGES CXX)
++
++set(CMAKE_CXX_STANDARD 23)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++
++add_executable(leaderboard_stats_core_test
++  leaderboard_core_test.cpp
++  ../../src/xam/leaderboard_stats_core.cpp
++)
++target_include_directories(leaderboard_stats_core_test PRIVATE ../../src)
++add_test(NAME leaderboard_stats_core_test COMMAND leaderboard_stats_core_test)
++
++enable_testing()
+diff --git a/tests/standalone/leaderboard_core_test.cpp b/tests/standalone/leaderboard_core_test.cpp
+new file mode 100644
+index 0000000..1732635
+--- /dev/null
++++ b/tests/standalone/leaderboard_core_test.cpp
+@@ -0,0 +1,130 @@
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <initializer_list>
++#include <vector>
++
++#include "xam/leaderboard_stats_core.h"
++
++namespace {
++
++using u8 = std::uint8_t;
++using u16 = std::uint16_t;
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++
++constexpr u64 kLocalXuid = 0xF000000000000003;
++constexpr u64 kSecondXuid = 0xF000000000000001;
++
++void Check(bool condition, const char* message) {
++  if (!condition) {
++    std::fprintf(stderr, "FAIL: %s\n", message);
++    std::exit(1);
++  }
++}
++
++void PutBe32(u8* bytes, u32 value) {
++  bytes[0] = static_cast<u8>(value >> 24);
++  bytes[1] = static_cast<u8>(value >> 16);
++  bytes[2] = static_cast<u8>(value >> 8);
++  bytes[3] = static_cast<u8>(value);
++}
++
++void PutBe64(u8* bytes, u64 value) {
++  PutBe32(bytes, static_cast<u32>(value >> 32));
++  PutBe32(bytes + 4, static_cast<u32>(value));
++}
++
++u32 ReadBe32(const u8* bytes) {
++  return (static_cast<u32>(bytes[0]) << 24) | (static_cast<u32>(bytes[1]) << 16) |
++         (static_cast<u32>(bytes[2]) << 8) | static_cast<u32>(bytes[3]);
++}
++
++u64 ReadBe64(const u8* bytes) {
++  return (static_cast<u64>(ReadBe32(bytes)) << 32) | ReadBe32(bytes + 4);
++}
++
++u64 DoubleBits(double value) {
++  return std::bit_cast<u64>(value);
++}
++
++std::array<u8, rex::xam::kLeaderboardStatsSpecSize> MakeSpec(u32 view_id,
++                                                             std::initializer_list<u16> columns) {
++  std::array<u8, rex::xam::kLeaderboardStatsSpecSize> bytes{};
++  PutBe32(bytes.data(), view_id);
++  PutBe32(bytes.data() + 4, static_cast<u32>(columns.size()));
++  u32 offset = 8;
++  for (u16 column : columns) {
++    bytes[offset++] = static_cast<u8>(column >> 8);
++    bytes[offset++] = static_cast<u8>(column);
++  }
++  return bytes;
++}
++
++rex::xam::LeaderboardViewInput MakeView(double elapsed_ms, u32 source) {
++  rex::xam::LeaderboardViewInput view;
++  view.view_id = 13;
++  view.values.push_back({.column_id = 2, .value_type = 3, .value_bits = DoubleBits(elapsed_ms)});
++  view.values.push_back({.column_id = 1, .value_type = 1, .value_bits = source});
++  return view;
++}
++
++}  // namespace
++
++int main() {
++  std::array<u8, 24> payload{};
++  PutBe32(payload.data(), 0x11223344);
++  PutBe64(payload.data() + 8, kLocalXuid);
++  PutBe32(payload.data() + 16, 1);
++  PutBe32(payload.data() + 20, 0x30001000);
++  rex::xam::LeaderboardWritePayload parsed_payload;
++  Check(rex::xam::ParseLeaderboardWritePayload(payload, &parsed_payload), "24-byte payload");
++  Check(parsed_payload.xuid == kLocalXuid, "aligned xuid");
++  Check(parsed_payload.num_views == 1, "aligned view count");
++  Check(parsed_payload.views_ptr == 0x30001000, "aligned views pointer");
++  std::array<u8, 20> packed{};
++  std::memcpy(packed.data(), payload.data(), packed.size());
++  Check(!rex::xam::ParseLeaderboardWritePayload(packed, &parsed_payload),
++        "packed 20-byte request must fail");
++
++  const auto spec_bytes = MakeSpec(13, {2, 1});
++  rex::xam::LeaderboardColumnSpec spec;
++  Check(rex::xam::ParseLeaderboardColumnSpec(spec_bytes.data(), spec_bytes.size(), &spec),
++        "spec parse");
++  Check(spec.view_id == 13 && spec.column_ids == std::vector<u16>({2, 1}), "spec fields");
++
++  rex::xam::LeaderboardStatsCore store(rex::xam::kDeadSpaceIgnitionTitleId, u"Local Gamma");
++  const std::array first{MakeView(42100.0, 3)};
++  const std::array second{MakeView(39550.0, 7)};
++  Check(store.WriteViews(kSecondXuid, first, 1), "first score");
++  Check(store.WriteViews(kLocalXuid, second, 2), "second score");
++
++  const std::array specs{spec};
++  const std::array xuids{kLocalXuid, kSecondXuid};
++  std::array<u8, 4096> output{};
++  u32 required = 0;
++  Check(store.EncodeResults(0x40000000, output.data(), output.size(), specs, xuids, true, 1, 10,
++                            &required),
++        "encode results");
++  Check(ReadBe32(output.data()) == 1, "one result view");
++  Check(ReadBe32(output.data() + 8) == 13, "view id");
++  Check(ReadBe32(output.data() + 12) == 2, "two result rows");
++  const u32 rows_ptr = ReadBe32(output.data() + 20);
++  const u8* first_row = output.data() + (rows_ptr - 0x40000000);
++  Check(ReadBe64(first_row) == kLocalXuid, "ascending best-time order");
++  Check(ReadBe32(first_row + 8) == 1, "rank");
++
++  const auto persisted = store.Serialize(kLocalXuid);
++  Check(persisted.size() > 32, "persistent store");
++  rex::xam::LeaderboardStatsCore reloaded(rex::xam::kDeadSpaceIgnitionTitleId, u"Local Gamma");
++  Check(reloaded.Deserialize(kLocalXuid, persisted), "reload store");
++  std::array<u8, 4096> reloaded_output{};
++  Check(reloaded.EncodeResults(0x40000000, reloaded_output.data(), reloaded_output.size(), specs,
++                               std::array{kLocalXuid}, true, 1, 10, &required),
++        "reloaded query");
++  Check(ReadBe32(reloaded_output.data() + 12) == 1, "reloaded row");
++  return 0;
++}

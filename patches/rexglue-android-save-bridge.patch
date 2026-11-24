@@ -1,0 +1,1349 @@
+diff --git a/src/kernel/object/file_object.cpp b/src/kernel/object/file_object.cpp
+index c153d37..4e8d711 100644
+--- a/src/kernel/object/file_object.cpp
++++ b/src/kernel/object/file_object.cpp
+@@ -267,6 +267,9 @@ X_STATUS FileObject::Write(TitleRuntime& runtime, u32 buffer_address, u32 buffer
+       byte_offset);
+   if (written) {
+     bytes_written = *written;
++    if (XSUCCEEDED(result) && bytes_written != buffer_length) {
++      result = X_STATUS_UNSUCCESSFUL;
++    }
+   } else {
+     result = ToXStatus(written.error());
+   }
+diff --git a/src/xam/content_manager.cpp b/src/xam/content_manager.cpp
+index 3891b05..d1a4a78 100644
+--- a/src/xam/content_manager.cpp
++++ b/src/xam/content_manager.cpp
+@@ -107,6 +107,40 @@ namespace {
+ 
+ constexpr std::string_view kGameUserContentDirName = "profile";
+ 
++kernel::X_RESULT SavedGameHostErrorToXResult(save_bridge::HostError error) {
++  using save_bridge::HostError;
++  switch (error) {
++    case HostError::kNone:
++      return kernel::X_ERROR_SUCCESS;
++    case HostError::kInvalidUser:
++      return kernel::X_ERROR_NOT_LOGGED_ON;
++    case HostError::kInvalidOwner:
++      return kernel::X_ERROR_ACCESS_DENIED;
++    case HostError::kInvalidTitle:
++    case HostError::kInvalidContentType:
++    case HostError::kInvalidRootName:
++    case HostError::kInvalidPackageName:
++    case HostError::kInvalidInnerName:
++      return kernel::X_ERROR_INVALID_PARAMETER;
++    case HostError::kInvalidDevice:
++      return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
++    case HostError::kAlreadyExists:
++      return kernel::X_ERROR_ALREADY_EXISTS;
++    case HostError::kNotFound:
++      return kernel::X_ERROR_FILE_NOT_FOUND;
++    case HostError::kOpenHandle:
++      return kernel::X_ERROR_ACCESS_DENIED;
++    case HostError::kHeaderSize:
++    case HostError::kHeaderMismatch:
++    case HostError::kPayloadMissing:
++    case HostError::kShortWrite:
++    case HostError::kIo:
++    case HostError::kAtomicRename:
++      return kernel::X_ERROR_FUNCTION_FAILED;
++  }
++  return kernel::X_ERROR_FUNCTION_FAILED;
++}
++
+ }  // namespace
+ 
+ ContentManager::ContentManager(const XAMTitle& title, rex::xam::UserProfile& user_profile)
+@@ -320,6 +354,71 @@ Result<void> ContentManager::CreateContent(const std::string_view root_name, u64
+   return Ok();
+ }
+ 
++Result<void> ContentManager::CreateSavedGameContent(const std::string_view root_name, u64 xuid,
++                                                    const kernel::XCONTENT_AGGREGATE_DATA& data,
++                                                    bool replace_existing) {
++  {
++    std::lock_guard lock(mutex_);
++    if (open_packages_.count(string::StringKeyIgnoreCase(root_name)) ||
++        pending_saved_games_.count(string::StringKeyIgnoreCase(root_name))) {
++      return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
++    }
++  }
++
++  const u64 owner_xuid =
++      (data.xuid != static_cast<u64>(-1) && data.xuid != 0) ? static_cast<u64>(data.xuid) : xuid;
++  save_bridge::Request request;
++  request.user_index = 0;
++  request.local_xuid = xuid;
++  request.owner_xuid = owner_xuid;
++  request.device_id = data.device_id;
++  request.title_id = GetTitleID();
++  request.content_type = static_cast<u32>(static_cast<kernel::XContentType>(data.content_type));
++  request.root_name = std::string(root_name);
++  request.package_name = data.GetFileName();
++  request.inner_name = "vt3_save.bin";
++  request.user_data_root = root_path_;
++
++  auto validated = save_bridge::Validate(request);
++  if (!validated) {
++    return Err(kernel::XResultError(SavedGameHostErrorToXResult(validated.error())));
++  }
++
++  if (validated->final_package != ResolvePackagePath(xuid, data)) {
++    return Err(kernel::XResultError(kernel::X_ERROR_INVALID_PARAMETER));
++  }
++
++  kernel::XCONTENT_AGGREGATE_DATA normalized = data;
++  normalized.device_id = save_bridge::kPrivateHardDiskDeviceID;
++  normalized.content_type = kernel::XContentType::kSavedGame;
++  normalized.title_id = request.title_id;
++  normalized.xuid = xuid;
++  normalized.SetFileName("SaveGame");
++
++  const auto header = std::span<const u8>(reinterpret_cast<const u8*>(&normalized),
++                                          sizeof(kernel::XCONTENT_AGGREGATE_DATA));
++  auto transaction = save_bridge::Transaction::Begin(*validated, header, replace_existing);
++  if (!transaction) {
++    return Err(kernel::XResultError(SavedGameHostErrorToXResult(transaction.error())));
++  }
++
++  auto package = std::make_unique<ContentPackage>(title_.file_system, ++device_count_, root_name,
++                                                  normalized, transaction->staged_package());
++
++  {
++    std::lock_guard lock(mutex_);
++    if (open_packages_.count(string::StringKeyIgnoreCase(root_name)) ||
++        pending_saved_games_.count(string::StringKeyIgnoreCase(root_name))) {
++      return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
++    }
++    const auto key = string::StringKeyIgnoreCase::Create(root_name);
++    pending_saved_games_.emplace(
++        key, std::make_unique<save_bridge::Transaction>(std::move(*transaction)));
++    open_packages_.emplace(string::StringKeyIgnoreCase::Create(root_name), std::move(package));
++  }
++  return Ok();
++}
++
+ Result<u32> ContentManager::OpenContent(const std::string_view root_name, u64 xuid,
+                                         const kernel::XCONTENT_AGGREGATE_DATA& data) {
+   {
+@@ -354,6 +453,33 @@ Result<u32> ContentManager::OpenContent(const std::string_view root_name, u64 xu
+ }
+ 
+ Result<void> ContentManager::CloseContent(const std::string_view root_name) {
++  std::unique_ptr<save_bridge::Transaction> pending;
++  {
++    std::lock_guard lock(mutex_);
++    auto pending_it = pending_saved_games_.find(string::StringKeyIgnoreCase(root_name));
++    if (pending_it != pending_saved_games_.end()) {
++      if (CountOpenedFilesFromContent(root_name) != 0) {
++        return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
++      }
++      pending = std::move(pending_it->second);
++      pending_saved_games_.erase(pending_it);
++    }
++  }
++
++  if (pending) {
++    auto package = DetachPackage(root_name);
++    if (!package) {
++      return Err(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
++    }
++    package.reset();
++    if (auto committed = pending->Finalize(0); !committed) {
++      pending->Abort();
++      return Err(kernel::XResultError(SavedGameHostErrorToXResult(committed.error())));
++    }
++    NotifyContentChanged();
++    return Ok();
++  }
++
+   std::string open_root_name;
+   {
+     std::lock_guard lock(mutex_);
+@@ -368,6 +494,37 @@ Result<void> ContentManager::CloseContent(const std::string_view root_name) {
+   return Ok();
+ }
+ 
++Result<void> ContentManager::FlushContent(const std::string_view root_name) {
++  const std::optional<std::string> resolved_path =
++      title_.file_system.FindLink(std::string(root_name) + ':');
++  if (!resolved_path || resolved_path->empty()) {
++    return Err(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
++  }
++
++  const std::string_view root = *resolved_path;
++  for (const kernel::Pinned<kernel::FileObject>& file : title_.objects.All<kernel::FileObject>()) {
++    const std::string file_path = file->GetAbsolutePath();
++    if (!rex::string::utf8_starts_with_case(file_path, root)) {
++      continue;
++    }
++    auto flushed = file->file->Flush();
++    if (!flushed) {
++      return Err(kernel::XResultError(
++          kernel::ToXResult(flushed.error(), kernel::X_ERROR_FUNCTION_FAILED)));
++    }
++  }
++
++  std::lock_guard lock(mutex_);
++  auto pending = pending_saved_games_.find(string::StringKeyIgnoreCase(root_name));
++  if (pending != pending_saved_games_.end()) {
++    auto synced = pending->second->Sync();
++    if (!synced) {
++      return Err(kernel::XResultError(SavedGameHostErrorToXResult(synced.error())));
++    }
++  }
++  return Ok();
++}
++
+ Result<std::vector<u8>> ContentManager::GetContentThumbnail(
+     u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) {
+   auto package_path = ResolvePackagePath(xuid, data);
+@@ -414,6 +571,12 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
+       return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+     }
+ 
++    for (const auto& entry : pending_saved_games_) {
++      if (entry.second->final_package() == package_path) {
++        return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
++      }
++    }
++
+     std::error_code ec;
+     auto dir_removed = std::filesystem::remove_all(package_path, ec);
+     if (ec ||
+@@ -491,6 +654,30 @@ void ContentManager::CloseOpenedFilesFromContent(const std::string_view root_nam
+   }
+ }
+ 
++std::size_t ContentManager::CountOpenedFilesFromContent(const std::string_view root_name) {
++  const std::optional<std::string> resolved_path =
++      title_.file_system.FindLink(std::string(root_name) + ':');
++  if (!resolved_path || resolved_path->empty()) {
++    return 0;
++  }
++
++  const auto is_separator = [](char c) { return c == '\\' || c == '/'; };
++  const std::string_view root = *resolved_path;
++  std::size_t count = 0;
++  for (const kernel::Pinned<kernel::IOpenedFile>& file :
++       title_.objects.All<kernel::IOpenedFile>()) {
++    const std::string file_path = file->GetAbsolutePath();
++    if (!rex::string::utf8_starts_with_case(file_path, root)) {
++      continue;
++    }
++    const std::string_view rest = std::string_view(file_path).substr(root.size());
++    if (rest.empty() || is_separator(rest.front()) || is_separator(root.back())) {
++      ++count;
++    }
++  }
++  return count;
++}
++
+ Result<u32> ContentManager::GetContentDeviceID(const std::string_view root_name) const {
+   std::lock_guard lock(mutex_);
+   auto it = open_packages_.find(string::StringKeyIgnoreCase(root_name));
+diff --git a/src/xam/content_manager.h b/src/xam/content_manager.h
+index 9f4e857..147e98d 100644
+--- a/src/xam/content_manager.h
++++ b/src/xam/content_manager.h
+@@ -31,6 +31,7 @@
+ #include <rex/kernel/types/status.h>
+ #include <rex/string/text.h>
+ #include <rex/xam/user_profile.h>
++#include "xam/saved_game_host_contract.h"
+ 
+ namespace rex {
+ namespace kernel {
+@@ -93,9 +94,13 @@ class ContentManager final : public rex::xam::IContentManager {
+   bool HasContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) override;
+   [[nodiscard]] Result<void> CreateContent(std::string_view root_name, u64 xuid,
+                                            const kernel::XCONTENT_AGGREGATE_DATA& data) override;
++  [[nodiscard]] Result<void> CreateSavedGameContent(
++      std::string_view root_name, u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
++      bool replace_existing);
+   [[nodiscard]] Result<u32> OpenContent(std::string_view root_name, u64 xuid,
+                                         const kernel::XCONTENT_AGGREGATE_DATA& data) override;
+   [[nodiscard]] Result<void> CloseContent(std::string_view root_name) override;
++  [[nodiscard]] Result<void> FlushContent(std::string_view root_name);
+   [[nodiscard]] Result<std::vector<u8>> GetContentThumbnail(
+       u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) override;
+   [[nodiscard]] Result<void> SetContentThumbnail(u64 xuid,
+@@ -169,6 +174,7 @@ class ContentManager final : public rex::xam::IContentManager {
+   void NotifyContentChanged();
+ 
+   std::unique_ptr<ContentPackage> DetachPackage(const std::string_view root_name);
++  std::size_t CountOpenedFilesFromContent(std::string_view root_name);
+ 
+   XAMTitle title_;
+   std::atomic<int> device_count_{0};
+@@ -179,6 +185,10 @@ class ContentManager final : public rex::xam::IContentManager {
+   std::unordered_map<string::StringKeyIgnoreCase, std::unique_ptr<ContentPackage>,
+                      string::StringKeyIgnoreCase::Hash>
+       open_packages_;
++  std::unordered_map<string::StringKeyIgnoreCase,
++                     std::unique_ptr<save_bridge::Transaction>,
++                     string::StringKeyIgnoreCase::Hash>
++      pending_saved_games_;
+   mutable std::optional<std::vector<EnableEntry>> enable_entries_;
+   std::vector<std::pair<u64, std::shared_ptr<rex::MoveOnlyFunction<void()>>>> listeners_;
+   u64 listener_serial_ = 0;
+diff --git a/src/xam/saved_game_host_contract.cpp b/src/xam/saved_game_host_contract.cpp
+new file mode 100644
+index 0000000..a569126
+--- /dev/null
++++ b/src/xam/saved_game_host_contract.cpp
+@@ -0,0 +1,569 @@
++#include "xam/saved_game_host_contract.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <climits>
++#include <cstring>
++#include <format>
++#include <fstream>
++#include <string_view>
++#include <system_error>
++
++#if defined(_WIN32)
++#include <fcntl.h>
++#include <io.h>
++#include <process.h>
++#include <share.h>
++#include <sys/stat.h>
++#else
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace rex::xam::save_bridge {
++namespace {
++
++using Status = std::expected<void, HostError>;
++
++bool AsciiEqualIgnoreCase(std::string_view left, std::string_view right) {
++  if (left.size() != right.size()) {
++    return false;
++  }
++  for (std::size_t i = 0; i < left.size(); ++i) {
++    char a = left[i];
++    char b = right[i];
++    if (a >= 'A' && a <= 'Z') {
++      a = static_cast<char>(a - 'A' + 'a');
++    }
++    if (b >= 'A' && b <= 'Z') {
++      b = static_cast<char>(b - 'A' + 'a');
++    }
++    if (a != b) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::string MakeSuffix() {
++  static std::atomic<std::uint64_t> serial{0};
++#if defined(_WIN32)
++  const auto process_id = static_cast<unsigned long>(_getpid());
++#else
++  const auto process_id = static_cast<unsigned long>(getpid());
++#endif
++  const auto ticks =
++      static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
++  return std::format("{}-{}-{}", process_id, ticks, serial.fetch_add(1));
++}
++
++std::ptrdiff_t NativeWrite(int handle, std::span<const std::uint8_t> bytes) {
++#if defined(_WIN32)
++  if (bytes.size() > static_cast<std::size_t>(INT_MAX)) {
++    return -1;
++  }
++  return static_cast<std::ptrdiff_t>(
++      _write(handle, bytes.data(), static_cast<unsigned int>(bytes.size())));
++#else
++  return static_cast<std::ptrdiff_t>(write(handle, bytes.data(), bytes.size()));
++#endif
++}
++
++void NativeClose(int handle) {
++#if defined(_WIN32)
++  _close(handle);
++#else
++  close(handle);
++#endif
++}
++
++int NativeOpenWrite(const std::filesystem::path& path, bool truncate) {
++#if defined(_WIN32)
++  int flags = _O_WRONLY | _O_CREAT | _O_BINARY;
++  flags |= truncate ? _O_TRUNC : _O_APPEND;
++  int handle = -1;
++  if (_wsopen_s(&handle, path.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0) {
++    return -1;
++  }
++  return handle;
++#else
++  int flags = O_WRONLY | O_CREAT | O_CLOEXEC;
++  flags |= truncate ? O_TRUNC : O_APPEND;
++  return open(path.c_str(), flags, 0644);
++#endif
++}
++
++int NativeOpenRead(const std::filesystem::path& path) {
++#if defined(_WIN32)
++  int handle = -1;
++  if (_wsopen_s(&handle, path.c_str(), _O_RDONLY | _O_BINARY, _SH_DENYNO, 0) != 0) {
++    return -1;
++  }
++  return handle;
++#else
++  return open(path.c_str(), O_RDONLY | O_CLOEXEC);
++#endif
++}
++
++Status SyncHandle(int handle) {
++#if defined(_WIN32)
++  return _commit(handle) == 0 ? Status{} : std::unexpected(HostError::kIo);
++#else
++  return fsync(handle) == 0 ? Status{} : std::unexpected(HostError::kIo);
++#endif
++}
++
++Status SyncPath(const std::filesystem::path& path) {
++#if defined(_WIN32)
++  int handle = -1;
++  if (_wsopen_s(&handle, path.c_str(), _O_RDWR | _O_BINARY, _SH_DENYNO, 0) != 0) {
++    return std::unexpected(HostError::kIo);
++  }
++#else
++  const int handle = NativeOpenRead(path);
++  if (handle < 0) {
++    return std::unexpected(HostError::kIo);
++  }
++#endif
++  const Status result = SyncHandle(handle);
++  NativeClose(handle);
++  return result;
++}
++
++Status SyncDirectory(const std::filesystem::path& path) {
++#if defined(_WIN32)
++  (void)path;
++  return {};
++#else
++  const int handle = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
++  if (handle < 0) {
++    return std::unexpected(HostError::kIo);
++  }
++  const Status result = SyncHandle(handle);
++  NativeClose(handle);
++  return result;
++#endif
++}
++
++Status WriteFileExact(const std::filesystem::path& path, std::span<const std::uint8_t> bytes) {
++  std::error_code ec;
++  std::filesystem::create_directories(path.parent_path(), ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++
++  const int handle = NativeOpenWrite(path, true);
++  if (handle < 0) {
++    return std::unexpected(HostError::kIo);
++  }
++
++  const auto written = WriteExact(
++      bytes, [handle](std::span<const std::uint8_t> chunk) { return NativeWrite(handle, chunk); });
++  Status result = written;
++  if (result) {
++    result = SyncHandle(handle);
++  }
++  NativeClose(handle);
++  return result;
++}
++
++Status VerifyHeader(const std::filesystem::path& path, std::span<const std::uint8_t> expected) {
++  if (expected.size() != kSavedGameHeaderSize) {
++    return std::unexpected(HostError::kHeaderSize);
++  }
++  std::error_code ec;
++  if (!std::filesystem::is_regular_file(path, ec) || ec) {
++    return std::unexpected(HostError::kNotFound);
++  }
++  const std::uintmax_t size = std::filesystem::file_size(path, ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++  if (size != expected.size()) {
++    return std::unexpected(HostError::kHeaderSize);
++  }
++  std::ifstream file(path, std::ios::binary);
++  if (!file) {
++    return std::unexpected(HostError::kIo);
++  }
++  std::array<std::uint8_t, kSavedGameHeaderSize> actual{};
++  if (!file.read(reinterpret_cast<char*>(actual.data()),
++                 static_cast<std::streamsize>(actual.size()))) {
++    return std::unexpected(HostError::kHeaderSize);
++  }
++  if (!std::equal(actual.begin(), actual.end(), expected.begin(), expected.end())) {
++    return std::unexpected(HostError::kHeaderMismatch);
++  }
++  return {};
++}
++
++bool PathExists(const std::filesystem::path& path, std::error_code& ec) {
++  const auto status = std::filesystem::symlink_status(path, ec);
++  if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) {
++    ec.clear();
++    return false;
++  }
++  if (ec) {
++    return false;
++  }
++  return status.type() != std::filesystem::file_type::not_found;
++}
++
++}  // namespace
++
++const char* HostErrorName(HostError error) noexcept {
++  switch (error) {
++    case HostError::kNone:
++      return "none";
++    case HostError::kInvalidUser:
++      return "invalid user";
++    case HostError::kInvalidOwner:
++      return "foreign owner";
++    case HostError::kInvalidTitle:
++      return "foreign title";
++    case HostError::kInvalidContentType:
++      return "invalid content type";
++    case HostError::kInvalidDevice:
++      return "invalid device";
++    case HostError::kInvalidRootName:
++      return "invalid root name";
++    case HostError::kInvalidPackageName:
++      return "invalid package name";
++    case HostError::kInvalidInnerName:
++      return "invalid inner name";
++    case HostError::kAlreadyExists:
++      return "already exists";
++    case HostError::kNotFound:
++      return "not found";
++    case HostError::kHeaderSize:
++      return "invalid header size";
++    case HostError::kHeaderMismatch:
++      return "header mismatch";
++    case HostError::kPayloadMissing:
++      return "payload missing";
++    case HostError::kOpenHandle:
++      return "open handle";
++    case HostError::kShortWrite:
++      return "short write";
++    case HostError::kIo:
++      return "host IO failure";
++    case HostError::kAtomicRename:
++      return "atomic rename failure";
++  }
++  return "unknown";
++}
++
++std::expected<ValidatedRequest, HostError> Validate(const Request& request) {
++  if (request.user_index != 0) {
++    return std::unexpected(HostError::kInvalidUser);
++  }
++  if (request.local_xuid == 0 || request.owner_xuid != request.local_xuid) {
++    return std::unexpected(HostError::kInvalidOwner);
++  }
++  if (request.title_id != kDeadSpaceIgnitionTitleID) {
++    return std::unexpected(HostError::kInvalidTitle);
++  }
++  if (request.content_type != kSavedGameContentType) {
++    return std::unexpected(HostError::kInvalidContentType);
++  }
++  if (request.device_id != kPrivateHardDiskDeviceID) {
++    return std::unexpected(HostError::kInvalidDevice);
++  }
++  if (!AsciiEqualIgnoreCase(request.root_name, "savedrive") ||
++      request.root_name.find_first_of("\\/:") != std::string::npos) {
++    return std::unexpected(HostError::kInvalidRootName);
++  }
++  if (!AsciiEqualIgnoreCase(request.package_name, "SaveGame") ||
++      request.package_name.find("..") != std::string::npos ||
++      request.package_name.find_first_of("\\/:") != std::string::npos) {
++    return std::unexpected(HostError::kInvalidPackageName);
++  }
++  if (!AsciiEqualIgnoreCase(request.inner_name, "vt3_save.bin") ||
++      request.inner_name.find("..") != std::string::npos ||
++      request.inner_name.find_first_of("\\/") != std::string::npos) {
++    return std::unexpected(HostError::kInvalidInnerName);
++  }
++  if (request.user_data_root.empty()) {
++    return std::unexpected(HostError::kIo);
++  }
++
++  ValidatedRequest result;
++  result.xuid = request.local_xuid;
++  result.user_data_root = request.user_data_root;
++  result.final_package = request.user_data_root / std::format("{:016X}", request.local_xuid) /
++                         std::format("{:08X}", request.title_id) /
++                         std::format("{:08X}", request.content_type) / "SaveGame";
++  result.final_header = request.user_data_root / std::format("{:016X}", request.local_xuid) /
++                        std::format("{:08X}", request.title_id) / "Headers" /
++                        std::format("{:08X}", request.content_type) / "SaveGame.header";
++  return result;
++}
++
++std::expected<void, HostError> WriteExact(std::span<const std::uint8_t> bytes,
++                                          const WriteCallback& writer) {
++  if (!writer) {
++    return std::unexpected(HostError::kIo);
++  }
++  const std::ptrdiff_t written = writer(bytes);
++  if (written < 0) {
++    return std::unexpected(HostError::kIo);
++  }
++  if (static_cast<std::size_t>(written) != bytes.size()) {
++    return std::unexpected(HostError::kShortWrite);
++  }
++  return {};
++}
++
++Transaction::Transaction(Transaction&& other) noexcept
++    : stage_package_(std::move(other.stage_package_)),
++      stage_header_(std::move(other.stage_header_)),
++      final_package_(std::move(other.final_package_)),
++      final_header_(std::move(other.final_header_)),
++      package_backup_(std::move(other.package_backup_)),
++      header_backup_(std::move(other.header_backup_)),
++      expected_header_(other.expected_header_),
++      suffix_(std::move(other.suffix_)),
++      replace_existing_(other.replace_existing_),
++      finalized_(other.finalized_) {
++  other.stage_package_.clear();
++  other.stage_header_.clear();
++  other.finalized_ = true;
++}
++
++Transaction& Transaction::operator=(Transaction&& other) noexcept {
++  if (this != &other) {
++    Abort();
++    stage_package_ = std::move(other.stage_package_);
++    stage_header_ = std::move(other.stage_header_);
++    final_package_ = std::move(other.final_package_);
++    final_header_ = std::move(other.final_header_);
++    package_backup_ = std::move(other.package_backup_);
++    header_backup_ = std::move(other.header_backup_);
++    expected_header_ = other.expected_header_;
++    suffix_ = std::move(other.suffix_);
++    replace_existing_ = other.replace_existing_;
++    finalized_ = other.finalized_;
++    other.stage_package_.clear();
++    other.stage_header_.clear();
++    other.finalized_ = true;
++  }
++  return *this;
++}
++
++Transaction::~Transaction() {
++  Abort();
++}
++
++std::expected<Transaction, HostError> Transaction::Begin(const ValidatedRequest& request,
++                                                         std::span<const std::uint8_t> header,
++                                                         bool replace_existing) {
++  if (header.size() != kSavedGameHeaderSize) {
++    return std::unexpected(HostError::kHeaderSize);
++  }
++
++  std::error_code ec;
++  const bool package_exists = PathExists(request.final_package, ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++  const bool header_exists = PathExists(request.final_header, ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++  if (!replace_existing && (package_exists || header_exists)) {
++    return std::unexpected(HostError::kAlreadyExists);
++  }
++
++  std::filesystem::create_directories(request.final_package.parent_path(), ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++  std::filesystem::create_directories(request.final_header.parent_path(), ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++
++  Transaction transaction;
++  transaction.final_package_ = request.final_package;
++  transaction.final_header_ = request.final_header;
++  transaction.suffix_ = MakeSuffix();
++  transaction.replace_existing_ = replace_existing;
++  std::copy(header.begin(), header.end(), transaction.expected_header_.begin());
++  transaction.stage_package_ =
++      request.final_package.parent_path() / std::format(".SaveGame.bridge-{}", transaction.suffix_);
++  transaction.stage_header_ = request.final_header.parent_path() /
++                              std::format(".SaveGame.header.bridge-{}", transaction.suffix_);
++  transaction.package_backup_ =
++      request.final_package.parent_path() / std::format(".SaveGame.backup-{}", transaction.suffix_);
++  transaction.header_backup_ = request.final_header.parent_path() /
++                               std::format(".SaveGame.header.backup-{}", transaction.suffix_);
++
++  std::filesystem::remove_all(transaction.stage_package_, ec);
++  ec.clear();
++  std::filesystem::remove(transaction.stage_header_, ec);
++  ec.clear();
++  if (!std::filesystem::create_directory(transaction.stage_package_, ec) || ec) {
++    return std::unexpected(HostError::kIo);
++  }
++  if (auto written = WriteFileExact(transaction.stage_header_, header); !written) {
++    transaction.Abort();
++    return std::unexpected(written.error());
++  }
++  if (auto synced = SyncDirectory(transaction.stage_package_.parent_path()); !synced) {
++    transaction.Abort();
++    return std::unexpected(synced.error());
++  }
++  if (auto synced = SyncDirectory(transaction.stage_header_.parent_path()); !synced) {
++    transaction.Abort();
++    return std::unexpected(synced.error());
++  }
++  return transaction;
++}
++
++std::expected<void, HostError> Transaction::WritePayload(std::span<const std::uint8_t> payload) {
++  if (payload.empty()) {
++    return std::unexpected(HostError::kPayloadMissing);
++  }
++  return WriteFileExact(stage_package_ / "vt3_save.bin", payload);
++}
++
++std::expected<void, HostError> Transaction::Sync() {
++  auto synced_header = SyncPath(stage_header_);
++  if (!synced_header) {
++    return synced_header;
++  }
++  auto synced_package_dir = SyncDirectory(stage_package_);
++  if (!synced_package_dir) {
++    return synced_package_dir;
++  }
++  return SyncDirectory(stage_header_.parent_path());
++}
++
++std::expected<void, HostError> Transaction::VerifyForCommit() const {
++  if (auto verified = VerifyHeader(stage_header_, expected_header_); !verified) {
++    return verified;
++  }
++
++  std::error_code ec;
++  const std::filesystem::path payload = stage_package_ / "vt3_save.bin";
++  if (!std::filesystem::is_regular_file(payload, ec) || ec) {
++    return std::unexpected(HostError::kPayloadMissing);
++  }
++  const std::uintmax_t payload_size = std::filesystem::file_size(payload, ec);
++  if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++  if (payload_size == 0) {
++    return std::unexpected(HostError::kPayloadMissing);
++  }
++  return {};
++}
++
++std::expected<void, HostError> Transaction::Finalize(std::size_t open_handles) {
++  if (finalized_) {
++    return std::unexpected(HostError::kAlreadyExists);
++  }
++  if (open_handles != 0) {
++    return std::unexpected(HostError::kOpenHandle);
++  }
++  if (auto verified = VerifyForCommit(); !verified) {
++    return verified;
++  }
++  if (auto synced = SyncPath(stage_package_ / "vt3_save.bin"); !synced) {
++    return synced;
++  }
++  if (auto synced = Sync(); !synced) {
++    return synced;
++  }
++  return Publish();
++}
++
++std::expected<void, HostError> Transaction::Publish() noexcept {
++  std::error_code ec;
++  bool package_backed_up = false;
++  bool header_backed_up = false;
++  bool package_published = false;
++
++  const auto rollback = [&] {
++    if (package_published) {
++      std::filesystem::remove_all(final_package_, ec);
++    }
++    if (header_backed_up) {
++      std::filesystem::rename(header_backup_, final_header_, ec);
++    }
++    if (package_backed_up) {
++      std::filesystem::rename(package_backup_, final_package_, ec);
++    }
++  };
++
++  if (PathExists(final_package_, ec)) {
++    if (ec || !replace_existing_) {
++      return std::unexpected(HostError::kAlreadyExists);
++    }
++    std::filesystem::rename(final_package_, package_backup_, ec);
++    if (ec) {
++      return std::unexpected(HostError::kAtomicRename);
++    }
++    package_backed_up = true;
++  } else if (ec) {
++    return std::unexpected(HostError::kIo);
++  }
++
++  if (PathExists(final_header_, ec)) {
++    if (ec || !replace_existing_) {
++      rollback();
++      return std::unexpected(HostError::kAlreadyExists);
++    }
++    std::filesystem::rename(final_header_, header_backup_, ec);
++    if (ec) {
++      rollback();
++      return std::unexpected(HostError::kAtomicRename);
++    }
++    header_backed_up = true;
++  } else if (ec) {
++    rollback();
++    return std::unexpected(HostError::kIo);
++  }
++
++  std::filesystem::rename(stage_package_, final_package_, ec);
++  if (ec) {
++    rollback();
++    return std::unexpected(HostError::kAtomicRename);
++  }
++  package_published = true;
++
++  std::filesystem::rename(stage_header_, final_header_, ec);
++  if (ec) {
++    rollback();
++    return std::unexpected(HostError::kAtomicRename);
++  }
++
++  (void)SyncDirectory(final_package_.parent_path());
++  (void)SyncDirectory(final_header_.parent_path());
++  if (package_backed_up) {
++    std::filesystem::remove_all(package_backup_, ec);
++  }
++  if (header_backed_up) {
++    std::filesystem::remove(header_backup_, ec);
++  }
++  finalized_ = true;
++  return {};
++}
++
++void Transaction::Abort() noexcept {
++  if (stage_package_.empty()) {
++    return;
++  }
++  std::error_code ec;
++  if (!finalized_) {
++    std::filesystem::remove_all(stage_package_, ec);
++    std::filesystem::remove(stage_header_, ec);
++  }
++  stage_package_.clear();
++  stage_header_.clear();
++}
++
++}  // namespace rex::xam::save_bridge
+diff --git a/src/xam/saved_game_host_contract.h b/src/xam/saved_game_host_contract.h
+new file mode 100644
+index 0000000..1cd9385
+--- /dev/null
++++ b/src/xam/saved_game_host_contract.h
+@@ -0,0 +1,126 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <expected>
++#include <filesystem>
++#include <functional>
++#include <span>
++#include <string>
++
++namespace rex::xam::save_bridge {
++
++using u8 = std::uint8_t;
++using u32 = std::uint32_t;
++using u64 = std::uint64_t;
++
++inline constexpr u32 kDeadSpaceIgnitionTitleID = 0x58410A7B;
++inline constexpr u32 kSavedGameContentType = 1;
++inline constexpr u32 kPrivateHardDiskDeviceID = 1;
++inline constexpr u32 kOpticalDiskDeviceID = 2;
++inline constexpr std::size_t kSavedGameHeaderSize = 0x148;
++inline constexpr u32 kXErrorIoPending = 997;
++
++enum class HostError : u8 {
++  kNone = 0,
++  kInvalidUser,
++  kInvalidOwner,
++  kInvalidTitle,
++  kInvalidContentType,
++  kInvalidDevice,
++  kInvalidRootName,
++  kInvalidPackageName,
++  kInvalidInnerName,
++  kAlreadyExists,
++  kNotFound,
++  kHeaderSize,
++  kHeaderMismatch,
++  kPayloadMissing,
++  kOpenHandle,
++  kShortWrite,
++  kIo,
++  kAtomicRename,
++};
++
++[[nodiscard]] const char* HostErrorName(HostError error) noexcept;
++
++struct Request {
++  u32 user_index = 0;
++  u64 local_xuid = 0;
++  u64 owner_xuid = 0;
++  u32 device_id = 0;
++  u32 title_id = 0;
++  u32 content_type = 0;
++  std::string root_name;
++  std::string package_name;
++  std::string inner_name;
++  std::filesystem::path user_data_root;
++};
++
++struct ValidatedRequest {
++  u64 xuid = 0;
++  std::filesystem::path user_data_root;
++  std::filesystem::path final_package;
++  std::filesystem::path final_header;
++};
++
++[[nodiscard]] std::expected<ValidatedRequest, HostError> Validate(const Request& request);
++
++using WriteCallback = std::function<std::ptrdiff_t(std::span<const std::uint8_t> bytes)>;
++
++// A writer must accept the complete buffer in one call. A partial write is a failure.
++[[nodiscard]] std::expected<void, HostError> WriteExact(std::span<const std::uint8_t> bytes,
++                                                        const WriteCallback& writer);
++
++// Saved-game host operations are synchronous. Only a genuinely deferred operation is 997.
++[[nodiscard]] constexpr u32 AsyncReturn(bool pending, u32 immediate_result) noexcept {
++  return pending ? kXErrorIoPending : immediate_result;
++}
++
++class Transaction {
++ public:
++  Transaction(const Transaction&) = delete;
++  Transaction& operator=(const Transaction&) = delete;
++  Transaction(Transaction&& other) noexcept;
++  Transaction& operator=(Transaction&& other) noexcept;
++  ~Transaction();
++
++  [[nodiscard]] static std::expected<Transaction, HostError> Begin(
++      const ValidatedRequest& request, std::span<const std::uint8_t> header, bool replace_existing);
++
++  [[nodiscard]] const std::filesystem::path& staged_package() const noexcept {
++    return stage_package_;
++  }
++  [[nodiscard]] const std::filesystem::path& staged_header() const noexcept {
++    return stage_header_;
++  }
++  [[nodiscard]] const std::filesystem::path& final_package() const noexcept {
++    return final_package_;
++  }
++  [[nodiscard]] const std::filesystem::path& final_header() const noexcept { return final_header_; }
++
++  [[nodiscard]] std::expected<void, HostError> WritePayload(std::span<const std::uint8_t> payload);
++  [[nodiscard]] std::expected<void, HostError> Sync();
++  [[nodiscard]] std::expected<void, HostError> Finalize(std::size_t open_handles);
++  void Abort() noexcept;
++
++ private:
++  Transaction() = default;
++
++  [[nodiscard]] std::expected<void, HostError> VerifyForCommit() const;
++  [[nodiscard]] std::expected<void, HostError> Publish() noexcept;
++
++  std::filesystem::path stage_package_;
++  std::filesystem::path stage_header_;
++  std::filesystem::path final_package_;
++  std::filesystem::path final_header_;
++  std::filesystem::path package_backup_;
++  std::filesystem::path header_backup_;
++  std::array<std::uint8_t, kSavedGameHeaderSize> expected_header_{};
++  std::string suffix_;
++  bool replace_existing_ = false;
++  bool finalized_ = false;
++};
++
++}  // namespace rex::xam::save_bridge
+diff --git a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
+index 5f7d19b..4bbe251 100644
+--- a/src/xam/xam_content.cpp
++++ b/src/xam/xam_content.cpp
+@@ -37,6 +37,59 @@ namespace xam {
+ 
+ using namespace rex::kernel;
+ 
++kernel::X_RESULT SavedGameHostErrorToXResult(save_bridge::HostError error) {
++  using save_bridge::HostError;
++  switch (error) {
++    case HostError::kInvalidUser:
++      return kernel::X_ERROR_NOT_LOGGED_ON;
++    case HostError::kInvalidOwner:
++    case HostError::kOpenHandle:
++      return kernel::X_ERROR_ACCESS_DENIED;
++    case HostError::kInvalidDevice:
++      return kernel::X_ERROR_DEVICE_NOT_CONNECTED;
++    case HostError::kAlreadyExists:
++      return kernel::X_ERROR_ALREADY_EXISTS;
++    case HostError::kNotFound:
++      return kernel::X_ERROR_FILE_NOT_FOUND;
++    case HostError::kHeaderSize:
++    case HostError::kHeaderMismatch:
++    case HostError::kPayloadMissing:
++    case HostError::kShortWrite:
++    case HostError::kIo:
++    case HostError::kAtomicRename:
++      return kernel::X_ERROR_FUNCTION_FAILED;
++    case HostError::kNone:
++    case HostError::kInvalidTitle:
++    case HostError::kInvalidContentType:
++    case HostError::kInvalidRootName:
++    case HostError::kInvalidPackageName:
++    case HostError::kInvalidInnerName:
++      return kernel::X_ERROR_INVALID_PARAMETER;
++  }
++  return kernel::X_ERROR_FUNCTION_FAILED;
++}
++
++bool IsDeadSpaceIgnitionTitle() {
++  return CurrentXAM().GetContentManager().GetTitleID() == save_bridge::kDeadSpaceIgnitionTitleID;
++}
++
++bool IsSavedGameRoot(std::string_view root_name) {
++  if (!IsDeadSpaceIgnitionTitle() || root_name.size() != 9) {
++    return false;
++  }
++  constexpr std::string_view kRoot = "savedrive";
++  for (std::size_t i = 0; i < root_name.size(); ++i) {
++    char value = root_name[i];
++    if (value >= 'A' && value <= 'Z') {
++      value = static_cast<char>(value - 'A' + 'a');
++    }
++    if (value != kRoot[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ u32 XamContentGetLicenseMask_entry(MappedU32 mask_ptr, MappedVoid overlapped_ptr) {
+   // Bits of the licenses applicable to the title, combined with OR.
+   *mask_ptr = GetXAMSettings().license_mask->Get();
+@@ -65,6 +118,14 @@ u32 XamContentCreateEnumerator_entry([[maybe_unused]] u32 user_index, u32 device
+                                      MappedU32 handle_out) {
+   REX_ASSERT(handle_out != nullptr);
+ 
++  if (device_id == save_bridge::kOpticalDiskDeviceID &&
++      content_type == save_bridge::kSavedGameContentType) {
++    if (buffer_size_ptr) {
++      *buffer_size_ptr = 0;
++    }
++    return kernel::X_ERROR_ACCESS_DENIED;
++  }
++
+   auto device_info = device_id == 0 ? nullptr : rex::xam::GetPlaceholderDevice(device_id);
+   if ((device_id && device_info == nullptr) || !handle_out) {
+     if (buffer_size_ptr) {
+@@ -126,7 +187,7 @@ u32 XamContentCreateEnumerator_entry([[maybe_unused]] u32 user_index, u32 device
+ 
+ enum class DispositionState : u8 { kUnknown = 0, kCreate = 1, kOpen = 2 };
+ 
+-u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
++u32 CreateAndMountContent(u32 user_index, MappedString root_name, MappedVoid content_data_ptr,
+                           u32 content_data_size, u32 flags, MappedU32 disposition_ptr,
+                           MappedU32 license_mask_ptr, MappedVoid overlapped_ptr) {
+   u64 xuid = CurrentXAM().GetUserProfile().GetXUID();
+@@ -146,16 +207,46 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+   }
+ 
+   auto* content_manager = &CurrentXAM().GetContentManager();
++  const u32 running_title_id = content_manager->GetTitleID();
++  const bool is_saved_game_contract =
++      running_title_id == save_bridge::kDeadSpaceIgnitionTitleID &&
++      content_data.content_type == rex::kernel::XContentType::kSavedGame;
+ 
+   if (overlapped_ptr && disposition_ptr) {
+     *disposition_ptr = 0;
+   }
+ 
+-  auto run = [content_manager, xuid, root_name = root_name.GetValue(), flags, content_data,
+-              disposition_ptr,
++  auto run = [content_manager, user_index, xuid, running_title_id, is_saved_game_contract,
++              root_name = root_name.GetValue(), flags, content_data, disposition_ptr,
+               license_mask_ptr](u32& extended_error, u32& length) -> kernel::X_RESULT {
+     kernel::X_RESULT result = kernel::X_ERROR_INVALID_PARAMETER;
+     DispositionState disposition = DispositionState::kUnknown;
++    bool replace_saved_game = false;
++
++    if (is_saved_game_contract) {
++      const u64 owner_xuid = (content_data.xuid != static_cast<u64>(-1) && content_data.xuid != 0)
++                                 ? static_cast<u64>(content_data.xuid)
++                                 : xuid;
++      save_bridge::Request request;
++      request.user_index = user_index;
++      request.local_xuid = xuid;
++      request.owner_xuid = owner_xuid;
++      request.device_id = content_data.device_id;
++      request.title_id = running_title_id;
++      request.content_type =
++          static_cast<u32>(static_cast<rex::kernel::XContentType>(content_data.content_type));
++      request.root_name = root_name;
++      request.package_name = content_data.GetFileName();
++      request.inner_name = "vt3_save.bin";
++      request.user_data_root = content_manager->ResolveGameUserContentPath().parent_path();
++      if (auto validated = save_bridge::Validate(request); !validated) {
++        result = SavedGameHostErrorToXResult(validated.error());
++        extended_error = kernel::XHRESULTFromWin32(result);
++        length = 0;
++        return result;
++      }
++    }
++
+     switch (flags & 0xF) {
+       // CREATE_NEW
+       case 1:
+@@ -163,10 +254,21 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+           result = kernel::X_ERROR_ALREADY_EXISTS;
+         } else {
+           disposition = DispositionState::kCreate;
++          replace_saved_game = false;
+         }
+         break;
+       // CREATE_ALWAYS
+       case 2:
++        if (is_saved_game_contract) {
++          if (auto closed = content_manager->CloseContent(root_name);
++              !closed && kernel::ToXResult(closed) != kernel::X_ERROR_FILE_NOT_FOUND) {
++            result = kernel::ToXResult(closed);
++            break;
++          }
++          disposition = DispositionState::kCreate;
++          replace_saved_game = true;
++          break;
++        }
+         // Titles may reuse a root name without closing it, so close the mount first.
+         if (content_manager->CloseContent(root_name)) {
+           REXXAM_DEBUG("XamContentCreate: closed the open {} before recreating it", root_name);
+@@ -190,12 +292,17 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+       case 4:
+         if (!content_manager->HasContent(xuid, content_data)) {
+           disposition = DispositionState::kCreate;
++          replace_saved_game = false;
+         } else {
+           disposition = DispositionState::kOpen;
+         }
+         break;
+       // TRUNCATE_EXISTING
+       case 5:
++        if (is_saved_game_contract) {
++          result = kernel::X_ERROR_ACCESS_DENIED;
++          break;
++        }
+         if (!content_manager->HasContent(xuid, content_data)) {
+           result = kernel::X_ERROR_PATH_NOT_FOUND;
+         } else {
+@@ -216,8 +323,13 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+ 
+     u32 content_license = 0;
+     if (disposition == DispositionState::kCreate) {
+-      result = kernel::ToXResult(content_manager->CreateContent(root_name, xuid, content_data));
+-      if (result == kernel::X_ERROR_SUCCESS) {
++      if (is_saved_game_contract) {
++        result = kernel::ToXResult(content_manager->CreateSavedGameContent(
++            root_name, xuid, content_data, replace_saved_game));
++      } else {
++        result = kernel::ToXResult(content_manager->CreateContent(root_name, xuid, content_data));
++      }
++      if (result == kernel::X_ERROR_SUCCESS && !is_saved_game_contract) {
+         if (auto written = content_manager->WriteContentHeaderFile(xuid, content_data); !written) {
+           REXXAM_WARN("XamContentCreate: header file of {} not written, {}", root_name,
+                       written.error().message);
+@@ -269,27 +381,30 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
+   }
+ }
+ 
+-u32 XamContentCreateEx_entry([[maybe_unused]] u32 user_index, MappedString root_name,
+-                             MappedVoid content_data_ptr, u32 flags, MappedU32 disposition_ptr,
+-                             MappedU32 license_mask_ptr, [[maybe_unused]] u32 cache_size,
+-                             [[maybe_unused]] u64 content_size, MappedVoid overlapped_ptr) {
+-  return CreateAndMountContent(root_name, content_data_ptr, sizeof(kernel::XCONTENT_DATA), flags,
+-                               disposition_ptr, license_mask_ptr, overlapped_ptr);
++u32 XamContentCreateEx_entry(u32 user_index, MappedString root_name, MappedVoid content_data_ptr,
++                             u32 flags, MappedU32 disposition_ptr, MappedU32 license_mask_ptr,
++                             [[maybe_unused]] u32 cache_size, [[maybe_unused]] u64 content_size,
++                             MappedVoid overlapped_ptr) {
++  return CreateAndMountContent(user_index, root_name, content_data_ptr,
++                               sizeof(kernel::XCONTENT_DATA), flags, disposition_ptr,
++                               license_mask_ptr, overlapped_ptr);
+ }
+ 
+-u32 XamContentCreate_entry([[maybe_unused]] u32 user_index, MappedString root_name,
+-                           MappedVoid content_data_ptr, u32 flags, MappedU32 disposition_ptr,
+-                           MappedU32 license_mask_ptr, MappedVoid overlapped_ptr) {
+-  return CreateAndMountContent(root_name, content_data_ptr, sizeof(kernel::XCONTENT_DATA), flags,
+-                               disposition_ptr, license_mask_ptr, overlapped_ptr);
++u32 XamContentCreate_entry(u32 user_index, MappedString root_name, MappedVoid content_data_ptr,
++                           u32 flags, MappedU32 disposition_ptr, MappedU32 license_mask_ptr,
++                           MappedVoid overlapped_ptr) {
++  return CreateAndMountContent(user_index, root_name, content_data_ptr,
++                               sizeof(kernel::XCONTENT_DATA), flags, disposition_ptr,
++                               license_mask_ptr, overlapped_ptr);
+ }
+ 
+ u32 XamContentCreateInternal_entry(MappedString root_name, MappedVoid content_data_ptr, u32 flags,
+                                    MappedU32 disposition_ptr, MappedU32 license_mask_ptr,
+                                    [[maybe_unused]] u32 cache_size,
+                                    [[maybe_unused]] u64 content_size, MappedVoid overlapped_ptr) {
+-  return CreateAndMountContent(root_name, content_data_ptr, sizeof(kernel::XCONTENT_AGGREGATE_DATA),
+-                               flags, disposition_ptr, license_mask_ptr, overlapped_ptr);
++  return CreateAndMountContent(0, root_name, content_data_ptr,
++                               sizeof(kernel::XCONTENT_AGGREGATE_DATA), flags, disposition_ptr,
++                               license_mask_ptr, overlapped_ptr);
+ }
+ 
+ u32 XamContentOpenFile_entry([[maybe_unused]] u32 user_index,
+@@ -302,24 +417,27 @@ u32 XamContentOpenFile_entry([[maybe_unused]] u32 user_index,
+ }
+ 
+ u32 XamContentFlush_entry([[maybe_unused]] MappedString root_name, MappedVoid overlapped_ptr) {
+-  kernel::X_RESULT result = kernel::X_ERROR_SUCCESS;
++  const bool synchronous_contract = IsSavedGameRoot(root_name.GetValue());
++  const kernel::X_RESULT result =
++      kernel::ToXResult(CurrentXAM().GetContentManager().FlushContent(root_name.GetValue()));
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
+                                                   {.result = result});
+-    return kernel::X_ERROR_IO_PENDING;
++    return save_bridge::AsyncReturn(!synchronous_contract, result);
+   } else {
+     return result;
+   }
+ }
+ 
+ u32 XamContentClose_entry(MappedString root_name, MappedVoid overlapped_ptr) {
++  const bool synchronous_contract = IsSavedGameRoot(root_name.GetValue());
+   auto result =
+       kernel::ToXResult(CurrentXAM().GetContentManager().CloseContent(root_name.GetValue()));
+ 
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
+                                                   {.result = result});
+-    return kernel::X_ERROR_IO_PENDING;
++    return save_bridge::AsyncReturn(!synchronous_contract, result);
+   } else {
+     return result;
+   }
+@@ -421,6 +539,9 @@ u32 XamContentDelete_entry([[maybe_unused]] u32 user_index, MappedVoid content_d
+                            MappedVoid overlapped_ptr) {
+   u64 xuid = CurrentXAM().GetUserProfile().GetXUID();
+   kernel::XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.As<kernel::XCONTENT_DATA*>();
++  const bool synchronous_contract =
++      IsDeadSpaceIgnitionTitle() &&
++      content_data.content_type == rex::kernel::XContentType::kSavedGame;
+ 
+   auto result =
+       kernel::ToXResult(CurrentXAM().GetContentManager().DeleteContent(xuid, content_data));
+@@ -428,7 +549,7 @@ u32 XamContentDelete_entry([[maybe_unused]] u32 user_index, MappedVoid content_d
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
+                                                   {.result = result});
+-    return kernel::X_ERROR_IO_PENDING;
++    return save_bridge::AsyncReturn(!synchronous_contract, result);
+   } else {
+     return result;
+   }
+@@ -439,6 +560,9 @@ u32 XamContentDeleteInternal_entry(MappedVoid content_data_ptr, MappedVoid overl
+   u64 xuid = CurrentXAM().GetUserProfile().GetXUID();
+   kernel::XCONTENT_AGGREGATE_DATA content_data =
+       *content_data_ptr.As<kernel::XCONTENT_AGGREGATE_DATA*>();
++  const bool synchronous_contract =
++      IsDeadSpaceIgnitionTitle() &&
++      content_data.content_type == rex::kernel::XContentType::kSavedGame;
+ 
+   auto result =
+       kernel::ToXResult(CurrentXAM().GetContentManager().DeleteContent(xuid, content_data));
+@@ -446,7 +570,7 @@ u32 XamContentDeleteInternal_entry(MappedVoid content_data_ptr, MappedVoid overl
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr.GetGuestAddress(),
+                                                   {.result = result});
+-    return kernel::X_ERROR_IO_PENDING;
++    return save_bridge::AsyncReturn(!synchronous_contract, result);
+   } else {
+     return result;
+   }
+diff --git a/src/xam/xam_content_aggregate.cpp b/src/xam/xam_content_aggregate.cpp
+index 33c556c..c74e0d9 100644
+--- a/src/xam/xam_content_aggregate.cpp
++++ b/src/xam/xam_content_aggregate.cpp
+@@ -74,6 +74,10 @@ u32 XamContentAggregateCreateEnumerator_entry(u64 xuid, u32 device_id, u32 conte
+                                               [[maybe_unused]] u32 unk3, MappedU32 handle_out) {
+   REX_ASSERT(handle_out != nullptr);
+ 
++  if (device_id == 2 && content_type == 1) {
++    return kernel::X_ERROR_ACCESS_DENIED;
++  }
++
+   auto device_info = device_id == 0 ? nullptr : rex::xam::GetPlaceholderDevice(device_id);
+   if ((device_id && device_info == nullptr) || !handle_out) {
+     return kernel::X_E_INVALIDARG;
+diff --git a/src/xam/xam_file.cpp b/src/xam/xam_file.cpp
+index 8eafa4a..a9a13ef 100644
+--- a/src/xam/xam_file.cpp
++++ b/src/xam/xam_file.cpp
+@@ -220,8 +220,11 @@ REX_XAM_SHIM_FN(SetEndOfFile, u32, u32 hFile) {
+ }
+ 
+ REX_XAM_SHIM_FN(FlushFileBuffers, u32, u32 hFile) {
+-  (void)hFile;
+-  return 1;
++  auto object = CurrentTitle().objects.Get<rex::kernel::FileObject>(hFile);
++  if (!object) {
++    return 0;
++  }
++  return object->file->Flush() ? 1u : 0u;
+ }
+ 
+ REX_XAM_SHIM_FN(DeleteFileA, u32, MappedString lpFileName) {
+diff --git a/src/xam/CMakeLists.txt b/src/xam/CMakeLists.txt
+--- a/src/xam/CMakeLists.txt
++++ b/src/xam/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(REXXAM_SOURCES
+     enumerator_object.cpp
+     socket_object.cpp
+     content_manager.cpp
++    saved_game_host_contract.cpp
+     content_package.cpp
+     user_profile.cpp
+     xam_module.cpp

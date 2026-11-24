@@ -1,0 +1,11 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -5197,7 +5197,7 @@ void VulkanCommandProcessor::CaptureBoardComposition(const Shader& vertex, const
+   }
+   char mode[PROP_VALUE_MAX]{};
+   __system_property_get("debug.hleig.hwc_composition_capture", mode);
+-  if (mode[0] < '1' || mode[0] > '2' || u32(mode[0] - '0') <= capture.completed) {
++  if (mode[0] < '1' || mode[0] > '4' || mode[1] || u32(mode[0] - '0') <= capture.completed) {
+     return;
+   }
+   constexpr VkDeviceSize capacity = 16 << 20;

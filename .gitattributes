@@ -1,0 +1,15 @@
+patches/*.patch -whitespace
+analysis/*.txt -whitespace
+analysis/*.json -whitespace
+analysis/android_overlay_hold1200_menu_final.full.txt text eol=lf
+analysis/android_start_tap420_after_warning.full.txt text eol=lf
+analysis/android_frame_stats_device_20261118.txt text eol=lf
+analysis/android_title_start_double_20261118.full.txt text eol=lf
+analysis/android_title_start_guest_background_20261118.full.txt text eol=lf
+analysis/android_title_start_input_20261118.full.txt text eol=lf
+analysis/android_save_flow_first_act_20261118.txt text eol=lf
+analysis/android_save_load_probe_20261118.txt text eol=lf
+analysis/android_combo_libs_smoke_20261118.txt text eol=lf
+analysis/android_startup_visibility_timeline_20261118.txt text eol=lf
+analysis/android_forced_landscape_20261118.txt text eol=lf
+analysis/android_host_movie_comic1_20261118.txt text eol=lf

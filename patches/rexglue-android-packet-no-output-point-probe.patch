@@ -1,0 +1,51 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -82,7 +82,20 @@ DrawAblationMode GetDrawAblationMode() {
+ #endif
+   return DrawAblationMode::kOff;
+ }
+ 
++bool PacketNoOutputPointProbeEnabled() {
++#if REX_PLATFORM_ANDROID
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX] = {};
++    return __system_property_get("debug.hleig.packet_no_output_points", value) > 0 &&
++           value[0] == '1';
++  }();
++  return enabled;
++#else
++  return false;
++#endif
++}
++
+ constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
+     /* .maxLights = */ 32,
+     /* .maxClipPlanes = */ 6,
+@@ -3672,6 +3685,26 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+                                         pixel_shader != nullptr, prim_type, index_count,
+                                         normalized_color_mask, normalized_depth_control);
+ 
++  // Packet Attack repeatedly submits a side-effect-free one-point draw.
++  // Keep this default-off until the device A/B confirms both memexport and
++  // occlusion-query behavior on the production APK.
++  if (PacketNoOutputPointProbeEnabled() &&
++      vertex_shader->GetUcodeDataHash() == UINT64_C(0xB6C9863F710683EC) &&
++      prim_type == xenos::PrimitiveType::kPointList && index_count == 1 &&
++      pixel_shader == nullptr && normalized_color_mask == 0 &&
++      !normalized_depth_control.z_enable && !normalized_depth_control.z_write_enable &&
++      !normalized_depth_control.stencil_enable && !memexport_writes_possible &&
++      !active_occlusion_query_.valid &&
++      render_target_cache_->GetLastUpdateRenderPassKey().key == UINT32_C(0x00000008)) {
++    static u32 skipped_point_draw_count = 0;
++    ++skipped_point_draw_count;
++    if ((skipped_point_draw_count & 0xFFu) == 0) {
++      REXGPU_INFO("Packet no-output point probe skipped {} draws",
++                  skipped_point_draw_count);
++    }
++    return true;
++  }
++
+   // The pipeline needs the render target cache render pass and translates the shaders.
+   VkPipeline pipeline;
+   void* pipeline_handle = nullptr;

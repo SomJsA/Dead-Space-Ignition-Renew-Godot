@@ -1,0 +1,160 @@
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -400,6 +400,7 @@
+   u32 primary_buffer_ptr_ = 0;
+   u32 primary_buffer_size_ = 0;
+ #if REX_PLATFORM_ANDROID
++  std::atomic<u64> primary_ring_location_{0};
+   u32 packet_buffer_address_ = 0;
+   u32 indirect_parent_packet_ = UINT32_MAX;
+   u32 indirect_root_buffer_ = 0;
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -9,8 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
++#include <array>
+ #include <bit>
+-#include <algorithm>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+@@ -18,6 +19,15 @@
+ #include <string_view>
+ 
+ #include <format>
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <dlfcn.h>
++#include <sys/system_properties.h>
++#include <unwind.h>
++#endif
+ 
+ #include <rex/bit.h>
+ #include <rex/gpu/android_present_phase_trace.h>
+@@ -46,6 +56,97 @@
+ 
+ namespace {
+ 
++#if REX_PLATFORM_ANDROID
++void TracePrimaryRingPublication(IPhysicalMemory& memory, u64 ring_location,
++                                 u32 previous_write, u32 next_write) {
++  char property[PROP_VALUE_MAX] = {};
++  if (__system_property_get("debug.hleig.hwc_pm4", property) == 0 ||
++      property[0] != '1' || previous_write == 0xBAADF00D) {
++    return;
++  }
++  const u32 bytes = static_cast<u32>(ring_location);
++  if (bytes < sizeof(u32)) {
++    return;
++  }
++  const u32 base = static_cast<u32>(ring_location >> 32) & kPhysicalAddressMask;
++  const u32 capacity = bytes / sizeof(u32);
++  const u32 begin = previous_write % capacity;
++  const u32 end = next_write % capacity;
++  const u32 length = (end + capacity - begin) % capacity;
++  static thread_local u32 sequence = 0;
++  if (!length || length > 4096 || sequence >= 1024) {
++    return;
++  }
++  const u32* ring = GetPhysicalForRead<u32>(memory, base, bytes);
++  if (!ring) {
++    return;
++  }
++  const u32 publication = ++sequence;
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
++                      "kind=ring_publish publication=%u ring=%08X capacity=%u begin=%u end=%u",
++                      publication, base, capacity, begin, end);
++
++  if (publication <= 8) {
++    struct StackSample {
++      std::array<uintptr_t, 16> locations{};
++      size_t count = 0;
++    } stack;
++    _Unwind_Backtrace(
++        [](_Unwind_Context* context, void* payload) {
++          auto& sample = *static_cast<StackSample*>(payload);
++          if (sample.count == sample.locations.size()) {
++            return _URC_END_OF_STACK;
++          }
++          sample.locations[sample.count++] = _Unwind_GetIP(context);
++          return _URC_NO_REASON;
++        },
++        &stack);
++    for (size_t slot = 0; slot < stack.count; ++slot) {
++      Dl_info symbol{};
++      const auto pc = stack.locations[slot];
++      if (pc && dladdr(reinterpret_cast<void*>(pc), &symbol) &&
++          symbol.dli_fname && symbol.dli_fbase) {
++        const char* filename = std::strrchr(symbol.dli_fname, '/');
++        __android_log_print(
++            ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
++            "kind=ring_stack publication=%u slot=%zu module=%s offset=%" PRIXPTR " symbol=%s",
++            publication, slot, filename ? filename + 1 : symbol.dli_fname,
++            pc - reinterpret_cast<uintptr_t>(symbol.dli_fbase),
++            symbol.dli_sname ? symbol.dli_sname : "-");
++      }
++    }
++  }
++
++  const auto word = [&](u32 offset) {
++    return rex::byte_swap(ring[(begin + offset) % capacity]);
++  };
++  for (u32 offset = 0; offset < length;) {
++    const u32 header = word(offset);
++    const u32 type = header >> 30;
++    u32 payload = 0;
++    if (type == 1) {
++      payload = 2;
++    } else if (header && type != 2) {
++      payload = ((header >> 16) & 0x3FFF) + 1;
++    }
++    if (payload >= length - offset) {
++      break;
++    }
++    const u32 opcode = (header >> 8) & 0x7F;
++    if (type == 3 && payload >= 2 &&
++        (opcode == xenos::PM4_INDIRECT_BUFFER || opcode == xenos::PM4_INDIRECT_BUFFER_PFD)) {
++      const u32 packet_address = base + (begin + offset) % capacity * sizeof(u32);
++      __android_log_print(
++          ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
++          "kind=ring_ib publication=%u pm4_addr=%08X target=%08X words=%u",
++          publication, packet_address & kPhysicalAddressMask,
++          word(offset + 1) & kPhysicalAddressMask, word(offset + 2) & 0xFFFFF);
++    }
++    offset += payload + 1;
++  }
++}
++#endif
++
+ ReadbackResolveMode ParseReadbackResolveMode(std::string_view value) {
+   if (value == "fast") {
+     return ReadbackResolveMode::kFast;
+@@ -314,6 +415,10 @@
+     read_ptr_index_ = 0;
+     primary_buffer_ptr_ = ptr;
+     primary_buffer_size_ = static_cast<u32>(1) << (size_log2 + 3);
++#if REX_PLATFORM_ANDROID
++    primary_ring_location_.store((u64(ptr) << 32) | primary_buffer_size_,
++                                 std::memory_order_release);
++#endif
+   });
+ }
+ 
+@@ -325,6 +430,11 @@
+ }
+ 
+ void CommandProcessor::UpdateWritePointer(u32 value) {
++#if REX_PLATFORM_ANDROID
++  TracePrimaryRingPublication(physical_memory_,
++                             primary_ring_location_.load(std::memory_order_acquire),
++                             write_ptr_index_.load(std::memory_order_relaxed), value);
++#endif
+   write_ptr_index_ = value;
+   write_ptr_index_event_->Set();
+ }

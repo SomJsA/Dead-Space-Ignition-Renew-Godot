@@ -1,0 +1,182 @@
+"""Resolve retired draw bindings to local FORE textures and preserve their base BC blocks."""
+
+from argparse import ArgumentParser
+from collections import Counter, defaultdict
+from pathlib import Path
+import json
+import runpy
+import struct
+
+import numpy as np
+
+from export_act13_host_geometry import VERTEX_STRIDES, digest, split_geometry, texture_state
+from fore_asset_probe import decode_file
+from xenos_block_export import _column, _row
+
+
+FORMATS = {18: (b'DXT1', 8), 20: (b'DXT5', 16)}
+FORE_TEXTURE = struct.Struct('>7I')
+DDS_HEADER = struct.Struct('<4s31I')
+
+
+def locate_pack(source, draws):
+    anchors = defaultdict(set)
+    occurrences = Counter()
+    for draw in draws:
+        stride = VERTEX_STRIDES.get(draw.shaders[0])
+        geometry = split_geometry(draw.payload, stride) if stride else None
+        if geometry is None:
+            continue
+        address, vertices, _ = geometry
+        offset = source.find(vertices)
+        if offset < 0 or source.find(vertices, offset + 1) >= 0:
+            continue
+        base = address - offset
+        if base <= 0 or base % 4096:
+            continue
+        anchors[base].add(offset)
+        occurrences[base] += 1
+    ranked = sorted(anchors.items(), key=lambda entry: len(entry[1]), reverse=True)
+    if (not ranked or len(ranked[0][1]) < 3
+            or (len(ranked) > 1 and len(ranked[0][1]) == len(ranked[1][1]))):
+        raise ValueError('No unique page-aligned pack base proven by vertex streams')
+    base, offsets = ranked[0]
+    return base, len(offsets), occurrences[base]
+
+
+def locate_texture(metadata, offset, fetch):
+    if offset < 0:
+        return None
+    word = struct.pack('>I', offset)
+    cursor = metadata.find(word, 24)
+    records = []
+    while cursor >= 0:
+        record = cursor - 24
+        static0, static1, static2, kind, _, size, _ = FORE_TEXTURE.unpack_from(metadata, record)
+        # Match the original data layout independently of sampler overrides.
+        if (kind == 0xD10 and (static0 ^ fetch[0]) & 0xFFC00003 == 0
+                and (static1 ^ fetch[1]) & 0xFF == 0
+                and (static2 ^ fetch[2]) & 0x03FFFFFF == 0):
+            records.append((record, size))
+        cursor = metadata.find(word, cursor + 1)
+    return records[0] if len(records) == 1 else None
+
+
+def base_level(source, offset, length, width, height, pitch, block_size):
+    pitch_blocks = ((pitch + 127) // 128) * 32
+    log_block_size = block_size.bit_length() - 1
+    block_rows = [_row(y, pitch_blocks, log_block_size) for y in range((height + 3) // 4)]
+    addresses = np.fromiter(
+        (_column(x, y, log_block_size, row) for y, row in enumerate(block_rows)
+         for x in range((width + 3) // 4)),
+        dtype=np.intp)
+    if addresses.max() + block_size > length or len(set(addresses)) != len(addresses):
+        raise ValueError('Tiled base level extends beyond the FORE texture or aliases a block')
+    disk = np.frombuffer(source, dtype=np.uint8, offset=offset, count=length)
+    tiled = disk[addresses[:, None] + np.arange(block_size)]
+    # Xenos k8in16. The BC endpoint and index bits are otherwise preserved.
+    return tiled.reshape(-1, 2)[:, ::-1].tobytes()
+
+
+def dds_bytes(fourcc, width, height, blocks):
+    return DDS_HEADER.pack(
+        b'DDS ', 124, 0x81007, height, width, len(blocks), 0, 0,
+        *([0] * 11), 32, 4, int.from_bytes(fourcc, 'little'), 0, 0, 0, 0, 0,
+        0x1000, 0, 0, 0, 0) + blocks
+
+
+def export(title_root, evidence, output, loader, capture_index):
+    title_root = title_root.resolve(strict=True)
+    output = output.resolve()
+    if output.is_relative_to(title_root) or output.exists():
+        raise ValueError('Use a fresh output directory outside the original game')
+    pack = title_root / 'Resource/HardwareCrack/HardwareCrackSet.zig'
+    metadata_pack = pack.with_suffix('.zif')
+    metadata = decode_file(metadata_pack, 'xbox')
+    if not metadata.startswith(b'FORE'):
+        raise ValueError('Expected an original Xbox FORE manifest')
+    source = decode_file(pack, 'xbox')
+    capture = loader['load'](evidence / 'prefix-capture-report.json')['captures'][capture_index]
+    draws = loader['load_draws'](evidence, capture)
+    base, anchors, anchor_draws = locate_pack(source, draws)
+    textures = {}
+    exported = {}
+    bindings = []
+    coverage = Counter()
+    for draw in draws:
+        state = texture_state(draw.payload)
+        if state is None:
+            coverage['missing_texture_state_draws'] += 1
+            continue
+        for slot, fetch in state[0].items():
+            first, second, size, _, _, sixth = fetch
+            address = (second >> 12) << 12
+            offset = address - base
+            fmt = second & 63
+            width, height = (size & 8191) + 1, ((size >> 13) & 8191) + 1
+            pitch = ((first >> 22) & 511) * 32
+            row = {'draw_ordinal': draw.ordinal, 'slot': slot, 'fetch': fetch}
+            bindings.append(row)
+            if not 0 <= offset < len(source):
+                status = 'outside_pack'
+            elif (fmt not in FORMATS or (sixth >> 9) & 3 != 1 or second & (1 << 10)
+                  or (second >> 6) & 3 != 1 or first >> 31 != 1 or first & 3 != 2
+                  or min(width, height) <= 16 or pitch < width):
+                status = 'unsupported_base_layout'
+            else:
+                key = offset, fmt, width, height, pitch
+                if key not in textures:
+                    location = locate_texture(metadata, offset, fetch)
+                    textures[key] = None
+                    if location is not None:
+                        record, length = location
+                        if not 0 < length <= len(source) - offset:
+                            raise ValueError(f'Invalid texture length in FORE record {record:#x}')
+                        fourcc, block_size = FORMATS[fmt]
+                        blocks = base_level(source, offset, length, width, height, pitch, block_size)
+                        name = f'fore_{offset:08x}_{fmt}_{width}x{height}.dds'
+                        payload = dds_bytes(fourcc, width, height, blocks)
+                        exported[name] = payload
+                        textures[key] = {
+                            'file': name, 'address': address, 'pack_offset': offset,
+                            'fore_record_offset': record, 'fore_record_texture_bytes': length,
+                            'width': width, 'height': height, 'pitch': pitch, 'format': fourcc.decode(),
+                            'base_block_bytes': len(blocks), 'base_block_sha256': digest(blocks),
+                            'dds_sha256': digest(payload),
+                        }
+                texture = textures[key]
+                if texture is None:
+                    status = 'no_matching_fore_record'
+                else:
+                    row['texture'] = texture['file']
+                    status = 'verified_base'
+            row['status'] = status
+            coverage[status] += 1
+    if not exported:
+        raise ValueError('No matching base texture could be verified')
+    output.mkdir(parents=True)
+    for name, data in exported.items():
+        (output / name).write_bytes(data)
+    receipt = {
+        'scope': 'Local original texture base levels and retired draw bindings',
+        'pack_sha256': digest(pack.read_bytes()), 'metadata_sha256': digest(metadata_pack.read_bytes()),
+        'pid': capture['pid'], 'frame': capture['frame'], 'submission': capture['submission'],
+        'pack_guest_base': base, 'unique_vertex_anchors': anchors, 'anchor_draws': anchor_draws,
+        'coverage': coverage, 'textures': [row for row in textures.values() if row is not None],
+        'bindings': bindings,
+    }
+    (output / 'texture-manifest.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+    return receipt
+
+
+if __name__ == '__main__':
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('title_root', type=Path)
+    parser.add_argument('evidence', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--capture-index', type=int, choices=(0, 1), default=0)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    verifier = root / 'out/performance-reset-20261121/android-board-segment2-tile-inputs-v2/verify-tile-coverage.py'
+    result = export(args.title_root, args.evidence, args.output, runpy.run_path(str(verifier)), args.capture_index)
+    print(json.dumps({k: v for k, v in result.items() if k not in ('textures', 'bindings')}, indent=2))

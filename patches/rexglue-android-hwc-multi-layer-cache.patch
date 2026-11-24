@@ -1,0 +1,414 @@
+diff --git a/src/gpu/xenos/vulkan/board_layer_probe_api.h b/src/gpu/xenos/vulkan/board_layer_probe_api.h
+--- a/src/gpu/xenos/vulkan/board_layer_probe_api.h
++++ b/src/gpu/xenos/vulkan/board_layer_probe_api.h
+@@ -27,6 +27,8 @@
+ 
+ struct BoardLayerReplayResult {
+   static constexpr uint32_t kIterations = 8;
++  uint32_t iterations;
++  uint64_t layer_bytes;
+   std::array<uint32_t, 6> counters;
+   std::array<double, kIterations> direct_ms;
+   std::array<double, kIterations> merge_ms;
+@@ -34,7 +36,8 @@
+ 
+ struct BoardLayerReplayApi {
+   uint32_t version;
+-  void* (*create)(VkPhysicalDevice, VkDevice, uint32_t, VkRect2D, const BoardLayerReplayDraw*);
++  void* (*create)(VkPhysicalDevice, VkDevice, uint32_t, VkRect2D, const BoardLayerReplayDraw*,
++                  bool live);
+   void (*record)(void*, VkCommandBuffer);
+   bool (*collect)(void*, BoardLayerReplayResult*);
+   void (*merge)(void*, VkCommandBuffer);
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -1797,10 +1797,7 @@
+   const VkDevice device = vulkan_device->GetDevice();
+ 
+ #if REX_PLATFORM_ANDROID
+-  if (board_layer_replay_context_) {
+-    board_layer_replay_api_->destroy(board_layer_replay_context_);
+-    board_layer_replay_context_ = nullptr;
+-  }
++  DestroyBoardLayers();
+   if (board_layer_replay_library_) {
+     dlclose(board_layer_replay_library_);
+     board_layer_replay_library_ = nullptr;
+@@ -2202,8 +2199,10 @@
+       board_layer_cache_stats_.key_misses || board_layer_cache_stats_.forced_misses) {
+     const auto stats = std::exchange(board_layer_cache_stats_, BoardLayerCacheStats{});
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-CACHE",
+-        "frame=%llu ready=%d hits=%u key_misses=%u forced_misses=%u unsafe_stream=%u bytes=%llu key_us=%llu",
+-        static_cast<unsigned long long>(GetCurrentFrame()), board_layer_cache_ready_, stats.hits,
++        "frame=%llu ready=%zu pending=%d hits=%u key_misses=%u forced_misses=%u unsafe_stream=%u "
++        "bytes=%llu key_us=%llu",
++        static_cast<unsigned long long>(GetCurrentFrame()), board_layer_cache_entries_.size(),
++        board_layer_replay_context_ != nullptr, stats.hits,
+         stats.key_misses, stats.forced_misses, stats.unsafe_stream,
+         static_cast<unsigned long long>(stats.checked_bytes),
+         static_cast<unsigned long long>(stats.key_us));
+@@ -5857,8 +5856,8 @@
+     board_layer_cache_live_ = replay_mode[0] == '2' || replay_mode[0] == '3';
+     board_layer_cache_force_miss_ = replay_mode[0] == '3';
+     board_layer_replay_enabled_ =
+-        ((replay_mode[0] == '1' || board_layer_cache_live_) && !board_layer_replay_attempted_) ||
+-        (board_layer_cache_live_ && board_layer_cache_ready_);
++        !board_layer_replay_failed_ &&
++        ((replay_mode[0] == '1' && !board_layer_replay_attempted_) || board_layer_cache_live_);
+     board_layer_bounds_enabled_ = bounds_mode[0] == '1';
+     board_layer_pass_ = 0;
+     board_layer_draw_ordinal_ = 0;
+@@ -6211,11 +6210,7 @@
+ 
+     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
+ #if REX_PLATFORM_ANDROID
+-      if (board_layer_replay_context_) {
+-        board_layer_replay_api_->destroy(board_layer_replay_context_);
+-        board_layer_replay_context_ = nullptr;
+-      }
+-      board_layer_cache_ready_ = false;
++      DestroyBoardLayers();
+       board_layer_replay_enabled_ = false;
+ #endif
+       cache_clear_requested_ = false;
+@@ -6446,8 +6441,11 @@
+           VK_FORMAT_D32_SFLOAT_S8_UINT ||
+       render_target_cache_->GetColorVulkanFormat(xenos::ColorRenderTargetFormat::k_8_8_8_8) !=
+           VK_FORMAT_R8G8B8A8_UNORM ||
+-      regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL] != 0 ||
+-      regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR] != UINT32_C(0x01700500) ||
++      !((regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL] == 0 &&
++         regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR] == UINT32_C(0x01700500)) ||
++        (board_layer_cache_live_ &&
++         regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL] == UINT32_C(0x01700000) &&
++         regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR] == UINT32_C(0x02D00500))) ||
+       (regs[xenos::Register::RB_BLENDCONTROL0] & UINT32_C(0x1FFF1FFF)) != UINT32_C(0x00010001) ||
+       dynamic_stencil_write_mask_front_ != 255 || dynamic_stencil_write_mask_back_ != 255 ||
+       dynamic_stencil_reference_front_ || dynamic_stencil_reference_back_) {
+@@ -6460,33 +6458,67 @@
+                  board_layer_replay_first_ordinal_ + 1 != ordinal)) {
+     return;
+   }
+-  if (board_layer_cache_ready_) {
+-    const auto started = std::chrono::steady_clock::now();
+-    const bool matches =
+-        CaptureBoardLayerCacheKey(vertex_shader, pixel_shader, geometry, texture_mask,
+-                                  board_layer_candidate_key_) &&
+-        board_layer_candidate_key_ == board_layer_cache_keys_[first ? 0 : 1];
++  const auto started = std::chrono::steady_clock::now();
++  const auto finish_check = [&] {
+     board_layer_cache_stats_.key_us += std::chrono::duration_cast<std::chrono::microseconds>(
+         std::chrono::steady_clock::now() - started).count();
+-    if (!matches) {
++  };
++  if (first) {
++    board_layer_selected_entry_ = -1;
++    board_layer_replay_first_submission_ = 0;
++  }
++  const bool can_build = !board_layer_replay_context_ &&
++      ((!board_layer_cache_live_ && !board_layer_replay_attempted_) ||
++       (board_layer_cache_force_miss_ && board_layer_cache_entries_.size() < kMaxBoardLayers &&
++        board_layer_rejected_prefixes_.size() < kMaxBoardLayers));
++  BoardLayerInputRanges ranges{};
++  if (board_layer_cache_live_) {
++    if (!GatherBoardLayerStateKey(vertex_shader, pixel_shader, geometry, texture_mask,
++                                  board_layer_candidate_key_, ranges)) {
+       ++board_layer_cache_stats_.key_misses;
++      finish_check();
+       return;
+     }
+     if (first) {
+-      board_layer_replay_first_submission_ = GetCurrentSubmission();
+-      board_layer_replay_first_pass_ = board_layer_pass_;
+-      board_layer_replay_first_ordinal_ = ordinal;
+-      board_layer_replay_first_offset_ = draw_offset;
+-    } else if (board_layer_cache_force_miss_) {
+-      ++board_layer_cache_stats_.forced_misses;
+-    } else if (deferred_command_buffer_.TrySuppressBoardPair(board_layer_replay_first_offset_,
+-                                                            draw_offset)) {
+-      deferred_command_buffer_.CmdBoardLayerProbe(board_layer_replay_api_->merge,
+-                                                 board_layer_replay_context_);
+-      InvalidateReplayCommandState();
+-      ++board_layer_cache_stats_.hits;
+-    } else {
+-      ++board_layer_cache_stats_.unsafe_stream;
++      for (size_t i = 0; i < board_layer_cache_entries_.size(); ++i) {
++        if (CheckBoardLayerGeometry(ranges, board_layer_candidate_key_,
++                                    &board_layer_cache_entries_[i].keys[0])) {
++          board_layer_selected_entry_ = i32(i);
++          board_layer_replay_first_submission_ = GetCurrentSubmission();
++          board_layer_replay_first_pass_ = board_layer_pass_;
++          board_layer_replay_first_ordinal_ = ordinal;
++          board_layer_replay_first_offset_ = draw_offset;
++          finish_check();
++          return;
++        }
++      }
++      if (std::find(board_layer_rejected_prefixes_.begin(), board_layer_rejected_prefixes_.end(),
++                    board_layer_candidate_key_) != board_layer_rejected_prefixes_.end()) {
++        finish_check();
++        return;
++      }
++    } else if (board_layer_selected_entry_ >= 0) {
++      auto& entry = board_layer_cache_entries_[board_layer_selected_entry_];
++      if (!CheckBoardLayerGeometry(ranges, board_layer_candidate_key_, &entry.keys[1])) {
++        ++board_layer_cache_stats_.key_misses;
++      } else if (board_layer_cache_force_miss_) {
++        ++board_layer_cache_stats_.forced_misses;
++      } else if (deferred_command_buffer_.TrySuppressBoardPair(board_layer_replay_first_offset_,
++                                                               draw_offset)) {
++        deferred_command_buffer_.CmdBoardLayerProbe(board_layer_replay_api_->merge, entry.context);
++        InvalidateReplayCommandState();
++        ++board_layer_cache_stats_.hits;
++      } else {
++        ++board_layer_cache_stats_.unsafe_stream;
++      }
++      finish_check();
++      return;
++    }
++    finish_check();
++  }
++  if (!can_build) {
++    if (board_layer_cache_live_) {
++      ++board_layer_cache_stats_.key_misses;
+     }
+     return;
+   }
+@@ -6496,11 +6528,18 @@
+       !bounds.extent.width || !bounds.extent.height ||
+       bounds.offset.x < 0 || bounds.offset.y < 0 ||
+       bounds.offset.x + i32(bounds.extent.width) > 1280 ||
+-      bounds.offset.y + i32(bounds.extent.height) > 368 ||
+-      (board_layer_cache_live_ &&
+-       !CaptureBoardLayerCacheKey(vertex_shader, pixel_shader, geometry, texture_mask,
+-                                  board_layer_cache_keys_[first ? 0 : 1]))) {
++      bounds.offset.y + i32(bounds.extent.height) > 368) {
+     return;
++  }
++  if (board_layer_cache_live_) {
++    auto& key = board_layer_cache_keys_[first ? 0 : 1];
++    key = board_layer_candidate_key_;
++    if (first) {
++      board_layer_replay_first_prefix_size_ = key.size();
++    }
++    if (!CheckBoardLayerGeometry(ranges, key, nullptr)) {
++      return;
++    }
+   }
+   auto& draw = board_layer_replay_draws_[first ? 0 : 1];
+   draw.pipeline = current_guest_graphics_pipeline_;
+@@ -6549,22 +6588,27 @@
+   board_layer_replay_enabled_ = false;
+   board_layer_cache_build_ = board_layer_cache_live_;
+   board_layer_replay_first_submission_ = 0;
+-  board_layer_replay_library_ = dlopen("libhleig_board_layer_probe.so", RTLD_NOW | RTLD_LOCAL);
+   if (!board_layer_replay_library_) {
+-    __android_log_print(ANDROID_LOG_ERROR, "HLEIG-LAYER-REPLAY", "load failed %s", dlerror());
+-    return;
+-  }
+-  const auto get_api = reinterpret_cast<const BoardLayerReplayApi* (*)()>(
+-      dlsym(board_layer_replay_library_, "hleigGetBoardLayerReplayApi"));
+-  board_layer_replay_api_ = get_api ? get_api() : nullptr;
+-  if (!board_layer_replay_api_ || board_layer_replay_api_->version != 2) {
+-    __android_log_print(ANDROID_LOG_ERROR, "HLEIG-LAYER-REPLAY", "probe ABI unavailable");
+-    return;
++    board_layer_replay_library_ = dlopen("libhleig_board_layer_probe.so", RTLD_NOW | RTLD_LOCAL);
++    if (!board_layer_replay_library_) {
++      board_layer_replay_failed_ = true;
++      __android_log_print(ANDROID_LOG_ERROR, "HLEIG-LAYER-REPLAY", "load failed %s", dlerror());
++      return;
++    }
++    const auto get_api = reinterpret_cast<const BoardLayerReplayApi* (*)()>(
++        dlsym(board_layer_replay_library_, "hleigGetBoardLayerReplayApi"));
++    board_layer_replay_api_ = get_api ? get_api() : nullptr;
++    if (!board_layer_replay_api_ || board_layer_replay_api_->version != 3) {
++      board_layer_replay_failed_ = true;
++      __android_log_print(ANDROID_LOG_ERROR, "HLEIG-LAYER-REPLAY", "probe ABI unavailable");
++      return;
++    }
+   }
+   board_layer_replay_context_ = board_layer_replay_api_->create(
+       device->GetPhysicalDevice(), device->GetDevice(), device->GetQueueFamilyGraphicsCompute(),
+-      scope, board_layer_replay_draws_.data());
++      scope, board_layer_replay_draws_.data(), board_layer_cache_build_);
+   if (!board_layer_replay_context_) {
++    board_layer_replay_failed_ = true;
+     return;
+   }
+   board_layer_replay_submission_ = GetCurrentSubmission();
+@@ -6579,9 +6623,10 @@
+       scope.offset.x, scope.offset.y, scope.extent.width, scope.extent.height);
+ }
+ 
+-bool VulkanCommandProcessor::CaptureBoardLayerCacheKey(
++bool VulkanCommandProcessor::GatherBoardLayerStateKey(
+     const Shader& vertex_shader, const Shader& pixel_shader,
+-    const PrimitiveProcessor::ProcessingResult& geometry, u32 texture_mask, std::vector<u8>& key) {
++    const PrimitiveProcessor::ProcessingResult& geometry, u32 texture_mask, std::vector<u8>& key,
++    BoardLayerInputRanges& ranges) {
+   const auto& regs = *register_file_;
+   const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+   const auto& bindings = vertex_shader.GetVertexBindings();
+@@ -6658,30 +6703,62 @@
+   append_constants(pixel_shader, xenos::Register::SHADER_CONSTANT_256_X);
+ 
+   const auto vertex = regs.GetVertexFetch(bindings.front().fetch_constant);
+-  const u32 vertex_address = vertex.address << 2;
+-  const u32 vertex_bytes = vertex.size << 2;
+-  const u32 index_bytes = initiator.num_indices *
+-      (initiator.index_size == xenos::IndexFormat::kInt16 ? sizeof(u16) : sizeof(u32));
+-  const auto watch_lock = shared_memory_->AcquireLock();
+-  if (!vertex_bytes || !index_bytes ||
+-      !shared_memory_->IsRangeValidWithCpuData(watch_lock, vertex_address, vertex_bytes) ||
+-      !shared_memory_->IsRangeValidWithCpuData(watch_lock, geometry.guest_index_base, index_bytes)) {
+-    return false;
+-  }
+-  const auto* vertex_data = GetPhysicalForRead<u8>(physical_memory_, vertex_address, vertex_bytes);
+-  const auto* index_data =
+-      GetPhysicalForRead<u8>(physical_memory_, geometry.guest_index_base, index_bytes);
+-  if (!vertex_data || !index_data) {
+-    return false;
+-  }
++  ranges = {u32(vertex.address) << 2, u32(vertex.size) << 2, geometry.guest_index_base,
++            u32(initiator.num_indices) *
++                (initiator.index_size == xenos::IndexFormat::kInt16 ? u32(sizeof(u16)) : u32(sizeof(u32)))};
+   word(vertex.dword_0);
+   word(vertex.dword_1);
+-  word(vertex_bytes);
+-  word(index_bytes);
+-  append(vertex_data, vertex_bytes);
+-  append(index_data, index_bytes);
+-  board_layer_cache_stats_.checked_bytes += key.size();
++  word(ranges.vertex_bytes);
++  word(ranges.index_bytes);
++  return ranges.vertex_bytes && ranges.index_bytes;
++}
++
++bool VulkanCommandProcessor::CheckBoardLayerGeometry(const BoardLayerInputRanges& ranges,
++                                                      std::vector<u8>& key,
++                                                      const std::vector<u8>* expected) {
++  const size_t state_bytes = key.size();
++  const size_t geometry_bytes = size_t(ranges.vertex_bytes) + ranges.index_bytes;
++  if (expected && (expected->size() != state_bytes + geometry_bytes ||
++                   std::memcmp(expected->data(), key.data(), state_bytes))) {
++    return false;
++  }
++  const auto watch = shared_memory_->AcquireLock();
++  if (!shared_memory_->IsRangeValidWithCpuData(watch, ranges.vertex_address, ranges.vertex_bytes) ||
++      !shared_memory_->IsRangeValidWithCpuData(watch, ranges.index_address, ranges.index_bytes)) {
++    return false;
++  }
++  const auto* vertex = GetPhysicalForRead<u8>(physical_memory_, ranges.vertex_address,
++                                               ranges.vertex_bytes);
++  const auto* indices = GetPhysicalForRead<u8>(physical_memory_, ranges.index_address,
++                                                ranges.index_bytes);
++  if (!vertex || !indices) {
++    return false;
++  }
++  board_layer_cache_stats_.checked_bytes += geometry_bytes;
++  if (expected) {
++    const u8* snapshot = expected->data() + state_bytes;
++    return !std::memcmp(vertex, snapshot, ranges.vertex_bytes) &&
++           !std::memcmp(indices, snapshot + ranges.vertex_bytes, ranges.index_bytes);
++  }
++  key.reserve(state_bytes + geometry_bytes);
++  key.insert(key.end(), vertex, vertex + ranges.vertex_bytes);
++  key.insert(key.end(), indices, indices + ranges.index_bytes);
+   return true;
++}
++
++void VulkanCommandProcessor::DestroyBoardLayers() {
++  if (board_layer_replay_context_) {
++    board_layer_replay_api_->destroy(board_layer_replay_context_);
++    board_layer_replay_context_ = nullptr;
++    board_layer_replay_submission_ = 0;
++  }
++  for (const auto& entry : board_layer_cache_entries_) {
++    board_layer_replay_api_->destroy(entry.context);
++  }
++  board_layer_cache_entries_.clear();
++  board_layer_rejected_prefixes_.clear();
++  board_layer_selected_entry_ = -1;
++  board_layer_replay_first_submission_ = 0;
+ }
+ 
+ void VulkanCommandProcessor::InvalidateReplayCommandState() {
+@@ -6713,22 +6790,32 @@
+         "samples color_mismatch=%u depth_mismatch=%u stencil_mismatch=%u covered=%u uncovered=%u "
+         "different_coverage_pixels=%u", result.counters[0], result.counters[1], result.counters[2],
+         result.counters[3], result.counters[4], result.counters[5]);
+-    for (size_t i = 0; i < result.direct_ms.size(); ++i) {
++    for (size_t i = 0; i < result.iterations; ++i) {
+       __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-REPLAY",
+           "timing iteration=%zu direct_ms=%.6f merge_ms=%.6f",
+           i, result.direct_ms[i], result.merge_ms[i]);
+     }
+     if (board_layer_cache_build_ && !result.counters[0] && !result.counters[1] &&
+         !result.counters[2] && result.counters[3] && result.counters[3] + result.counters[4] == 942080) {
+-      board_layer_cache_ready_ = true;
++      board_layer_cache_entries_.push_back(
++          {board_layer_replay_context_, std::move(board_layer_cache_keys_)});
++      board_layer_replay_context_ = nullptr;
+       board_layer_replay_submission_ = 0;
+-      __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-CACHE", "validated frame=%llu",
+-                         static_cast<unsigned long long>(GetCurrentFrame()));
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-CACHE",
++                         "validated frame=%llu ready=%zu layer_bytes=%llu",
++                         static_cast<unsigned long long>(GetCurrentFrame()),
++                         board_layer_cache_entries_.size(),
++                         static_cast<unsigned long long>(result.layer_bytes));
+       return;
+     }
++  }
++  if (board_layer_cache_build_) {
++    board_layer_cache_keys_[0].resize(board_layer_replay_first_prefix_size_);
++    board_layer_rejected_prefixes_.push_back(std::move(board_layer_cache_keys_[0]));
+   }
+   board_layer_replay_api_->destroy(board_layer_replay_context_);
+   board_layer_replay_context_ = nullptr;
++  board_layer_replay_submission_ = 0;
+ }
+ 
+ bool VulkanCommandProcessor::TryCullBoardScissorDraw(
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -477,17 +477,33 @@
+                                    const PrimitiveProcessor::ProcessingResult& geometry,
+                                    VkBuffer index_buffer, VkDeviceSize index_offset, u32 index_count,
+                                    u32 texture_mask, size_t draw_offset);
+-  bool CaptureBoardLayerCacheKey(const Shader& vertex_shader, const Shader& pixel_shader,
+-                                 const PrimitiveProcessor::ProcessingResult& geometry,
+-                                 u32 texture_mask, std::vector<u8>& key);
++  struct BoardLayerInputRanges {
++    u32 vertex_address, vertex_bytes, index_address, index_bytes;
++  };
++  bool GatherBoardLayerStateKey(const Shader& vertex_shader, const Shader& pixel_shader,
++                                const PrimitiveProcessor::ProcessingResult& geometry,
++                                u32 texture_mask, std::vector<u8>& key,
++                                BoardLayerInputRanges& ranges);
++  bool CheckBoardLayerGeometry(const BoardLayerInputRanges& ranges, std::vector<u8>& key,
++                                const std::vector<u8>* expected);
+   void CollectBoardLayerReplay();
++  void DestroyBoardLayers();
+   void InvalidateReplayCommandState();
+ 
++  static constexpr size_t kMaxBoardLayers = 6;
++  struct BoardLayerCacheEntry {
++    void* context;
++    std::array<std::vector<u8>, 2> keys;
++  };
++  std::vector<BoardLayerCacheEntry> board_layer_cache_entries_;
++  std::vector<std::vector<u8>> board_layer_rejected_prefixes_;
++  size_t board_layer_replay_first_prefix_size_ = 0;
+   bool board_layer_replay_enabled_ = false;
+   bool board_layer_cache_live_ = false;
+   bool board_layer_cache_build_ = false;
+-  bool board_layer_cache_ready_ = false;
+   bool board_layer_cache_force_miss_ = false;
++  bool board_layer_replay_failed_ = false;
++  i32 board_layer_selected_entry_ = -1;
+   size_t board_layer_replay_first_offset_ = 0;
+   std::array<std::vector<u8>, 2> board_layer_cache_keys_;
+   std::vector<u8> board_layer_candidate_key_;

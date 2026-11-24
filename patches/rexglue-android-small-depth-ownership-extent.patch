@@ -1,0 +1,195 @@
+--- /dev/null
++++ b/src/gpu/xenos/pipeline/render_target/depth_ownership_extent.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <cstdint>
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++namespace rex::gpu {
++class RenderTargetCache;
++
++struct DepthOwnershipExtent {
++  const RenderTargetCache* owner = nullptr;
++  std::uint32_t bottom = 0;
++  std::uint32_t pitch = 0;
++  bool native_d24 = false;
++};
++
++[[gnu::visibility("hidden")]] inline thread_local DepthOwnershipExtent depth_ownership_extent;
++
++class ScopedDepthOwnershipExtent final {
++ public:
++  explicit ScopedDepthOwnershipExtent(DepthOwnershipExtent limit) : prior_(depth_ownership_extent) {
++    depth_ownership_extent = limit;
++  }
++  ~ScopedDepthOwnershipExtent() { depth_ownership_extent = prior_; }
++  ScopedDepthOwnershipExtent(const ScopedDepthOwnershipExtent&) = delete;
++  ScopedDepthOwnershipExtent& operator=(const ScopedDepthOwnershipExtent&) = delete;
++
++ private:
++  DepthOwnershipExtent prior_;
++};
++}  // namespace rex::gpu
++#endif
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -64,6 +64,8 @@
+ #endif
+ 
+ static_assert(GLSLANG_VERSION_MAJOR == 11);
++
++#include "gpu/xenos/pipeline/render_target/depth_ownership_extent.h"
+ 
+ namespace rex::gpu::vulkan {
+ 
+@@ -3865,8 +3867,94 @@
+ 
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
+   diagnostics::ScopedPhase render_target_update_phase(diagnostics::Phase::kRenderTargetUpdate);
+-  if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+-                                    normalized_color_mask, *vertex_shader)) {
++  const bool targets_updated = [&] {
++#if REX_PLATFORM_ANDROID
++  const auto extent = [&]() -> std::pair<u32, u32> {
++    if (!is_rasterization_done || pixel_shader || normalized_color_mask || memexport_writes_possible ||
++        active_occlusion_query_.valid || normalized_depth_control.value != 0x00008777 ||
++        prim_type != xenos::PrimitiveType::kRectangleList || index_count != 3 ||
++        vertex_shader->GetUcodeDataHash() != UINT64_C(0x1E6883FCCDE1F688) ||
++        texture_cache_->GetDrawResolutionScaleX() != 1 || texture_cache_->GetDrawResolutionScaleY() != 1 ||
++        render_target_cache_->GetPath() != RenderTargetCache::Path::kHostRenderTargets ||
++        device_properties.vendorID != 20803 || device_properties.deviceID != 100728833 ||
++        device_properties.driverVersion != 2150002688) {
++      return {};
++    }
++    char mode[PROP_VALUE_MAX]{};
++    if (__system_property_get("debug.hleig.depth_extent", mode) != 1 || mode[0] != '1') {
++      return {};
++    }
++    const auto read = [&](xenos::Register reg) { return regs[std::to_underlying(reg)]; };
++    const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
++    const auto surface = regs.Get<xenos::reg::RB_SURFACE_INFO>();
++    const auto depth = regs.Get<xenos::reg::RB_DEPTH_INFO>();
++    const auto& geometry = primitive_processing_result;
++    const auto& bindings = vertex_shader->GetVertexBindings();
++    const u32 pitch = (surface.surface_pitch * 2 + 79) / 80;
++    const u32 stencil = regs.Get<xenos::reg::RB_STENCILREFMASK>().value;
++    if (surface.msaa_samples != xenos::MSAASamples::k4X || (pitch != 8 && pitch != 4) ||
++        depth.depth_base || depth.depth_base_bit_11 ||
++        depth.depth_format != xenos::DepthRenderTargetFormat::kD24S8 ||
++        (stencil != 0x00FF0000 && (pitch != 8 || stencil != 0x00FF0080)) ||
++        read(xenos::Register::RB_STENCILREFMASK_BF) != 0x00FFFF00 ||
++        read(xenos::Register::PA_CL_VTE_CNTL) != 0x00000300 ||
++        read(xenos::Register::PA_SU_SC_MODE_CNTL) != 0x00010000 ||
++        read(xenos::Register::PA_CL_CLIP_CNTL) != 0x00010000 ||
++        geometry.IsTessellated() || geometry.host_primitive_reset_enabled ||
++        geometry.index_buffer_type != PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
++        geometry.host_vertex_shader_type != Shader::HostVertexShaderType::kVertex ||
++        geometry.host_draw_vertex_count != 3 || initiator.source_select != xenos::SourceSelect::kAutoIndex ||
++        read(xenos::Register::VGT_INDX_OFFSET) || read(xenos::Register::VGT_MIN_VTX_INDX) ||
++        (read(xenos::Register::VGT_MAX_VTX_INDX) & 0xffffff) < 2 ||
++        bindings.size() != 1 || bindings.front().stride_words != 7) {
++      return {};
++    }
++    draw_state::HostViewport viewport;
++    draw_state::GetHostViewport(
++        GetXenosSettings(), regs, 1, 1, false, device_properties.maxViewportDimensions[0],
++        device_properties.maxViewportDimensions[1], true, normalized_depth_control,
++        render_target_cache_->IsDepthFloat24ConvertedInPixelShader(), true, false, viewport);
++    const auto exact_offset = [](float value) { return value == -1.0f || value == -0x1.fffp-1f; };
++    if (viewport.xy_offset[0] != 0 || viewport.xy_offset[1] != 0 ||
++        viewport.xy_extent[0] != 8192 || viewport.xy_extent[1] != 8192 ||
++        viewport.z_min != 0.0f || viewport.z_max != 1.0f ||
++        viewport.ndc_scale[0] != 0x1p-12f || viewport.ndc_scale[1] != 0x1p-12f ||
++        viewport.ndc_scale[2] != 1.0f || viewport.ndc_offset[2] != 0.0f ||
++        !exact_offset(viewport.ndc_offset[0]) || viewport.ndc_offset[0] != viewport.ndc_offset[1]) {
++      return {};
++    }
++    const auto fetch = regs.GetVertexFetch(bindings.front().fetch_constant);
++    constexpr u32 words = 17;
++    const u32 right = pitch == 8 ? 0x43a00000 : 0x43200000;
++    const u32 bottom = pitch == 8 ? 0x43300000 : 0x42b00000;
++    const u32 z = stencil == 0x00FF0080 ? 0x36ffe001 : 0xb1800001;
++    const u32 expected[] = {0, 0, z, right, 0, z, right, bottom, z};
++    const auto lock = shared_memory_->AcquireLock();
++    if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size < words ||
++        !shared_memory_->IsRangeValidWithCpuData(lock, fetch.address << 2, words * sizeof(u32))) {
++      return {};
++    }
++    const auto* vertices = GetPhysicalForRead<u32>(physical_memory_, fetch.address << 2, words * sizeof(u32));
++    if (!vertices) {
++      return {};
++    }
++    for (u32 point = 0; point < 3; ++point) {
++      for (u32 component = 0; component < 3; ++component) {
++        if (xenos::GPUSwap(vertices[point * 7 + component], fetch.endian) != expected[point * 3 + component]) {
++          return {};
++        }
++      }
++    }
++    // The original vertices, sample center and viewport bound the physical rows.
++    return {pitch == 8 ? 178u : 90u, pitch};
++  }();
++  const ScopedDepthOwnershipExtent owned_extent(
++      {render_target_cache_.get(), extent.first, extent.second, false});
++#endif
++    return render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
++                                         normalized_color_mask, *vertex_shader);
++  }();
++  if (!targets_updated) {
+     return draw_fail("render_target_update");
+   }
+   diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kRaster);
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -57,6 +57,8 @@
+ #include <rex/math.h>
+ #include <rex/bit.h>
+ #include "gpu/xenos/host/vulkan/vulkan_objects.h"
++
++#include "gpu/xenos/pipeline/render_target/depth_ownership_extent.h"
+ 
+ namespace rex::gpu::vulkan {
+ 
+@@ -1747,6 +1749,12 @@
+           : 0;
+   pending_fullscreen_depth_stencil_write_ = false;
+ 
++#if REX_PLATFORM_ANDROID
++  if (depth_ownership_extent.owner == this && depth_ownership_extent.bottom) {
++    depth_ownership_extent.native_d24 =
++        GetDepthVulkanFormat(xenos::DepthRenderTargetFormat::kD24S8) == VK_FORMAT_D24_UNORM_S8_UINT;
++  }
++#endif
+   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
+                                  normalized_color_mask, vertex_shader)) {
+     return false;
+--- a/src/gpu/xenos/pipeline/render_target/cache.cpp
++++ b/src/gpu/xenos/pipeline/render_target/cache.cpp
+@@ -26,6 +26,8 @@
+ #include <rex/xenos/state.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/bit.h>
++
++#include "gpu/xenos/pipeline/render_target/depth_ownership_extent.h"
+ 
+ namespace rex::gpu {
+ 
+@@ -475,6 +477,16 @@
+                        ? settings_.execute_unclipped_draw_vs_on_cpu_for_psi_render_backend.Get()
+                        : true,
+                    vertex_shader));
++
++#if REX_PLATFORM_ANDROID
++  if (depth_ownership_extent.owner == this && depth_ownership_extent.native_d24 &&
++      depth_ownership_extent.bottom && depth_ownership_extent.bottom < height_used &&
++      !interlock_barrier_only && depth_and_color_rts_used_bits == 1 && !edram_bases[0] &&
++      pitch_tiles_at_32bpp == depth_ownership_extent.pitch && msaa_samples == xenos::MSAASamples::k4X &&
++      resource_formats[0] == static_cast<u32>(xenos::DepthRenderTargetFormat::kD24S8)) {
++    height_used = depth_ownership_extent.bottom;
++  }
++#endif
+ 
+   std::pair<u32, u32> edram_bases_sorted[1 + xenos::kMaxColorRenderTargets];
+   u32 edram_bases_sorted_count = 0;

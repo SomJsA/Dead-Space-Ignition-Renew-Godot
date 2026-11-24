@@ -1,0 +1,100 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 44175cb..32ab865 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3617,6 +3617,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       vertex_shader->GetUsedTextureMaskAfterTranslation() |
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->RequestTextures(used_texture_mask);
++  texture_cache_->LogDrawTextureBindings("vertex", vertex_shader->GetUcodeDataHash(),
++                                         vertex_shader->GetUsedTextureMaskAfterTranslation());
++  if (pixel_shader) {
++    texture_cache_->LogDrawTextureBindings("pixel", pixel_shader->GetUcodeDataHash(),
++                                           pixel_shader->GetUsedTextureMaskAfterTranslation());
++  }
+
+   render_target_cache_->SetPendingFullscreenDepthStencilWrite(
+       is_rasterization_done && !pixel_shader && normalized_color_mask == 0 &&
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+index f139aa6..c9eb3c6 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -15,6 +15,15 @@
+ #include <cstring>
+ #include <utility>
+
++#if defined(__ANDROID__)
++#include <android/log.h>
++#include <format>
++#include <mutex>
++#include <set>
++#include <string>
++#include <sys/system_properties.h>
++#endif
++
+ #include <rex/assert.h>
+ #include <rex/bit.h>
+ #include <rex/logging/log_category.h>
+@@ -571,6 +580,50 @@ void VulkanTextureCache::RequestTextures(u32 used_texture_mask) {
+   }
+ }
+
++void VulkanTextureCache::LogDrawTextureBindings(const char* stage, u64 shader_hash,
++                                                u32 used_texture_mask) {
++#if defined(__ANDROID__)
++  char enabled[PROP_VALUE_MAX] = {};
++  if (__system_property_get("debug.hleig.texture_bindings", enabled) <= 0 ||
++      enabled[0] != '1') {
++    return;
++  }
++  static std::mutex seen_mutex;
++  static std::set<std::string> seen_bindings;
++  u32 bindings_remaining = used_texture_mask;
++  u32 binding_index;
++  while (rex::bit_scan_forward(bindings_remaining, &binding_index)) {
++    bindings_remaining &= ~(UINT32_C(1) << binding_index);
++    const TextureBinding* binding = GetValidTextureBinding(binding_index);
++    if (!binding) {
++      continue;
++    }
++    u32 guest_base = binding->key.base_page << 12;
++    u32 guest_base_size = binding->texture ? binding->texture->GetGuestBaseSize() : 0;
++    std::string message = std::format(
++        "stage={} shader={:016X} mask={:08X} index={} guest=0x{:08X} "
++        "width={} height={} format={} base_size={} pitch_blocks={} endianness={} "
++        "tiled={} packed_mips={} mip_max_level={} depth_or_array={} dimension={} "
++        "signed_separate={} signed_usage={} host_swizzle={:08X}",
++        stage, shader_hash, used_texture_mask, binding_index, guest_base,
++        binding->key.GetWidth(), binding->key.GetHeight(),
++        static_cast<u32>(binding->key.format), guest_base_size, binding->key.pitch << 5,
++        static_cast<u32>(binding->key.endianness), binding->key.tiled,
++        binding->key.packed_mips, binding->key.mip_max_level,
++        binding->key.GetDepthOrArraySize(), static_cast<u32>(binding->key.dimension),
++        binding->key.signed_separate, static_cast<u32>(binding->swizzled_signs),
++        binding->host_swizzle);
++    {
++      std::lock_guard lock(seen_mutex);
++      if (!seen_bindings.insert(message).second) {
++        continue;
++      }
++    }
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-TEXBIND", "%s", message.c_str());
++  }
++#endif
++}
++
+ VkImageView VulkanTextureCache::GetActiveBindingOrNullImageView(u32 fetch_constant_index,
+                                                                 xenos::FetchOpDimension dimension,
+                                                                 bool is_signed) {
+diff --git a/src/gpu/xenos/vulkan/texture_cache.h b/src/gpu/xenos/vulkan/texture_cache.h
+index 170aa3c..78aa1c2 100644
+--- a/src/gpu/xenos/vulkan/texture_cache.h
++++ b/src/gpu/xenos/vulkan/texture_cache.h
+@@ -89,6 +89,7 @@ class VulkanTextureCache final : public TextureCache {
+    * @param used_texture_mask Mask of used fetch constants.
+    */
+   void RequestTextures(u32 used_texture_mask) override;
++  void LogDrawTextureBindings(const char* stage, u64 shader_hash, u32 used_texture_mask);
+
+   VkImageView GetActiveBindingOrNullImageView(u32 fetch_constant_index,
+                                               xenos::FetchOpDimension dimension, bool is_signed);

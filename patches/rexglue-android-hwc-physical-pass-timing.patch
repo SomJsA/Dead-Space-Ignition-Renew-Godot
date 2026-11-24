@@ -1,0 +1,301 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -580,15 +580,26 @@
+     u32 draws = 0;
+   };
+ 
++  struct GpuBoardPhysicalPass {
++    u64 indices = 0;
++    u32 begin_query = 0;
++    u32 end_query = 0;
++    u32 strip = 0;
++    u32 first_draw = 0;
++    u32 draws = 0;
++  };
++
+   struct GpuTimingBoundaries {
+     std::array<GpuTimingPhase, kGpuTimingMaxBoundaries + 1> phases{};
+     std::vector<GpuBoardDrawSlice> board_slices;
++    std::vector<GpuBoardPhysicalPass> physical_passes;
+     u32 count = 0;
+     bool enabled = false;
+     bool include_ownership = false;
+     bool include_board_passes = false;
+     bool include_dependency_phases = false;
+     bool include_board_slices = false;
++    bool include_physical_passes = false;
+     bool truncated = false;
+   };
+ 
+@@ -635,7 +646,12 @@
+     u32 bytes = 0;
+   } board_composition_;
+   void SetGpuTimingPhase(GpuTimingPhase phase, bool split = false);
++  u32 AppendGpuTimingBoundary(GpuTimingPhase phase);
++  u32 NextGpuBoardDrawOrdinal(u32 strip);
+   void RecordGpuBoardDraw(u32 strip, const XenosGuestDrawLeaseDrawKey& key, u32 initiator);
++  void BeginGpuBoardPhysicalPass();
++  void RecordGpuBoardPhysicalPassDraw(u32 strip, u32 indices);
++  void EndGpuBoardPhysicalPass();
+   bool WantsGpuOwnershipTiming() const { return gpu_timing_boundaries_.include_ownership; }
+   bool WantsGpuDependencyTiming() const {
+     return gpu_timing_boundaries_.include_dependency_phases;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3100,20 +3100,22 @@
+   if (in_render_pass_) {
+ #if REX_PLATFORM_ANDROID
+     board_render_pass_probe_.target_switch_ends += board_render_pass_probe_.active;
+-    board_render_pass_probe_.active = false;
+-    board_render_pass_probe_.current_draws = 0;
+ #endif
+-    if (use_dynamic_rendering) {
+-      deferred_command_buffer_.CmdVkEndRendering();
+-    } else {
+-      deferred_command_buffer_.CmdVkEndRenderPass();
+-    }
+-    in_render_pass_ = false;
++    EndRenderPass();
+   }
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
+ 
++#if REX_PLATFORM_ANDROID
++  if (gpu_timing_boundaries_.include_physical_passes &&
++      framebuffer == render_target_cache_->GetLastUpdateFramebuffer() &&
++      render_target_cache_->GetLastUpdateRenderPassKey().key == 0x8D &&
++      render_target_cache_->GetLastUpdateRenderTargetKey(0) == 0x00688300 &&
++      render_target_cache_->GetLastUpdateRenderTargetKey(1) == 0x00088000) {
++    BeginGpuBoardPhysicalPass();
++  }
++#endif
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachments[xenos::kMaxColorRenderTargets];
+     VkRenderingAttachmentInfo depth_attachment;
+@@ -3180,15 +3182,8 @@
+   if (in_render_pass_) {
+ #if REX_PLATFORM_ANDROID
+     board_render_pass_probe_.target_switch_ends += board_render_pass_probe_.active;
+-    board_render_pass_probe_.active = false;
+-    board_render_pass_probe_.current_draws = 0;
+ #endif
+-    if (use_dynamic_rendering) {
+-      deferred_command_buffer_.CmdVkEndRendering();
+-    } else {
+-      deferred_command_buffer_.CmdVkEndRenderPass();
+-    }
+-    in_render_pass_ = false;
++    EndRenderPass();
+   }
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+@@ -3272,6 +3267,9 @@
+   } else {
+     deferred_command_buffer_.CmdVkEndRenderPass();
+   }
++#if REX_PLATFORM_ANDROID
++  EndGpuBoardPhysicalPass();
++#endif
+   current_render_pass_ = VK_NULL_HANDLE;
+   current_framebuffer_ = nullptr;
+   in_render_pass_ = false;
+@@ -3885,6 +3883,17 @@
+   const bool board_color_draw = gpu_timing_boundaries_.include_board_passes &&
+                                 pass == 0x8D && targets[0] == 0x00688300 &&
+                                 targets[1] == 0x00088000;
++  u32 board_strip = 0;
++  if (board_color_draw && (gpu_timing_boundaries_.include_board_slices ||
++                           gpu_timing_boundaries_.include_physical_passes)) {
++    const u32 top_left = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>().value;
++    const u32 bottom_right = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>().value;
++    if (top_left == 0 && bottom_right == UINT32_C(0x01700500)) {
++      board_strip = 1;
++    } else if (top_left == UINT32_C(0x01700000) && bottom_right == UINT32_C(0x02D00500)) {
++      board_strip = 2;
++    }
++  }
+   if (gpu_timing_boundaries_.include_board_passes) {
+     auto phase = GpuTimingPhase::kGuestDraws;
+     // Match the attachment tuples seen in the Act 13 ordered frame capture.
+@@ -3900,17 +3909,7 @@
+                targets[0] == 0x00708300 && targets[1] == 0x00108000) {
+       phase = GpuTimingPhase::kAuxiliaryMsaa;
+     }
+-    u32 board_strip = 0;
+-    if (board_color_draw && gpu_timing_boundaries_.include_board_slices) {
+-      const u32 top_left = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>().value;
+-      const u32 bottom_right = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>().value;
+-      if (top_left == 0 && bottom_right == UINT32_C(0x01700500)) {
+-        board_strip = 1;
+-      } else if (top_left == UINT32_C(0x01700000) && bottom_right == UINT32_C(0x02D00500)) {
+-        board_strip = 2;
+-      }
+-    }
+-    if (board_strip) {
++    if (board_strip && gpu_timing_boundaries_.include_board_slices) {
+       RecordGpuBoardDraw(board_strip, guest_draw_lease_key,
+                          regs.Get<xenos::reg::VGT_DRAW_INITIATOR>().value);
+     } else {
+@@ -4326,12 +4325,16 @@
+           valid, bounds.offset.x, bounds.offset.y, bounds.extent.width, bounds.extent.height);
+     }
+   }
+-  if (board_color_draw && gpu_timing_boundaries_.include_dependency_phases && in_render_pass_) {
++  if (board_color_draw && in_render_pass_ && (gpu_timing_boundaries_.include_dependency_phases ||
++                                              gpu_timing_boundaries_.include_physical_passes)) {
+     auto& probe = board_render_pass_probe_;
+     probe.instances += !probe.active;
+     probe.active = true;
+     ++probe.draws;
+     probe.longest_run = std::max(probe.longest_run, ++probe.current_draws);
++    if (gpu_timing_boundaries_.include_physical_passes) {
++      RecordGpuBoardPhysicalPassDraw(board_strip, index_count);
++    }
+   }
+ #endif
+ 
+@@ -5514,7 +5517,7 @@
+ 
+ void VulkanCommandProcessor::SetGpuTimingPhase(GpuTimingPhase phase, bool split) {
+   auto& boundaries = gpu_timing_boundaries_;
+-  if (!submission_open_ || !boundaries.enabled) {
++  if (!submission_open_ || !boundaries.enabled || boundaries.include_physical_passes) {
+     return;
+   }
+   const bool labelled = !boundaries.board_slices.empty() &&
+@@ -5522,22 +5525,32 @@
+   if (!split && !labelled && boundaries.phases[boundaries.count] == phase) {
+     return;
+   }
++  AppendGpuTimingBoundary(phase);
++}
++
++u32 VulkanCommandProcessor::AppendGpuTimingBoundary(GpuTimingPhase phase) {
++  auto& boundaries = gpu_timing_boundaries_;
+   if (boundaries.count == kGpuTimingMaxBoundaries) {
+     boundaries.truncated = true;
+-    return;
++    return 0;
+   }
+   boundaries.phases[++boundaries.count] = phase;
+   deferred_command_buffer_.CmdTimestampBoundary(boundaries.count);
++  return boundaries.count;
++}
++
++u32 VulkanCommandProcessor::NextGpuBoardDrawOrdinal(u32 strip) {
++  if (gpu_board_timing_frame_ != GetCurrentFrame()) {
++    gpu_board_timing_frame_ = GetCurrentFrame();
++    gpu_board_timing_strip_draws_.fill(0);
++  }
++  return ++gpu_board_timing_strip_draws_[strip - 1];
+ }
+ 
+ void VulkanCommandProcessor::RecordGpuBoardDraw(u32 strip, const XenosGuestDrawLeaseDrawKey& key,
+                                                u32 initiator) {
+   auto& boundaries = gpu_timing_boundaries_;
+-  if (gpu_board_timing_frame_ != GetCurrentFrame()) {
+-    gpu_board_timing_frame_ = GetCurrentFrame();
+-    gpu_board_timing_strip_draws_.fill(0);
+-  }
+-  const u32 ordinal = ++gpu_board_timing_strip_draws_[strip - 1];
++  const u32 ordinal = NextGpuBoardDrawOrdinal(strip);
+   auto& slices = boundaries.board_slices;
+   if (slices.empty() || slices.back().boundary != boundaries.count ||
+       slices.back().strip != strip || (ordinal - 1) % kGpuBoardDrawsPerSlice == 0) {
+@@ -5560,6 +5573,39 @@
+   }
+   ++slice.draws;
+   slice.indices += key.index_count;
++}
++
++void VulkanCommandProcessor::BeginGpuBoardPhysicalPass() {
++  const u32 begin = AppendGpuTimingBoundary(GpuTimingPhase::kBoardColor);
++  if (begin) {
++    auto& pass = gpu_timing_boundaries_.physical_passes.emplace_back();
++    pass.begin_query = begin;
++  }
++}
++
++void VulkanCommandProcessor::RecordGpuBoardPhysicalPassDraw(u32 strip, u32 indices) {
++  const u32 ordinal = strip ? NextGpuBoardDrawOrdinal(strip) : 0;
++  auto& passes = gpu_timing_boundaries_.physical_passes;
++  if (passes.empty() || passes.back().end_query) {
++    return;
++  }
++  auto& pass = passes.back();
++  if (!pass.draws) {
++    pass.strip = strip;
++    pass.first_draw = ordinal;
++  } else if (pass.strip != strip) {
++    pass.strip = 0;
++    pass.first_draw = 0;
++  }
++  ++pass.draws;
++  pass.indices += indices;
++}
++
++void VulkanCommandProcessor::EndGpuBoardPhysicalPass() {
++  auto& passes = gpu_timing_boundaries_.physical_passes;
++  if (!passes.empty() && !passes.back().end_query) {
++    passes.back().end_query = AppendGpuTimingBoundary(GpuTimingPhase::kGuestDraws);
++  }
+ }
+ 
+ void VulkanCommandProcessor::InitializeGpuTimestampProbe() {
+@@ -5617,7 +5663,7 @@
+ u32 VulkanCommandProcessor::BeginGpuTimestampProbe(VkCommandBuffer command_buffer, u64 submission) {
+   char enabled[PROP_VALUE_MAX] = {};
+   __system_property_get("debug.hleig.gpu_timestamps", enabled);
+-  if (enabled[0] < '1' || enabled[0] > '7' ||
++  if (enabled[0] < '1' || enabled[0] > '8' ||
+       (enabled[0] == '6' && !IsGpuTimestampBurstFrame(GetCurrentFrame()))) {
+     return UINT32_MAX;
+   }
+@@ -5724,6 +5770,22 @@
+               static_cast<unsigned long long>(slice.indices),
+               static_cast<unsigned long long>(slice.signature), ticks_in_slice * us_per_tick);
+         }
++        for (const auto& pass : boundaries.physical_passes) {
++          if (!pass.end_query) {
++            continue;
++          }
++          const u64 begin_tick = ticks[pass.begin_query] & gpu_timestamp_mask_;
++          const u64 end_tick = ticks[pass.end_query] & gpu_timestamp_mask_;
++          __android_log_print(
++              ANDROID_LOG_INFO, "HLEIG-BOARD-PASS-TIME",
++              "submission=%llu frame=%llu strip=%u first=%u draws=%u indices=%llu "
++              "start_tick=%llu end_tick=%llu gpu_us=%.3f",
++              static_cast<unsigned long long>(sample.submission),
++              static_cast<unsigned long long>(sample.frame), pass.strip, pass.first_draw,
++              pass.draws, static_cast<unsigned long long>(pass.indices),
++              static_cast<unsigned long long>(begin_tick), static_cast<unsigned long long>(end_tick),
++              ((end_tick - begin_tick) & gpu_timestamp_mask_) * us_per_tick);
++        }
+       }
+     }
+     sample = {};
+@@ -5934,15 +5996,19 @@
+     const bool detailed_burst =
+         timing_mode[0] == '6' && IsGpuTimestampBurstFrame(GetCurrentFrame());
+     const bool board_slices = timing_mode[0] == '7';
++    const bool physical_passes = timing_mode[0] == '8';
+     gpu_timing_boundaries_.enabled =
+-        (timing_mode[0] >= '2' && timing_mode[0] <= '5') || detailed_burst || board_slices;
++        (timing_mode[0] >= '2' && timing_mode[0] <= '5') || detailed_burst || board_slices ||
++        physical_passes;
+     gpu_timing_boundaries_.include_ownership =
+         (timing_mode[0] >= '3' && timing_mode[0] <= '5') || detailed_burst || board_slices;
+     gpu_timing_boundaries_.include_board_passes =
+-        timing_mode[0] == '4' || timing_mode[0] == '5' || detailed_burst || board_slices;
++        timing_mode[0] == '4' || timing_mode[0] == '5' || detailed_burst || board_slices ||
++        physical_passes;
+     gpu_timing_boundaries_.include_dependency_phases =
+         timing_mode[0] == '5' || detailed_burst || board_slices;
+     gpu_timing_boundaries_.include_board_slices = board_slices;
++    gpu_timing_boundaries_.include_physical_passes = physical_passes;
+ #endif
+ 
+     dynamic_viewport_update_needed_ = true;

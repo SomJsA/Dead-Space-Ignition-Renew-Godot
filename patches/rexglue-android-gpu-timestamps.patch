@@ -1,0 +1,456 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -55,6 +55,7 @@
+ #include "gpu/xenos/host/vulkan/vulkan_objects.h"
+ 
+ #if REX_PLATFORM_ANDROID
++#include <android/log.h>
+ #include <sys/system_properties.h>
+ #endif
+ 
+@@ -1785,6 +1786,13 @@
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+ 
++#if REX_PLATFORM_ANDROID
++  gpu::vulkan::objects::DestroyAndNullHandle(dfn.vkDestroyQueryPool, device, gpu_timestamp_pool_);
++  gpu_timestamp_samples_.fill({});
++  gpu_timing_boundaries_ = {};
++  gpu_timestamp_probe_initialized_ = false;
++#endif
++
+   DestroyScratchBuffer();
+ 
+   for (auto& readback_pair : readback_buffers_) {
+@@ -2198,6 +2206,9 @@
+ 
+   SwapPostEffect swap_post_effect = GetActualSwapPostEffect();
+ 
++#if REX_PLATFORM_ANDROID
++  SetGpuTimingPhase(GpuTimingPhase::kOutput);
++#endif
+   u32 frontbuffer_width_scaled, frontbuffer_height_scaled;
+   u32 frontbuffer_width_unscaled = 0, frontbuffer_height_unscaled = 0;
+   xenos::TextureFormat frontbuffer_format;
+@@ -3776,6 +3787,23 @@
+   }
+   rex::gpu::ObserveXenosGuestDrawLeaseCandidate(guest_draw_lease_key);
+ 
++#if REX_PLATFORM_ANDROID
++  if (gpu_timing_boundaries_.include_board_passes) {
++    const auto& targets = guest_draw_lease_key.render_target_keys;
++    const u32 pass = guest_draw_lease_key.render_pass_key;
++    auto phase = GpuTimingPhase::kGuestDraws;
++    // Match the attachment tuples seen in the Act 13 ordered frame capture.
++    if (pass == 0x8D && targets[0] == 0x00688300 && targets[1] == 0x00088000) {
++      phase = GpuTimingPhase::kBoardColor;
++    } else if (pass == 0x84 && targets[0] == 0x00606B40 && targets[1] == 0) {
++      phase = GpuTimingPhase::kBoardDepth;
++    } else if (pass == 0x0C && targets[0] == 0x002082E0 && targets[1] == 0x00008000) {
++      phase = GpuTimingPhase::kBoardComposite;
++    }
++    SetGpuTimingPhase(phase);
++  }
++#endif
++
+   // Packet Attack repeatedly submits a side-effect-free one-point draw.
+   // Keep this default-off until the device A/B confirms both memexport and
+   // occlusion-query behavior on the production APK.
+@@ -4300,15 +4328,22 @@
+     return false;
+   }
+ 
+-  ReadbackResolveMode readback_mode =
+-      GetReadbackResolveMode(GetVulkanSettings().readback_resolve.Get());
+-  if (readback_mode == ReadbackResolveMode::kDisabled) {
+-    u32 written_address, written_length;
+-    return render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
+-                                         written_address, written_length);
+-  }
+-
+-  return IssueCopyReadbackResolvePath();
++#if REX_PLATFORM_ANDROID
++  SetGpuTimingPhase(GpuTimingPhase::kResolve);
++#endif
++  const bool copied = [&] {
++    const auto readback_mode = GetReadbackResolveMode(GetVulkanSettings().readback_resolve.Get());
++    if (readback_mode == ReadbackResolveMode::kDisabled) {
++      u32 written_address, written_length;
++      return render_target_cache_->Resolve(physical_memory_, *shared_memory_, *texture_cache_,
++                                           written_address, written_length);
++    }
++    return IssueCopyReadbackResolvePath();
++  }();
++#if REX_PLATFORM_ANDROID
++  SetGpuTimingPhase(GpuTimingPhase::kGuestDraws);
++#endif
++  return copied;
+ }
+ 
+ bool VulkanCommandProcessor::IssueCopyReadbackResolvePath() {
+@@ -4838,6 +4873,149 @@
+   WriteSampleCounts(*sample_counts, clamped);
+ }
+ 
++#if REX_PLATFORM_ANDROID
++void VulkanCommandProcessor::SetGpuTimingPhase(GpuTimingPhase phase) {
++  auto& boundaries = gpu_timing_boundaries_;
++  if (!submission_open_ || !boundaries.enabled || boundaries.phases[boundaries.count] == phase) {
++    return;
++  }
++  if (boundaries.count == kGpuTimingMaxBoundaries) {
++    boundaries.truncated = true;
++    return;
++  }
++  boundaries.phases[++boundaries.count] = phase;
++  deferred_command_buffer_.CmdTimestampBoundary(boundaries.count);
++}
++
++void VulkanCommandProcessor::InitializeGpuTimestampProbe() {
++  gpu_timestamp_probe_initialized_ = true;
++  const auto* vulkan_device = GetVulkanDevice();
++  const auto& ifn = vulkan_device->GetVulkanInstance()->GetFunctions();
++  const VkPhysicalDevice physical = vulkan_device->GetPhysicalDevice();
++  u32 queue_count = 0;
++  ifn.vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, nullptr);
++  std::vector<VkQueueFamilyProperties> queues(queue_count);
++  ifn.vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, queues.data());
++  const u32 queue_family = vulkan_device->GetQueueFamilyGraphicsCompute();
++  const u32 bits = queue_family < queue_count ? queues[queue_family].timestampValidBits : 0;
++  VkPhysicalDeviceProperties properties;
++  ifn.vkGetPhysicalDeviceProperties(physical, &properties);
++  gpu_timestamp_period_ns_ = properties.limits.timestampPeriod;
++  if (!bits || bits > 64 || !(gpu_timestamp_period_ns_ > 0.0)) {
++    return;
++  }
++  gpu_timestamp_mask_ = UINT64_MAX >> (64 - bits);
++  const VkDevice device = vulkan_device->GetDevice();
++  gpu_write_timestamp_ = reinterpret_cast<PFN_vkCmdWriteTimestamp>(
++      ifn.vkGetDeviceProcAddr(device, "vkCmdWriteTimestamp"));
++  gpu_read_timestamps_ = reinterpret_cast<PFN_vkGetQueryPoolResults>(
++      ifn.vkGetDeviceProcAddr(device, "vkGetQueryPoolResults"));
++  if (!gpu_write_timestamp_ || !gpu_read_timestamps_) {
++    return;
++  }
++  VkQueryPoolCreateInfo pool_info = {};
++  pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++  pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++  pool_info.queryCount = kGpuTimingQueriesPerSample * kGpuTimestampSlots;
++  const auto& dfn = vulkan_device->GetFunctions();
++  const VkResult result = dfn.vkCreateQueryPool(device, &pool_info, nullptr, &gpu_timestamp_pool_);
++  if (result != VK_SUCCESS) {
++    gpu_timestamp_pool_ = VK_NULL_HANDLE;
++  }
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-GPU-TIME",
++                      "init result=%d queue=%u bits=%u period_ns=%.6f",
++                      result, queue_family, bits, gpu_timestamp_period_ns_);
++}
++
++u32 VulkanCommandProcessor::BeginGpuTimestampProbe(VkCommandBuffer command_buffer, u64 submission) {
++  char enabled[PROP_VALUE_MAX] = {};
++  __system_property_get("debug.hleig.gpu_timestamps", enabled);
++  if (enabled[0] < '1' || enabled[0] > '4') {
++    return UINT32_MAX;
++  }
++  if (!gpu_timestamp_probe_initialized_) {
++    InitializeGpuTimestampProbe();
++  }
++  const u32 slot = static_cast<u32>(submission % kGpuTimestampSlots);
++  if (gpu_timestamp_pool_ == VK_NULL_HANDLE || gpu_timestamp_samples_[slot].submission) {
++    return UINT32_MAX;
++  }
++  const u32 first_query = slot * kGpuTimingQueriesPerSample;
++  GetVulkanDevice()->GetFunctions().vkCmdResetQueryPool(
++      command_buffer, gpu_timestamp_pool_, first_query, gpu_timing_boundaries_.count + 2);
++  gpu_write_timestamp_(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                       gpu_timestamp_pool_, first_query);
++  return slot;
++}
++
++void VulkanCommandProcessor::CollectGpuTimestamps() {
++  if (gpu_timestamp_pool_ == VK_NULL_HANDLE) {
++    return;
++  }
++  for (u32 slot = 0; slot < kGpuTimestampSlots; ++slot) {
++    GpuTimestampSample& sample = gpu_timestamp_samples_[slot];
++    if (!sample.submission || sample.submission > submission_completed_) {
++      continue;
++    }
++    const auto& boundaries = sample.boundaries;
++    const u32 query_count = boundaries.count + 2;
++    std::array<u64, kGpuTimingQueriesPerSample> ticks = {};
++    const VkResult result = gpu_read_timestamps_(
++        GetVulkanDevice()->GetDevice(), gpu_timestamp_pool_,
++        slot * kGpuTimingQueriesPerSample, query_count, query_count * sizeof(u64),
++        ticks.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT);
++    const u64 end = ticks[query_count - 1];
++    const u64 elapsed_ticks = (end - ticks[0]) & gpu_timestamp_mask_;
++    const double us_per_tick = gpu_timestamp_period_ns_ / 1000.0;
++    __android_log_print(
++        ANDROID_LOG_INFO, "HLEIG-GPU-TIME",
++        "submission=%llu frame=%llu closes=%d result=%d start_tick=%llu end_tick=%llu gpu_us=%.3f",
++        static_cast<unsigned long long>(sample.submission),
++        static_cast<unsigned long long>(sample.frame), sample.closes_frame, result,
++        static_cast<unsigned long long>(ticks[0] & gpu_timestamp_mask_),
++        static_cast<unsigned long long>(end & gpu_timestamp_mask_),
++        static_cast<double>(elapsed_ticks) * us_per_tick);
++    if (boundaries.enabled) {
++      std::array<u64, static_cast<size_t>(GpuTimingPhase::kCount)> phase_ticks{};
++      bool ordered = result == VK_SUCCESS;
++      u64 previous_elapsed = 0;
++      for (u32 index = 0; index + 1 < query_count; ++index) {
++        const u64 elapsed = (ticks[index + 1] - ticks[0]) & gpu_timestamp_mask_;
++        if (elapsed < previous_elapsed || elapsed > elapsed_ticks) {
++          ordered = false;
++          break;
++        }
++        phase_ticks[static_cast<size_t>(boundaries.phases[index])] += elapsed - previous_elapsed;
++        previous_elapsed = elapsed;
++      }
++      __android_log_print(
++          ANDROID_LOG_INFO, "HLEIG-GPU-TIME",
++          "phases submission=%llu frame=%llu closes=%d boundaries=%u valid=%d "
++          "guest_draws_us=%.3f resolve_us=%.3f output_us=%.3f ownership_us=%.3f "
++          "board_color_us=%.3f board_depth_us=%.3f board_composite_us=%.3f",
++          static_cast<unsigned long long>(sample.submission),
++          static_cast<unsigned long long>(sample.frame), sample.closes_frame, boundaries.count,
++          ordered && !boundaries.truncated,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kGuestDraws)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kResolve)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kOutput)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kOwnership)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kBoardColor)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kBoardDepth)]) *
++              us_per_tick,
++          static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kBoardComposite)]) *
++              us_per_tick);
++    }
++    sample = {};
++  }
++}
++#endif
++
+ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submission) {
+   // Reported once, retrying a wait that cannot succeed is pointless.
+   if (device_lost_) {
+@@ -4901,6 +5079,10 @@
+                                       submissions_in_flight_fences_awaited_end);
+   submission_completed_ += fences_awaited;
+ 
++#if REX_PLATFORM_ANDROID
++  CollectGpuTimestamps();
++#endif
++
+   while (!submissions_in_flight_semaphores_.empty()) {
+     const auto& semaphore_submission = submissions_in_flight_semaphores_.front();
+     if (semaphore_submission.first > submission_completed_) {
+@@ -5015,6 +5197,14 @@
+ 
+     // The deferred command buffer submits to the real one at the end, after async pipelines finish.
+     deferred_command_buffer_.Reset();
++#if REX_PLATFORM_ANDROID
++    gpu_timing_boundaries_ = {};
++    char timing_mode[PROP_VALUE_MAX] = {};
++    __system_property_get("debug.hleig.gpu_timestamps", timing_mode);
++    gpu_timing_boundaries_.enabled = timing_mode[0] >= '2' && timing_mode[0] <= '4';
++    gpu_timing_boundaries_.include_ownership = timing_mode[0] == '3' || timing_mode[0] == '4';
++    gpu_timing_boundaries_.include_board_passes = timing_mode[0] == '4';
++#endif
+ 
+     dynamic_viewport_update_needed_ = true;
+     dynamic_scissor_update_needed_ = true;
+@@ -5250,7 +5440,19 @@
+     if (dfn.vkBeginCommandBuffer(command_buffer.buffer, &command_buffer_begin_info) != VK_SUCCESS) {
+       REXGPU_FAIL(false, "Failed to begin a Vulkan command buffer");
+     }
++#if REX_PLATFORM_ANDROID
++    const u32 timestamp_slot = BeginGpuTimestampProbe(command_buffer.buffer, GetCurrentSubmission());
++    const DeferredCommandBuffer::TimestampReplay timing = {
++        gpu_write_timestamp_, gpu_timestamp_pool_, timestamp_slot * kGpuTimingQueriesPerSample};
++    deferred_command_buffer_.Execute(command_buffer.buffer,
++                                     timestamp_slot != UINT32_MAX ? &timing : nullptr);
++    if (timestamp_slot != UINT32_MAX) {
++      gpu_write_timestamp_(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                           gpu_timestamp_pool_, timing.first_query + gpu_timing_boundaries_.count + 1);
++    }
++#else
+     deferred_command_buffer_.Execute(command_buffer.buffer);
++#endif
+     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
+       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
+     }
+@@ -5294,6 +5496,12 @@
+       return false;
+     }
+     u64 submission_current = GetCurrentSubmission();
++#if REX_PLATFORM_ANDROID
++    if (timestamp_slot != UINT32_MAX) {
++      gpu_timestamp_samples_[timestamp_slot] = {
++          submission_current, GetCurrentFrame(), is_closing_frame, gpu_timing_boundaries_};
++    }
++#endif
+     current_submission_wait_stage_masks_.clear();
+     for (VkSemaphore semaphore : current_submission_wait_semaphores_) {
+       submissions_in_flight_semaphores_.emplace_back(submission_current, semaphore);
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -24,6 +24,7 @@
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/platform.h>
+ #include <rex/types.h>
+ #include "gpu/xenos/command_processor.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+@@ -462,6 +463,45 @@
+   void DisableHostOcclusionQueries();
+   u64 NormalizeOcclusionSamples(u64 samples) const;
+   void WriteGuestOcclusionResult(u32 sample_count_address, u64 samples);
++#if REX_PLATFORM_ANDROID
++  friend class VulkanRenderTargetCache;
++  enum class GpuTimingPhase {
++    kGuestDraws, kResolve, kOutput, kOwnership, kBoardColor, kBoardDepth, kBoardComposite, kCount
++  };
++  static constexpr u32 kGpuTimingMaxBoundaries = 192;
++  static constexpr u32 kGpuTimingQueriesPerSample = kGpuTimingMaxBoundaries + 2;
++
++  struct GpuTimingBoundaries {
++    std::array<GpuTimingPhase, kGpuTimingMaxBoundaries + 1> phases{};
++    u32 count = 0;
++    bool enabled = false;
++    bool include_ownership = false;
++    bool include_board_passes = false;
++    bool truncated = false;
++  };
++
++  void InitializeGpuTimestampProbe();
++  u32 BeginGpuTimestampProbe(VkCommandBuffer command_buffer, u64 submission);
++  void CollectGpuTimestamps();
++  void SetGpuTimingPhase(GpuTimingPhase phase);
++  bool WantsGpuOwnershipTiming() const { return gpu_timing_boundaries_.include_ownership; }
++
++  struct GpuTimestampSample {
++    u64 submission = 0;
++    u64 frame = 0;
++    bool closes_frame = false;
++    GpuTimingBoundaries boundaries;
++  };
++  static constexpr u32 kGpuTimestampSlots = 32;
++  std::array<GpuTimestampSample, kGpuTimestampSlots> gpu_timestamp_samples_{};
++  GpuTimingBoundaries gpu_timing_boundaries_;
++  VkQueryPool gpu_timestamp_pool_ = VK_NULL_HANDLE;
++  PFN_vkCmdWriteTimestamp gpu_write_timestamp_ = nullptr;
++  PFN_vkGetQueryPoolResults gpu_read_timestamps_ = nullptr;
++  bool gpu_timestamp_probe_initialized_ = false;
++  double gpu_timestamp_period_ns_ = 0.0;
++  u64 gpu_timestamp_mask_ = 0;
++#endif
+   struct ReadbackBuffer {
+     VkBuffer buffers[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+     VkDeviceMemory memories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+@@ -31,7 +31,11 @@
+   command_stream_.Clear();
+ }
+ 
++#if REX_PLATFORM_ANDROID
++void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer, const TimestampReplay* timing) {
++#else
+ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
++#endif
+ #if REXGPU_FINE_GRAINED_DRAW_SCOPES
+   REX_PROFILE_SCOPE("gpu");
+ #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
+@@ -313,6 +317,15 @@
+                                  rex::RoundUpPow2(sizeof(ArgsVkSetViewport), alignof(VkViewport))));
+       } break;
+ 
++#if REX_PLATFORM_ANDROID
++      case Command::kTimestampBoundary:
++        if (timing) {
++          const u32 offset = *reinterpret_cast<const u32*>(stream);
++          timing->write(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timing->pool,
++                        timing->first_query + offset);
++        }
++        break;
++#endif
+       default:
+         REX_UNHANDLED_CASE(header.command);
+         break;
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.h
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+@@ -18,6 +18,7 @@
+ 
+ #include <rex/assert.h>
+ #include <rex/math.h>
++#include <rex/platform.h>
+ #include "gpu/xenos/host/vulkan/api.h"
+ #include "gpu/xenos/host/deferred_stream.h"
+ 
+@@ -31,7 +32,19 @@
+                         size_t initial_size_bytes = size_t{1024} * 1024);
+ 
+   void Reset();
++#if REX_PLATFORM_ANDROID
++  struct TimestampReplay {
++    PFN_vkCmdWriteTimestamp write;
++    VkQueryPool pool;
++    u32 first_query;
++  };
++  void Execute(VkCommandBuffer command_buffer, const TimestampReplay* timing = nullptr);
++  void CmdTimestampBoundary(u32 query_offset) {
++    *static_cast<u32*>(WriteCommand(Command::kTimestampBoundary, sizeof(u32))) = query_offset;
++  }
++#else
+   void Execute(VkCommandBuffer command_buffer);
++#endif
+ 
+   // render_pass_begin->pNext must be null.
+   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
+@@ -383,6 +396,9 @@
+     kVkSetStencilReference,
+     kVkSetStencilWriteMask,
+     kVkSetViewport,
++#if REX_PLATFORM_ANDROID
++    kTimestampBoundary,
++#endif
+   };
+ 
+   using Stream = gpu::DeferredStream<Command>;
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1391,8 +1391,27 @@
+     case Path::kHostRenderTargets: {
+       RenderTarget* const* depth_and_color_render_targets = GetLastUpdateAccumulatedRenderTargets();
+ 
++      const auto* transfers = GetLastUpdateTransfers();
++#if REX_PLATFORM_ANDROID
++      bool time_ownership = false;
++      if (command_processor_.WantsGpuOwnershipTiming()) {
++        for (u32 index = 0; index <= xenos::kMaxColorRenderTargets; ++index) {
++          if (depth_and_color_render_targets[index] && !transfers[index].empty()) {
++            time_ownership = true;
++            command_processor_.SetGpuTimingPhase(
++                VulkanCommandProcessor::GpuTimingPhase::kOwnership);
++            break;
++          }
++        }
++      }
++#endif
+       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+-                                       depth_and_color_render_targets, GetLastUpdateTransfers());
++                                       depth_and_color_render_targets, transfers);
++#if REX_PLATFORM_ANDROID
++      if (time_ownership) {
++        command_processor_.SetGpuTimingPhase(VulkanCommandProcessor::GpuTimingPhase::kGuestDraws);
++      }
++#endif
+ 
+       if (depth_and_color_render_targets[0]) {
+         render_pass_key.depth_and_color_used |= 1 << 0;

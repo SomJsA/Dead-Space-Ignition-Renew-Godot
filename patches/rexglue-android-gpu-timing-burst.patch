@@ -1,0 +1,48 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -5400,10 +5400,23 @@
+                       result, queue_family, bits, gpu_timestamp_period_ns_);
+ }
+ 
++namespace {
++
++// A preceding sampled frame provides the first submission boundary for the
++// following two frames. Keep the detailed records sparse enough for logcat.
++bool IsGpuTimestampBurstFrame(u64 frame) {
++  constexpr u64 kBurstPeriod = 16;
++  constexpr u64 kBurstLength = 3;
++  return frame % kBurstPeriod < kBurstLength;
++}
++
++}  // namespace
++
+ u32 VulkanCommandProcessor::BeginGpuTimestampProbe(VkCommandBuffer command_buffer, u64 submission) {
+   char enabled[PROP_VALUE_MAX] = {};
+   __system_property_get("debug.hleig.gpu_timestamps", enabled);
+-  if (enabled[0] < '1' || enabled[0] > '5') {
++  if (enabled[0] < '1' || enabled[0] > '6' ||
++      (enabled[0] == '6' && !IsGpuTimestampBurstFrame(GetCurrentFrame()))) {
+     return UINT32_MAX;
+   }
+   if (!gpu_timestamp_probe_initialized_) {
+@@ -5687,10 +5700,15 @@
+     gpu_timing_boundaries_ = {};
+     char timing_mode[PROP_VALUE_MAX] = {};
+     __system_property_get("debug.hleig.gpu_timestamps", timing_mode);
+-    gpu_timing_boundaries_.enabled = timing_mode[0] >= '2' && timing_mode[0] <= '5';
+-    gpu_timing_boundaries_.include_ownership = timing_mode[0] >= '3' && timing_mode[0] <= '5';
+-    gpu_timing_boundaries_.include_board_passes = timing_mode[0] == '4' || timing_mode[0] == '5';
+-    gpu_timing_boundaries_.include_dependency_phases = timing_mode[0] == '5';
++    const bool detailed_burst =
++        timing_mode[0] == '6' && IsGpuTimestampBurstFrame(GetCurrentFrame());
++    gpu_timing_boundaries_.enabled =
++        (timing_mode[0] >= '2' && timing_mode[0] <= '5') || detailed_burst;
++    gpu_timing_boundaries_.include_ownership =
++        (timing_mode[0] >= '3' && timing_mode[0] <= '5') || detailed_burst;
++    gpu_timing_boundaries_.include_board_passes =
++        timing_mode[0] == '4' || timing_mode[0] == '5' || detailed_burst;
++    gpu_timing_boundaries_.include_dependency_phases = timing_mode[0] == '5' || detailed_burst;
+ #endif
+ 
+     dynamic_viewport_update_needed_ = true;

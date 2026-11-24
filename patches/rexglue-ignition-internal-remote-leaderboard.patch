@@ -1,0 +1,297 @@
+diff --git a/src/xam/CMakeLists.txt b/src/xam/CMakeLists.txt
+--- a/src/xam/CMakeLists.txt
++++ b/src/xam/CMakeLists.txt
+@@ -3,6 +3,9 @@
+   "Compile the isolated same-process XAM observation boundary"
+   OFF
+ )
++
++set(HLEIG_REMOTE_LEADERBOARD_SOURCE "" CACHE PATH "Internal HTTP leaderboard adapter sources")
++set(HLEIG_REMOTE_LEADERBOARD_INCLUDE "" CACHE PATH "Internal HTTP headers and private configuration")
+ 
+ set(REXXAM_SOURCES
+     xam_state.cpp
+@@ -59,10 +62,28 @@
+ endif()
+ 
+ list(TRANSFORM REXXAM_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
++if(HLEIG_REMOTE_LEADERBOARD_SOURCE)
++  if(NOT HLEIG_XAM_OBSERVE_TEST_ONLY OR NOT HLEIG_REMOTE_LEADERBOARD_INCLUDE OR
++     NOT (ANDROID OR WIN32))
++    message(FATAL_ERROR "The internal remote leaderboard requires the observer build and private configuration")
++  endif()
++  list(APPEND REXXAM_SOURCES "${HLEIG_REMOTE_LEADERBOARD_SOURCE}/remote_leaderboard.cpp")
++endif()
+ 
+ add_library(rexxam-objects OBJECT ${REXXAM_SOURCES})
+ add_library(rexxam SHARED module_entry.cpp $<TARGET_OBJECTS:rexxam-objects>)
+ add_library(rex::xam ALIAS rexxam)
++if(HLEIG_REMOTE_LEADERBOARD_SOURCE)
++  target_compile_definitions(rexxam-objects PRIVATE HLEIG_REMOTE_LEADERBOARD=1)
++  target_include_directories(rexxam-objects PRIVATE "${HLEIG_REMOTE_LEADERBOARD_SOURCE}")
++  target_include_directories(rexxam-objects SYSTEM PRIVATE "${HLEIG_REMOTE_LEADERBOARD_INCLUDE}")
++  if(ANDROID)
++    target_link_libraries(rexxam-objects PRIVATE SDL3::SDL3)
++    target_link_libraries(rexxam PRIVATE SDL3::SDL3)
++  else()
++    target_link_libraries(rexxam PRIVATE winhttp)
++  endif()
++endif()
+ if(HLEIG_XAM_OBSERVE_TEST_ONLY)
+   target_compile_definitions(
+     rexxam-objects
+diff --git a/src/xam/xam_msg.cpp b/src/xam/xam_msg.cpp
+--- a/src/xam/xam_msg.cpp
++++ b/src/xam/xam_msg.cpp
+@@ -30,8 +30,11 @@
+ #include "xam/xam_observe.h"
+ #endif
+ 
+-#if defined(__ANDROID__) && defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY) && (defined(__ANDROID__) || defined(HLEIG_REMOTE_LEADERBOARD))
++#define HLEIG_XAM_IGNITION_PREFLIGHT 1
++#if defined(__ANDROID__)
+ #include <android/log.h>
++#endif
+ #include <rex/kernel/guest_allocator.h>
+ #include <rex/utility.h>
+ #include <utility>
+@@ -43,7 +46,7 @@
+ 
+ using namespace rex::kernel;
+ 
+-#if defined(__ANDROID__) && defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#if defined(HLEIG_XAM_IGNITION_PREFLIGHT)
+ namespace {
+ 
+ thread_local const PPCContext* ignition_preflight_context = nullptr;
+@@ -66,16 +69,21 @@
+                                   kernel::X_ERROR_IO_PENDING, stage, ReadNativeLeaderboardBytes)
+       : std::nullopt;
+   if (!request) {
++#if defined(__ANDROID__)
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-LB-PROVIDER",
+                         "event=native_stats_preflight status=rejected stage=%s "
+                         "envelope=%08x envelope_size=%u overlap=%08x",
+                         stage, envelope, envelope_size, overlap);
++#else
++    REXXAM_WARN("native_stats_preflight rejected stage={}", stage);
++#endif
+     return false;
+   }
+ 
+   // Validation ties the task to the current caller's XamAlloc result. The local
+   // operation has no asynchronous task consumer and transfers no response bytes.
+   CurrentTitle().workspace.Free(request->task);
++#if defined(__ANDROID__)
+   __android_log_print(ANDROID_LOG_INFO, "HLEIG-LB-PROVIDER",
+                       "event=native_stats_preflight status=authorized app=%08x message=%08x "
+                       "result=00000000 envelope=%08x envelope_size=%u overlap=%08x task=%08x "
+@@ -84,6 +92,10 @@
+                       request->wire_address, request->wire_size, request->wire_title,
+                       request->count, request->view,
+                       static_cast<unsigned long long>(request->xuid));
++#else
++  REXXAM_INFO("native_stats_preflight authorized view={} xuid={:016X}",
++              request->view, request->xuid);
++#endif
+   return true;
+ }
+ 
+@@ -121,7 +133,7 @@
+       app, message, overlapped_ptr, buffer_ptr, buffer_length);
+ #endif
+   auto result =
+-#if defined(__ANDROID__) && defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#if defined(HLEIG_XAM_IGNITION_PREFLIGHT)
+       standard_entry &&
+               TryAcceptIgnitionStatsPreflight(app, message, overlapped_ptr, buffer_ptr, buffer_length)
+           ? kernel::X_E_SUCCESS
+@@ -167,7 +179,7 @@
+                               buffer_length, nullptr, true);
+ }
+ 
+-#if defined(__ANDROID__) && defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#if defined(HLEIG_XAM_IGNITION_PREFLIGHT)
+ namespace {
+ 
+ REX_FUNC(XMsgStartIORequest_body) {
+@@ -232,7 +244,7 @@
+ REX_XAM_BODY(__imp__XMsgInProcessCall, rex::xam::XMsgInProcessCall_entry)
+ REX_XAM_BODY(__imp__XMsgSystemProcessCall, rex::xam::XMsgSystemProcessCall_entry)
+ REX_XAM_BODY(__imp__XMsgStartIORequestEx, rex::xam::XMsgStartIORequestEx_entry)
+-#if !defined(__ANDROID__) || !defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#if !defined(HLEIG_XAM_IGNITION_PREFLIGHT)
+ REX_XAM_BODY(__imp__XMsgStartIORequest, rex::xam::XMsgStartIORequest_entry)
+ #endif
+ REX_XAM_BODY(__imp__XMsgCancelIORequest, rex::xam::XMsgCancelIORequest_entry)
+diff --git a/src/xam/xam_observe.cpp b/src/xam/xam_observe.cpp
+--- a/src/xam/xam_observe.cpp
++++ b/src/xam/xam_observe.cpp
+@@ -143,6 +143,12 @@
+ }
+ 
+ bool ProfileOnlinePolicyEnabled() noexcept {
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  auto* state = FindCurrentXAM();
++  if (state && state->GetTitleID() == kIgnitionTitleId) {
++    return true;
++  }
++#endif
+   try {
+     return ProfileOnlineRequested() && ObserverInstance().enabled();
+   } catch (...) {
+@@ -269,6 +275,12 @@
+ }
+ 
+ bool NativeLeaderboardWritesEnabled() noexcept {
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  auto* current = FindCurrentXAM();
++  if (current && current->GetTitleID() == kIgnitionTitleId) {
++    return true;
++  }
++#endif
+   try {
+     static const bool requested = [] {
+       const auto value = GetRuntimeSetting(
+@@ -325,6 +337,12 @@
+       subject_xuid != kSyntheticLocalXuid || !ProfileOnlinePolicyEnabled()) {
+     return native_state;
+   }
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  auto* current = FindCurrentXAM();
++  if (current && current->GetTitleID() == kIgnitionTitleId) {
++    return 2;
++  }
++#endif
+   try {
+     auto& observer = ObserverInstance();
+     hleig_private_observe::GateHit gate;
+@@ -353,6 +371,12 @@
+       subject_xuid != kSyntheticLocalXuid || !ProfileOnlinePolicyEnabled()) {
+     return native_value;
+   }
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  auto* current = FindCurrentXAM();
++  if (current && current->GetTitleID() == kIgnitionTitleId) {
++    return 1;
++  }
++#endif
+   try {
+     auto& observer = ObserverInstance();
+     hleig_private_observe::GateHit gate;
+diff --git a/src/xam/leaderboard_stats_core.h b/src/xam/leaderboard_stats_core.h
+--- a/src/xam/leaderboard_stats_core.h
++++ b/src/xam/leaderboard_stats_core.h
+@@ -101,6 +101,7 @@
+     std::u16string gamertag;
+   };
+ 
++ public:
+   struct SnapshotRow {
+     std::uint64_t xuid = 0;
+     std::uint32_t view_id = 0;
+@@ -118,6 +119,11 @@
+     std::vector<SnapshotRow> rows;
+   };
+ 
++  [[nodiscard]] static bool EncodeSnapshots(std::uint32_t guest_buffer_address,
++      std::uint8_t* buffer, std::uint32_t buffer_size, std::span<const SnapshotView> snapshots,
++      std::uint32_t* required_size);
++
++ private:
+   [[nodiscard]] bool IsBetter(const Entry& candidate) const;
+   [[nodiscard]] bool HasRatedRows(std::uint32_t view_id) const;
+   [[nodiscard]] std::vector<SnapshotView> BuildSnapshots(
+diff --git a/src/xam/leaderboard_stats_core.cpp b/src/xam/leaderboard_stats_core.cpp
+--- a/src/xam/leaderboard_stats_core.cpp
++++ b/src/xam/leaderboard_stats_core.cpp
+@@ -510,6 +510,12 @@
+   const std::vector<SnapshotView> snapshots =
+       BuildSnapshots(specs, requested_xuids, by_rank, pivot, safe_rows,
+                      derive_missing_columns);
++  return EncodeSnapshots(guest_buffer_address, buffer, buffer_size, snapshots, required_size);
++}
++
++bool LeaderboardStatsCore::EncodeSnapshots(u32 guest_buffer_address, u8* buffer, u32 buffer_size,
++                                           std::span<const SnapshotView> snapshots,
++                                           u32* required_size) {
+   const u32 required = SnapshotSize(snapshots);
+   if (required_size) {
+     *required_size = required;
+diff --git a/src/xam/leaderboard_store.cpp b/src/xam/leaderboard_store.cpp
+--- a/src/xam/leaderboard_store.cpp
++++ b/src/xam/leaderboard_store.cpp
+@@ -12,6 +12,10 @@
+ #include <rex/logging/log_category.h>
+ #include <rex/platform/file.h>
+ 
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++#include "remote_leaderboard.h"
++#endif
++
+ #if defined(_WIN32)
+ #include <io.h>
+ #include <share.h>
+@@ -151,6 +155,11 @@
+     return false;
+   }
+   std::lock_guard lock(mutex_);
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  if (title_id_ == kDeadSpaceIgnitionTitleId && RemoteLeaderboardEnabled()) {
++    return WriteRemoteLeaderboard(xuid, views);
++  }
++#endif
+   if (EnsureLoadedLocked(xuid, true) == LoadStatus::kUnreadable) {
+     return false;
+   }
+@@ -175,6 +184,11 @@
+ 
+ std::optional<std::size_t> LeaderboardStore::Flush(u64 xuid) {
+   std::lock_guard lock(mutex_);
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  if (title_id_ == kDeadSpaceIgnitionTitleId && RemoteLeaderboardEnabled()) {
++    return FlushRemoteLeaderboard(xuid) ? std::optional<std::size_t>{0} : std::nullopt;
++  }
++#endif
+   const auto found = loaded_xuids_.find(xuid);
+   if (found == loaded_xuids_.end() || found->second != LoadStatus::kCommitted) {
+     return std::nullopt;
+@@ -200,6 +214,37 @@
+                                      u32 max_rows, u32* required_size, bool apply_title_capacity,
+                                      bool derive_missing_columns) {
+   std::lock_guard lock(mutex_);
++#if defined(HLEIG_REMOTE_LEADERBOARD)
++  if (title_id_ == kDeadSpaceIgnitionTitleId && RemoteLeaderboardEnabled() && !specs.empty() &&
++      std::all_of(specs.begin(), specs.end(), [](const auto& spec) {
++        return RemoteLeaderboardView(spec.view_id);
++      })) {
++    const u64 header = kLeaderboardResultsHeaderSize + kLeaderboardResultsViewSize * specs.size();
++    u64 row_bytes = 0;
++    for (const auto& spec : specs) {
++      row_bytes += kLeaderboardResultsRowSize +
++                   kLeaderboardResultsColumnSize * spec.column_ids.size();
++    }
++    u32 count = std::min(max_rows, 100u);
++    if (buffer && apply_title_capacity) {
++      count = buffer_size > header ? static_cast<u32>(std::min<u64>(
++          count, (buffer_size - header) / row_bytes)) : 0;
++    }
++    if (!buffer) {
++      if (required_size) {
++        *required_size = static_cast<u32>(header + count * row_bytes);
++      }
++      return false;
++    }
++    if (!count) {
++      return LeaderboardStatsCore::EncodeSnapshots(
++          guest_buffer_address, buffer, buffer_size, {}, required_size);
++    }
++    const auto snapshots = ReadRemoteLeaderboard(specs, requested_xuids, by_rank, pivot, count);
++    return snapshots && LeaderboardStatsCore::EncodeSnapshots(
++        guest_buffer_address, buffer, buffer_size, *snapshots, required_size);
++  }
++#endif
+   const bool by_xuid = !by_rank && pivot != 0;
+   if (by_xuid || (by_rank && requested_xuids.empty())) {
+     // Pivot queries filter after ranking, so they need the full candidate set.

@@ -1,0 +1,263 @@
+--- a/include/rex/gpu/xenos_guest_draw_lease.h
++++ b/include/rex/gpu/xenos_guest_draw_lease.h
+@@ -87,6 +87,39 @@
+ REX_GPU_XENOS_LEASE_API void ObserveXenosGuestDrawLeaseCandidate(
+     const XenosGuestDrawLeaseDrawKey& candidate);
+ 
++#if REX_PLATFORM_ANDROID
++inline constexpr uint32_t kXenosGuestDrawShadowAbiVersion = 1;
++inline constexpr uint32_t kXenosGuestDrawShadowAttributed = 1u << 0;
++inline constexpr uint32_t kXenosGuestDrawShadowCandidate = 1u << 1;
++
++struct XenosGuestDrawShadowSample {
++  XenosGuestDrawLeaseDrawKey key;
++  uint64_t frame;
++  uint32_t buffer;
++  uint32_t root;
++  uint32_t root_words;
++  uint32_t parent_packet;
++  uint32_t pitch_pixels;
++  uint32_t pitch_tiles;
++  uint32_t screen_tl;
++  uint32_t screen_br;
++  uint32_t window_tl;
++  uint32_t window_br;
++  uint32_t stencil_front;
++  uint32_t stencil_back;
++  uint32_t host_render_targets;
++};
++
++struct XenosGuestDrawShadowObserver {
++  void (*publish_buffer)(uint32_t parent_packet, uint32_t target, uint32_t words);
++  uint32_t (*observe_draw)(const XenosGuestDrawShadowSample* draw);
++};
++
++// The registered observer is immutable and remains alive until process exit.
++// Observation is advisory. Draws are executed regardless of the result.
++const XenosGuestDrawShadowObserver* GetXenosGuestDrawShadowObserver();
++#endif
++
+ }  // namespace rex::gpu
+ 
+ // Stable C ABI for projects that load the Vulkan driver dynamically instead
+@@ -103,4 +136,10 @@
+ REX_GPU_XENOS_LEASE_API int32_t rexgpu_guest_draw_lease_get_counts(
+     uint64_t* evaluated, uint64_t* matched);
+ 
++#if REX_PLATFORM_ANDROID
++REX_GPU_XENOS_LEASE_API int32_t rexgpu_guest_draw_shadow_register(
++    const rex::gpu::XenosGuestDrawShadowObserver* observer,
++    uint32_t version, uint32_t size);
++#endif
++
+ }  // extern "C"
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -31,6 +31,7 @@
+ 
+ #include <rex/bit.h>
+ #include <rex/gpu/android_present_phase_trace.h>
++#include <rex/gpu/xenos_guest_draw_lease.h>
+ #include <rex/platform/perf.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+@@ -59,9 +60,14 @@
+ #if REX_PLATFORM_ANDROID
+ void TracePrimaryRingPublication(IPhysicalMemory& memory, u64 ring_location,
+                                  u32 previous_write, u32 next_write) {
++  if (previous_write == 0xBAADF00D) {
++    return;
++  }
+   char property[PROP_VALUE_MAX] = {};
+-  if (__system_property_get("debug.hleig.hwc_pm4", property) == 0 ||
+-      property[0] != '1' || previous_write == 0xBAADF00D) {
++  const bool trace = __system_property_get("debug.hleig.hwc_pm4", property) > 0 &&
++                     property[0] == '1';
++  const auto* observer = GetXenosGuestDrawShadowObserver();
++  if (!trace && !observer) {
+     return;
+   }
+   const u32 bytes = static_cast<u32>(ring_location);
+@@ -74,19 +80,21 @@
+   const u32 end = next_write % capacity;
+   const u32 length = (end + capacity - begin) % capacity;
+   static thread_local u32 sequence = 0;
+-  if (!length || length > 4096 || sequence >= 1024) {
++  if (!length || length > 4096 || (!observer && sequence >= 1024)) {
+     return;
+   }
+   const u32* ring = GetPhysicalForRead<u32>(memory, base, bytes);
+   if (!ring) {
+     return;
+   }
+-  const u32 publication = ++sequence;
+-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
+-                      "kind=ring_publish publication=%u ring=%08X capacity=%u begin=%u end=%u",
+-                      publication, base, capacity, begin, end);
+-
+-  if (publication <= 8) {
++  const u32 publication = trace && sequence < 1024 ? ++sequence : 0;
++  if (publication) {
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
++                        "kind=ring_publish publication=%u ring=%08X capacity=%u begin=%u end=%u",
++                        publication, base, capacity, begin, end);
++  }
++
++  if (publication && publication <= 8) {
+     struct StackSample {
+       std::array<uintptr_t, 16> locations{};
+       size_t count = 0;
+@@ -135,12 +143,18 @@
+     const u32 opcode = (header >> 8) & 0x7F;
+     if (type == 3 && payload >= 2 &&
+         (opcode == xenos::PM4_INDIRECT_BUFFER || opcode == xenos::PM4_INDIRECT_BUFFER_PFD)) {
+-      const u32 packet_address = base + (begin + offset) % capacity * sizeof(u32);
+-      __android_log_print(
+-          ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
+-          "kind=ring_ib publication=%u pm4_addr=%08X target=%08X words=%u",
+-          publication, packet_address & kPhysicalAddressMask,
+-          word(offset + 1) & kPhysicalAddressMask, word(offset + 2) & 0xFFFFF);
++      const u32 packet_address =
++          (base + (begin + offset) % capacity * sizeof(u32)) & kPhysicalAddressMask;
++      const u32 target = word(offset + 1) & kPhysicalAddressMask;
++      const u32 words = word(offset + 2) & 0xFFFFF;
++      if (observer) {
++        observer->publish_buffer(packet_address, target, words);
++      }
++      if (publication) {
++        __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-PM4",
++                            "kind=ring_ib publication=%u pm4_addr=%08X target=%08X words=%u",
++                            publication, packet_address, target, words);
++      }
+     }
+     offset += payload + 1;
+   }
+--- a/src/gpu/xenos/guest_draw_lease.cpp
++++ b/src/gpu/xenos/guest_draw_lease.cpp
+@@ -24,6 +24,9 @@
+ std::atomic<bool> g_lease_enabled{false};
+ std::atomic<uint64_t> g_evaluated_count{0};
+ std::atomic<uint64_t> g_match_count{0};
++#if REX_PLATFORM_ANDROID
++std::atomic<const XenosGuestDrawShadowObserver*> g_shadow_observer{nullptr};
++#endif
+ 
+ bool FieldMatches(uint32_t mask, uint32_t field, uint32_t candidate,
+                   uint32_t allowed) {
+@@ -220,7 +223,28 @@
+ 
+ }  // namespace rex::gpu
+ 
++#if REX_PLATFORM_ANDROID
++const rex::gpu::XenosGuestDrawShadowObserver* rex::gpu::GetXenosGuestDrawShadowObserver() {
++  return g_shadow_observer.load(std::memory_order_acquire);
++}
++#endif
++
+ extern "C" {
++
++#if REX_PLATFORM_ANDROID
++int32_t rexgpu_guest_draw_shadow_register(
++    const rex::gpu::XenosGuestDrawShadowObserver* observer,
++    uint32_t version, uint32_t size) {
++  if (version != rex::gpu::kXenosGuestDrawShadowAbiVersion || size != sizeof(*observer) ||
++      !observer || !observer->publish_buffer || !observer->observe_draw) {
++    return 0;
++  }
++  const rex::gpu::XenosGuestDrawShadowObserver* expected = nullptr;
++  return rex::gpu::g_shadow_observer.compare_exchange_strong(
++             expected, observer, std::memory_order_release, std::memory_order_relaxed) ||
++         expected == observer;
++}
++#endif
+ 
+ uint32_t rexgpu_guest_draw_lease_abi_version(void) {
+   return rex::gpu::kXenosGuestDrawLeaseAbiVersion;
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -37,6 +37,7 @@
+ 
+ #include <rex/assert.h>
+ #include <rex/gpu/android_present_phase_trace.h>
++#include <rex/gpu/xenos_guest_draw_lease.h>
+ #include "gpu/xenos/pipeline/shader/spirv_builder.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include "gpu/xenos/pipeline/texture/cache.h"
+@@ -1653,12 +1654,50 @@
+ #if REX_PLATFORM_ANDROID
+   const u64 frame = command_processor_.GetCurrentFrame();
+   const DrawIdentityProbeMode probe_mode = GetDrawIdentityProbeMode(frame);
+-  if (probe_mode == DrawIdentityProbeMode::kOff) {
++  const auto* observer = GetXenosGuestDrawShadowObserver();
++  if (!observer && probe_mode == DrawIdentityProbeMode::kOff) {
+     return;
+   }
+   const u64 vertex_shader_hash = vertex_shader.GetUcodeDataHash();
+   const u64 pixel_shader_hash = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
+   const bool has_pixel_shader = pixel_shader != nullptr;
++  const auto& registers = GetRegisterFile();
++  const auto rb_surface_info = registers.Get<xenos::reg::RB_SURFACE_INFO>();
++  u32 shadow_result = 0;
++  if (observer) {
++    const auto& origin = command_processor_.GetDrawPacketOrigin();
++    XenosGuestDrawShadowSample sample{};
++    sample.key.vertex_shader_hash = vertex_shader_hash;
++    sample.key.pixel_shader_hash = pixel_shader_hash;
++    sample.key.primitive_type = static_cast<u32>(primitive_type);
++    sample.key.index_count = index_count;
++    sample.key.color_mask = normalized_color_mask;
++    sample.key.depth_control = normalized_depth_control.value;
++    sample.key.render_pass_key = last_update_render_pass_key_.key;
++    for (u32 index = 0; index < 5; ++index) {
++      sample.key.render_target_keys[index] = GetLastUpdateRenderTargetKey(index);
++    }
++    sample.frame = frame;
++    sample.buffer = origin.buffer_address;
++    sample.root = origin.root_buffer;
++    sample.root_words = origin.root_words;
++    sample.parent_packet = origin.parent_packet;
++    sample.pitch_pixels = rb_surface_info.surface_pitch;
++    sample.pitch_tiles = last_update_framebuffer_pitch_tiles_at_32bpp_;
++    sample.screen_tl = registers.Get<xenos::reg::PA_SC_SCREEN_SCISSOR_TL>().value;
++    sample.screen_br = registers.Get<xenos::reg::PA_SC_SCREEN_SCISSOR_BR>().value;
++    sample.window_tl = registers.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>().value;
++    sample.window_br = registers.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>().value;
++    sample.stencil_front = registers.Get<xenos::reg::RB_STENCILREFMASK>().value;
++    sample.stencil_back =
++        registers.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF)
++            .value;
++    sample.host_render_targets = GetPath() == Path::kHostRenderTargets;
++    shadow_result = observer->observe_draw(&sample);
++  }
++  if (probe_mode == DrawIdentityProbeMode::kOff) {
++    return;
++  }
+   using DrawIdentityTuple =
+       std::tuple<u64, u64, u32, u32, u32>;
+   static std::mutex seen_identity_mutex;
+@@ -1691,7 +1730,6 @@
+                        static_cast<u32>(key.resource_format));
+   };
+ 
+-  auto rb_surface_info = GetRegisterFile().Get<xenos::reg::RB_SURFACE_INFO>();
+   std::string pixel_shader_identity =
+       has_pixel_shader ? std::format("{:016X}", pixel_shader_hash) : "NULL";
+   std::string message = std::format(
+@@ -1711,7 +1749,6 @@
+       format_render_target(last_update_framebuffer_attachments_[3]),
+       format_render_target(last_update_framebuffer_attachments_[4]));
+   if (probe_mode != DrawIdentityProbeMode::kUnique) {
+-    const auto& registers = GetRegisterFile();
+     message += std::format(
+         " screen_tl={:08X} screen_br={:08X} win_tl={:08X} win_br={:08X} "
+         "stencil_front={:08X} stencil_back={:08X}",
+@@ -1736,6 +1773,9 @@
+                           origin.physical_address, origin.buffer_address, origin.header,
+                           GetRegisterFile().Get<xenos::reg::VGT_DRAW_INITIATOR>().value,
+                           origin.parent_packet, origin.root_buffer, origin.root_words);
++  }
++  if (observer) {
++    message += std::format(" hwc_shadow={}", shadow_result);
+   }
+   DrawIdentityProbeLog(frame, "draw", message);
+ #else

@@ -1,0 +1,53 @@
+diff --git a/src/gpu/xenos/xenos_counters.h b/src/gpu/xenos/xenos_counters.h
+index c0c15e6..c8b0403 100644
+--- a/src/gpu/xenos/xenos_counters.h
++++ b/src/gpu/xenos/xenos_counters.h
+@@ -25,9 +25,10 @@ inline void RegisterXenosCounters() {
+-  constexpr std::array<const char*, 7> kNames = {
++  constexpr std::array<const char*, 8> kNames = {
+       "draw_calls",
+       "command_buffer_stalls",
+       "vertices_processed",
+       "texture_cache_hits",
+       "texture_cache_misses",
+       "pipeline_cache_hits",
+       "pipeline_cache_misses",
++      "present_cpu_us",
+   };
+diff --git a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+index eb5fa8d..f0e185c 100644
+--- a/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
++++ b/src/gpu/xenos/host/d3d12/d3d12_presenter.cpp
+@@ -11,14 +11,16 @@
+ 
+ #include <algorithm>
+ #include <climits>
++#include <chrono>
+ #include <cmath>
+ #include <memory>
+ #include <utility>
+ 
+ #include <rex/assert.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
++#include <rex/platform/perf.h>
+ #include "gpu/xenos/host/d3d12/d3d12_provider.h"
+ #include "gpu/xenos/host/d3d12/d3d12_objects.h"
+ #include <rex/utility.h>
+@@ -533,10 +535,15 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_draw
+   UINT present_flags = 0;
+   if (present_sync.sync_interval == 0) {
+     present_flags =
+         DXGI_PRESENT_RESTART | (present_sync.allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
+   }
++  const auto present_cpu_start = std::chrono::steady_clock::now();
+   HRESULT present_result =
+       paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
++  const auto present_cpu_us = std::chrono::duration_cast<std::chrono::microseconds>(
++                                  std::chrono::steady_clock::now() - present_cpu_start)
++                                  .count();
++  REX_PERF_SET("present_cpu_us", present_cpu_us);
+   // Present may enqueue work internally even when it fails.
+   paint_context_.present_submission_tracker.NextSubmission();
+   switch (present_result) {

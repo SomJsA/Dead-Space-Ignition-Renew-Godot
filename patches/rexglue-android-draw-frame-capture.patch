@@ -1,0 +1,182 @@
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -56,19 +56,54 @@
+ 
+ namespace {
+ 
+-bool DrawIdentityProbeEnabled() {
++enum class DrawIdentityProbeMode { kOff, kUnique, kFrameCapture };
++
++DrawIdentityProbeMode GetDrawIdentityProbeMode(u64 frame) {
+ #if REX_PLATFORM_ANDROID
++  constexpr u64 kCaptureFrames = 2;
++  constexpr u32 kMaxRowsPerFrame = 4096;
+   char enabled[PROP_VALUE_MAX] = {};
+-  return __system_property_get("debug.hleig.draw_identity", enabled) > 0 && enabled[0] == '1';
++  __system_property_get("debug.hleig.draw_identity", enabled);
++  static thread_local u64 arm_frame = 0;
++  static thread_local u64 last_frame = 0;
++  static thread_local u32 rows = 0;
++  if (enabled[0] != '2') {
++    arm_frame = 0;
++    return enabled[0] == '1' ? DrawIdentityProbeMode::kUnique : DrawIdentityProbeMode::kOff;
++  }
++  if (!arm_frame || frame < arm_frame) {
++    arm_frame = frame;
++  }
++  // The property can change partway through a frame. Capture the next complete frames.
++  if (frame <= arm_frame || frame - arm_frame > kCaptureFrames) {
++    return DrawIdentityProbeMode::kOff;
++  }
++  if (frame != last_frame) {
++    last_frame = frame;
++    rows = 0;
++  }
++  if (rows < kMaxRowsPerFrame) {
++    ++rows;
++    return DrawIdentityProbeMode::kFrameCapture;
++  }
++  if (rows == kMaxRowsPerFrame) {
++    ++rows;
++    __android_log_print(ANDROID_LOG_WARN, "HLEIG-DRAWID", "kind=truncated frame=%llu rows=%u",
++                        static_cast<unsigned long long>(frame), kMaxRowsPerFrame);
++  }
++  return DrawIdentityProbeMode::kOff;
+ #else
+-  return false;
++  (void)frame;
++  return DrawIdentityProbeMode::kOff;
+ #endif
+ }
+ 
+-void DrawIdentityProbeLog(const char* kind, const std::string& message) {
++void DrawIdentityProbeLog(u64 frame, const char* kind, const std::string& message) {
+ #if REX_PLATFORM_ANDROID
+-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-DRAWID", "kind=%s %s", kind, message.c_str());
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-DRAWID", "kind=%s %s frame=%llu", kind,
++                      message.c_str(), static_cast<unsigned long long>(frame));
+ #else
++  (void)frame;
+   (void)kind;
+   (void)message;
+ #endif
+@@ -1110,14 +1145,15 @@
+         resolve_info.GetCopyShader(GetDrawResolutionScaleX(), GetDrawResolutionScaleY(),
+                                    copy_shader_constants, copy_group_count_x, copy_group_count_y);
+     REX_ASSERT(copy_group_count_x && copy_group_count_y);
+-    if (DrawIdentityProbeEnabled()) {
++    const u64 frame = command_processor_.GetCurrentFrame();
++    if (GetDrawIdentityProbeMode(frame) != DrawIdentityProbeMode::kOff) {
+       u32 base_tiles;
+       u32 row_length_tiles;
+       u32 rows;
+       u32 pitch_tiles;
+       resolve_info.GetCopyEDRAMTileSpan(base_tiles, row_length_tiles, rows, pitch_tiles);
+       DrawIdentityProbeLog(
+-          "resolve",
++          frame, "resolve",
+           std::format("mode=copy shader={} src=edram dst=guest:{:08X} extent={:08X}/{:08X} "
+                       "tiles={} row={} rows={} pitch={} rects=1",
+                       static_cast<u32>(copy_shader), resolve_info.copy_dest_base,
+@@ -1467,14 +1503,16 @@
+     xenos::PrimitiveType primitive_type, u32 index_count, u32 normalized_color_mask,
+     xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const {
+ #if REX_PLATFORM_ANDROID
+-  if (!DrawIdentityProbeEnabled()) {
++  const u64 frame = command_processor_.GetCurrentFrame();
++  const DrawIdentityProbeMode probe_mode = GetDrawIdentityProbeMode(frame);
++  if (probe_mode == DrawIdentityProbeMode::kOff) {
+     return;
+   }
+   using DrawIdentityTuple =
+       std::tuple<u64, u64, u32, u32, u32>;
+   static std::mutex seen_identity_mutex;
+   static std::set<DrawIdentityTuple> seen_identities;
+-  {
++  if (probe_mode == DrawIdentityProbeMode::kUnique) {
+     std::lock_guard lock(seen_identity_mutex);
+     if (seen_identities.size() >= 512) {
+       return;
+@@ -1521,7 +1559,19 @@
+       format_render_target(last_update_framebuffer_attachments_[2]),
+       format_render_target(last_update_framebuffer_attachments_[3]),
+       format_render_target(last_update_framebuffer_attachments_[4]));
+-  DrawIdentityProbeLog("draw", message);
++  if (probe_mode == DrawIdentityProbeMode::kFrameCapture) {
++    const auto& registers = GetRegisterFile();
++    message += std::format(
++        " screen_tl={:08X} screen_br={:08X} win_tl={:08X} win_br={:08X} "
++        "stencil_front={:08X} stencil_back={:08X}",
++        registers.Get<xenos::reg::PA_SC_SCREEN_SCISSOR_TL>().value,
++        registers.Get<xenos::reg::PA_SC_SCREEN_SCISSOR_BR>().value,
++        registers.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>().value,
++        registers.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>().value,
++        registers.Get<xenos::reg::RB_STENCILREFMASK>().value,
++        registers.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF).value);
++  }
++  DrawIdentityProbeLog(frame, "draw", message);
+ #else
+   (void)vertex_shader_hash;
+   (void)pixel_shader_hash;
+@@ -4323,13 +4373,14 @@
+                        static_cast<u32>(key.msaa_samples), static_cast<u32>(key.is_depth),
+                        static_cast<u32>(key.resource_format));
+   };
+-  if (resolve_clear_needed && DrawIdentityProbeEnabled()) {
++  const u64 frame = command_processor_.GetCurrentFrame();
++  if (resolve_clear_needed && GetDrawIdentityProbeMode(frame) != DrawIdentityProbeMode::kOff) {
+     std::string destinations;
+     for (u32 i = 0; i < render_target_count; ++i) {
+       destinations += std::format(" rt{}={}", i, format_probe_render_target(render_targets[i]));
+     }
+     DrawIdentityProbeLog(
+-        "resolve",
++        frame, "resolve",
+         std::format("mode=clear rects=1 area={},{} {}x{} depth={:08X} color={:016X}{}",
+                     resolve_clear_rectangle->x_pixels, resolve_clear_rectangle->y_pixels,
+                     resolve_clear_rectangle->width_pixels, resolve_clear_rectangle->height_pixels,
+@@ -4760,18 +4811,32 @@
+           it_merged_last = it_merge;
+         }
+         REX_ASSERT(transfer_rectangle_count != 0);
+-        if (DrawIdentityProbeEnabled()) {
+-          DrawIdentityProbeLog(
+-              "transfer",
+-              std::format("mode={} src={} dst={} host={} tiles={}-{} rects={} rp={:08X} "
+-                          "pitch_tiles32={}",
+-                          static_cast<u32>(it->shader_key.mode),
+-                          format_probe_render_target(it->transfer.source),
+-                          format_probe_render_target(dest_rt),
+-                          format_probe_render_target(it_merged_first->transfer.host_depth_source),
+-                          it_merged_first->transfer.start_tiles, it_merged_last->transfer.end_tiles,
+-                          transfer_rectangle_count, transfer_render_pass_key.key,
+-                          static_cast<u32>(dest_rt_key.pitch_tiles_at_32bpp)));
++        const DrawIdentityProbeMode probe_mode = GetDrawIdentityProbeMode(frame);
++        if (probe_mode != DrawIdentityProbeMode::kOff) {
++          std::string message = std::format(
++              "mode={} src={} dst={} host={} tiles={}-{} rects={} rp={:08X} pitch_tiles32={}",
++              static_cast<u32>(it->shader_key.mode), format_probe_render_target(it->transfer.source),
++              format_probe_render_target(dest_rt),
++              format_probe_render_target(it_merged_first->transfer.host_depth_source),
++              it_merged_first->transfer.start_tiles, it_merged_last->transfer.end_tiles,
++              transfer_rectangle_count, transfer_render_pass_key.key,
++              static_cast<u32>(dest_rt_key.pitch_tiles_at_32bpp));
++          if (probe_mode == DrawIdentityProbeMode::kFrameCapture) {
++            message += " spans=";
++            for (auto span = it_merged_first; span <= it_merged_last; ++span) {
++              if (span != it_merged_first) {
++                message += ',';
++              }
++              message += std::format("{}-{}", span->transfer.start_tiles, span->transfer.end_tiles);
++            }
++            if (resolve_clear_rectangle) {
++              message += std::format(
++                  " cutout={},{},{},{}", resolve_clear_rectangle->x_pixels,
++                  resolve_clear_rectangle->y_pixels, resolve_clear_rectangle->width_pixels,
++                  resolve_clear_rectangle->height_pixels);
++            }
++          }
++          DrawIdentityProbeLog(frame, "transfer", message);
+         }
+         it = it_merged_last;
+ 

@@ -1,0 +1,589 @@
+diff --git a/include/rex/gpu/android_vulkan_present_mode_probe.h b/include/rex/gpu/android_vulkan_present_mode_probe.h
+new file mode 100644
+index 0000000..16e7907
+--- /dev/null
++++ b/include/rex/gpu/android_vulkan_present_mode_probe.h
+@@ -0,0 +1,49 @@
++/**
++ ******************************************************************************
++ * ReXGlue
++ ******************************************************************************
++ *
++ * @brief Android Vulkan present-mode override and pressure diagnostics
++ */
++
++#pragma once
++
++#include <cstdint>
++
++namespace rex::gpu::diagnostics {
++
++enum class AndroidVulkanPresentModeOverride : std::uint32_t {
++  kDefault,
++  kFifo,
++  kMailbox,
++  kImmediate,
++  kFifoRelaxed,
++};
++
++struct AndroidVulkanPresentModeProbeConfig {
++  bool enabled = false;
++  AndroidVulkanPresentModeOverride override_mode =
++      AndroidVulkanPresentModeOverride::kDefault;
++};
++
++const AndroidVulkanPresentModeProbeConfig& GetAndroidVulkanPresentModeProbeConfig();
++
++const char* AndroidVulkanPresentModeOverrideName(
++    AndroidVulkanPresentModeOverride override_mode);
++
++void AndroidVulkanPresentModeProbeLog(const char* format, ...);
++
++/** Returns a new swapchain generation number, or 0 when the probe is disabled. */
++std::uint32_t NextAndroidVulkanSwapchainGeneration();
++
++/** Returns the most recent swapchain generation number. */
++std::uint32_t GetAndroidVulkanSwapchainGeneration();
++
++void SetAndroidVulkanSelectedPresentMode(std::uint32_t present_mode);
++
++std::uint32_t GetAndroidVulkanSelectedPresentMode();
++
++/** Records an actual recovery transition caused by VK_SUBOPTIMAL_KHR. */
++void RecordAndroidVulkanSuboptimalRecovery();
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 4c35f03..afdc357 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -72,6 +72,7 @@ if (REXGLUE_GPU_D3D12)
+ endif ()
+ 
+ set(REXGPU_XENOS_HOST_SOURCES host/android_black_frame_content_probe.cpp
++                              host/android_vulkan_present_mode_probe.cpp
+                               host/android_present_phase_trace.cpp
+                               host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp
+                               host/frame_diagnostics.cpp host/immediate_drawer.cpp
+diff --git a/src/gpu/xenos/host/android_vulkan_present_mode_probe.cpp b/src/gpu/xenos/host/android_vulkan_present_mode_probe.cpp
+new file mode 100644
+index 0000000..3429f43
+--- /dev/null
++++ b/src/gpu/xenos/host/android_vulkan_present_mode_probe.cpp
+@@ -0,0 +1,131 @@
++/**
++ ******************************************************************************
++ * ReXGlue
++ ******************************************************************************
++ *
++ * @brief Android Vulkan present-mode override and pressure diagnostics
++ */
++
++#include <atomic>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++
++#include <rex/gpu/android_vulkan_present_mode_probe.h>
++#include <rex/logging/log_category.h>
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
++
++namespace rex::gpu::diagnostics {
++
++namespace {
++
++AndroidVulkanPresentModeProbeConfig BuildConfig() {
++  AndroidVulkanPresentModeProbeConfig config;
++#if REX_PLATFORM_ANDROID
++  char value[PROP_VALUE_MAX] = {};
++  if (__system_property_get("debug.hleig.android_vulkan_present_mode_override", value) <= 0 ||
++      !value[0]) {
++    return config;
++  }
++  config.enabled = true;
++  if (std::strcmp(value, "default") == 0) {
++    config.override_mode = AndroidVulkanPresentModeOverride::kDefault;
++  } else if (std::strcmp(value, "fifo") == 0) {
++    config.override_mode = AndroidVulkanPresentModeOverride::kFifo;
++  } else if (std::strcmp(value, "mailbox") == 0) {
++    config.override_mode = AndroidVulkanPresentModeOverride::kMailbox;
++  } else if (std::strcmp(value, "immediate") == 0) {
++    config.override_mode = AndroidVulkanPresentModeOverride::kImmediate;
++  } else if (std::strcmp(value, "fifo_relaxed") == 0) {
++    config.override_mode = AndroidVulkanPresentModeOverride::kFifoRelaxed;
++  } else {
++    config.enabled = false;
++  }
++#endif
++  return config;
++}
++
++std::uint32_t NextCount(std::atomic<std::uint32_t>& counter) {
++  return counter.fetch_add(1, std::memory_order_relaxed) + 1;
++}
++
++std::atomic<std::uint32_t> g_swapchain_generation{0};
++std::atomic<std::uint32_t> g_selected_present_mode{0};
++
++}  // namespace
++
++const AndroidVulkanPresentModeProbeConfig& GetAndroidVulkanPresentModeProbeConfig() {
++  static const AndroidVulkanPresentModeProbeConfig config = BuildConfig();
++  return config;
++}
++
++const char* AndroidVulkanPresentModeOverrideName(
++    AndroidVulkanPresentModeOverride override_mode) {
++  switch (override_mode) {
++    case AndroidVulkanPresentModeOverride::kDefault:
++      return "default";
++    case AndroidVulkanPresentModeOverride::kFifo:
++      return "fifo";
++    case AndroidVulkanPresentModeOverride::kMailbox:
++      return "mailbox";
++    case AndroidVulkanPresentModeOverride::kImmediate:
++      return "immediate";
++    case AndroidVulkanPresentModeOverride::kFifoRelaxed:
++      return "fifo_relaxed";
++  }
++  return "unknown";
++}
++
++void AndroidVulkanPresentModeProbeLog(const char* format, ...) {
++  if (!GetAndroidVulkanPresentModeProbeConfig().enabled) {
++    return;
++  }
++
++  char message[1024];
++  va_list arguments;
++  va_start(arguments, format);
++  std::vsnprintf(message, sizeof(message), format, arguments);
++  va_end(arguments);
++
++#if REX_PLATFORM_ANDROID
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-PMP", "%s", message);
++#else
++  REXGPU_INFO("{}", message);
++#endif
++}
++
++std::uint32_t NextAndroidVulkanSwapchainGeneration() {
++  if (!GetAndroidVulkanPresentModeProbeConfig().enabled) {
++    return 0;
++  }
++  return NextCount(g_swapchain_generation);
++}
++
++std::uint32_t GetAndroidVulkanSwapchainGeneration() {
++  return g_swapchain_generation.load(std::memory_order_relaxed);
++}
++
++void SetAndroidVulkanSelectedPresentMode(std::uint32_t present_mode) {
++  g_selected_present_mode.store(present_mode, std::memory_order_relaxed);
++}
++
++std::uint32_t GetAndroidVulkanSelectedPresentMode() {
++  return g_selected_present_mode.load(std::memory_order_relaxed);
++}
++
++void RecordAndroidVulkanSuboptimalRecovery() {
++  if (!GetAndroidVulkanPresentModeProbeConfig().enabled) {
++    return;
++  }
++  static std::atomic<std::uint32_t> recovery_count{0};
++  const std::uint32_t count = NextCount(recovery_count);
++  AndroidVulkanPresentModeProbeLog(
++      "stage=recovery reason=present_suboptimal count=%u", count);
++}
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 7e3fc3f..908918e 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -15,6 +15,7 @@
+ #include <utility>
+ 
+ #include <rex/assert.h>
++#include <rex/gpu/android_vulkan_present_mode_probe.h>
+ #include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/ui/window.h>
+@@ -800,6 +801,7 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
+       break;
+     case PaintResult::kPresentedSuboptimal:
+       if (surface_paint_connection_was_optimal_at_successful_paint_) {
++        diagnostics::RecordAndroidVulkanSuboptimalRecovery();
+         surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
+       }
+       break;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index 61660c1..3182508 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include <rex/assert.h>
+ #include <rex/gpu/android_black_frame_content_probe.h>
++#include <rex/gpu/android_vulkan_present_mode_probe.h>
+ #include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+@@ -302,6 +303,63 @@ bool BlackFrameSampleFormatSupported(VkFormat format, u32 width, u32 height) {
+   }
+ }
+ 
++const char* PresentModeName(VkPresentModeKHR present_mode) {
++  switch (present_mode) {
++    case VK_PRESENT_MODE_IMMEDIATE_KHR:
++      return "immediate";
++    case VK_PRESENT_MODE_MAILBOX_KHR:
++      return "mailbox";
++    case VK_PRESENT_MODE_FIFO_KHR:
++      return "fifo";
++    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
++      return "fifo_relaxed";
++    default:
++      return "unknown";
++  }
++}
++
++bool HasPresentMode(const std::vector<VkPresentModeKHR>& present_modes,
++                    VkPresentModeKHR requested_mode) {
++  return std::find(present_modes.cbegin(), present_modes.cend(), requested_mode) !=
++         present_modes.cend();
++}
++
++VkPresentModeKHR OverrideToVkPresentMode(
++    diagnostics::AndroidVulkanPresentModeOverride override_mode) {
++  switch (override_mode) {
++    case diagnostics::AndroidVulkanPresentModeOverride::kFifo:
++      return VK_PRESENT_MODE_FIFO_KHR;
++    case diagnostics::AndroidVulkanPresentModeOverride::kMailbox:
++      return VK_PRESENT_MODE_MAILBOX_KHR;
++    case diagnostics::AndroidVulkanPresentModeOverride::kImmediate:
++      return VK_PRESENT_MODE_IMMEDIATE_KHR;
++    case diagnostics::AndroidVulkanPresentModeOverride::kFifoRelaxed:
++      return VK_PRESENT_MODE_FIFO_RELAXED_KHR;
++    case diagnostics::AndroidVulkanPresentModeOverride::kDefault:
++      return VK_PRESENT_MODE_MAX_ENUM_KHR;
++  }
++  return VK_PRESENT_MODE_MAX_ENUM_KHR;
++}
++
++void BuildPresentModeList(const std::vector<VkPresentModeKHR>& present_modes, char* out,
++                          size_t out_size) {
++  if (!out || !out_size) {
++    return;
++  }
++  out[0] = '\0';
++  size_t used = 0;
++  for (VkPresentModeKHR present_mode : present_modes) {
++    const char* separator = used ? "," : "";
++    const int written = std::snprintf(out + used, out_size - used, "%s%s",
++                                      separator, PresentModeName(present_mode));
++    if (written <= 0 || static_cast<size_t>(written) >= out_size - used) {
++      out[out_size - 1] = '\0';
++      return;
++    }
++    used += static_cast<size_t>(written);
++  }
++}
++
+ }  // namespace
+ 
+ namespace shaders {
+@@ -765,6 +823,13 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+     paint_context_.DestroySwapchainAndVulkanSurface();
+     return SurfacePaintConnectResult::kFailure;
+   }
++  if (diagnostics::GetAndroidVulkanPresentModeProbeConfig().enabled) {
++    diagnostics::AndroidVulkanPresentModeProbeLog(
++        "stage=swapchain_images generation=%u actual_images=%u extent=%ux%u",
++        diagnostics::GetAndroidVulkanSwapchainGeneration(),
++        static_cast<u32>(paint_context_.swapchain_images.size()),
++        paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height);
++  }
+ 
+   REX_ASSERT(paint_context_.swapchain_framebuffers.empty());
+   paint_context_.swapchain_framebuffers.reserve(paint_context_.swapchain_images.size());
+@@ -1135,25 +1200,82 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
+   const auto has_present_mode = [&present_modes](VkPresentModeKHR mode) {
+     return std::find(present_modes.cbegin(), present_modes.cend(), mode) != present_modes.cend();
+   };
+-  switch (ChooseVulkanPresentMode(
+-      vsync,
+-      {settings.allow_present_mode_immediate.Get() &&
+-           has_present_mode(VK_PRESENT_MODE_IMMEDIATE_KHR),
+-       settings.allow_present_mode_mailbox.Get() && has_present_mode(VK_PRESENT_MODE_MAILBOX_KHR),
+-       settings.allow_present_mode_fifo_relaxed.Get() &&
+-           has_present_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)})) {
+-    case VulkanPresentMode::kImmediate:
+-      swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+-      break;
+-    case VulkanPresentMode::kMailbox:
+-      swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+-      break;
+-    case VulkanPresentMode::kFifoRelaxed:
+-      swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+-      break;
+-    case VulkanPresentMode::kFifo:
++  const diagnostics::AndroidVulkanPresentModeProbeConfig& present_mode_probe =
++      diagnostics::GetAndroidVulkanPresentModeProbeConfig();
++  const bool override_present_mode =
++      present_mode_probe.enabled &&
++      present_mode_probe.override_mode !=
++          diagnostics::AndroidVulkanPresentModeOverride::kDefault;
++  const VkPresentModeKHR requested_override_mode =
++      OverrideToVkPresentMode(present_mode_probe.override_mode);
++  bool present_mode_fallback = false;
++  const char* present_mode_fallback_reason = "none";
++  if (override_present_mode) {
++    if (requested_override_mode == VK_PRESENT_MODE_FIFO_KHR ||
++        HasPresentMode(present_modes, requested_override_mode)) {
++      swapchain_create_info.presentMode = requested_override_mode;
++    } else {
+       swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+-      break;
++      present_mode_fallback = true;
++      present_mode_fallback_reason =
++          present_modes_get_result == VK_SUCCESS ? "unsupported" : "query_failed";
++    }
++  } else {
++    switch (ChooseVulkanPresentMode(
++        vsync,
++        {settings.allow_present_mode_immediate.Get() &&
++             has_present_mode(VK_PRESENT_MODE_IMMEDIATE_KHR),
++         settings.allow_present_mode_mailbox.Get() &&
++             has_present_mode(VK_PRESENT_MODE_MAILBOX_KHR),
++         settings.allow_present_mode_fifo_relaxed.Get() &&
++             has_present_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)})) {
++      case VulkanPresentMode::kImmediate:
++        swapchain_create_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
++        break;
++      case VulkanPresentMode::kMailbox:
++        swapchain_create_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
++        break;
++      case VulkanPresentMode::kFifoRelaxed:
++        swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
++        break;
++      case VulkanPresentMode::kFifo:
++        swapchain_create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
++        break;
++    }
++  }
++  const u32 present_mode_probe_generation =
++      diagnostics::NextAndroidVulkanSwapchainGeneration();
++  if (present_mode_probe.enabled) {
++    diagnostics::SetAndroidVulkanSelectedPresentMode(
++        static_cast<u32>(swapchain_create_info.presentMode));
++    char supported_present_modes[256];
++    BuildPresentModeList(present_modes, supported_present_modes,
++                         sizeof(supported_present_modes));
++    diagnostics::AndroidVulkanPresentModeProbeLog(
++        "stage=swapchain_create generation=%u rebuild=%d old_swapchain=%p "
++        "requested_property=%s override=%d requested_vk=%s selected_vk=%s fallback=%d "
++        "fallback_reason=%s query_result=%d supported_count=%u supported=%s "
++        "min_images=%u surface_min=%u surface_max=%u "
++        "format=%u color_space=%u composite_alpha=%u transform=%u extent=%ux%u",
++        present_mode_probe_generation, old_swapchain != VK_NULL_HANDLE ? 1 : 0,
++        static_cast<void*>(old_swapchain),
++        diagnostics::AndroidVulkanPresentModeOverrideName(
++            present_mode_probe.override_mode),
++        override_present_mode ? 1 : 0,
++        override_present_mode ? PresentModeName(requested_override_mode) : "none",
++        PresentModeName(swapchain_create_info.presentMode),
++        present_mode_fallback ? 1 : 0, present_mode_fallback_reason,
++        static_cast<int>(present_modes_get_result),
++        static_cast<u32>(present_modes.size()),
++        supported_present_modes[0] ? supported_present_modes : "none",
++        swapchain_create_info.minImageCount, surface_capabilities.minImageCount,
++        surface_capabilities.maxImageCount,
++        static_cast<unsigned>(swapchain_create_info.imageFormat),
++        static_cast<unsigned>(swapchain_create_info.imageColorSpace),
++        static_cast<unsigned>(swapchain_create_info.compositeAlpha),
++        static_cast<unsigned>(swapchain_create_info.preTransform),
++        swapchain_create_info.imageExtent.width,
++        swapchain_create_info.imageExtent.height);
+   }
+   swapchain_create_info.clipped = VK_TRUE;
+   swapchain_create_info.oldSwapchain = old_swapchain;
+@@ -1350,20 +1472,30 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+       dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
+                                 VK_NULL_HANDLE, &swapchain_image_index);
+   const auto acquire_end = std::chrono::steady_clock::now();
++  const auto acquire_us = std::chrono::duration_cast<std::chrono::microseconds>(
++                              acquire_end - acquire_start)
++                              .count();
+   diagnostics::AndroidBlackFrameContentProbeLog(
+       "stage=acquire paint=%u result=%d image=%u extent=%ux%u",
+       android_paint_index, static_cast<int>(acquire_result), swapchain_image_index,
+       paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height);
++  if (diagnostics::GetAndroidVulkanPresentModeProbeConfig().enabled &&
++      (android_paint_index < 64 || (android_paint_index % 60) == 0 ||
++       acquire_result != VK_SUCCESS || acquire_us > 50000)) {
++    diagnostics::AndroidVulkanPresentModeProbeLog(
++        "stage=acquire paint=%u generation=%u present_mode=%s result=%d image=%u us=%lld",
++        android_paint_index, diagnostics::GetAndroidVulkanSwapchainGeneration(),
++        PresentModeName(static_cast<VkPresentModeKHR>(
++            diagnostics::GetAndroidVulkanSelectedPresentMode())),
++        static_cast<int>(acquire_result), swapchain_image_index,
++        static_cast<long long>(acquire_us));
++  }
+ #if REX_PLATFORM_ANDROID
+   if (android_paint_index < 12) {
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK",
+                          "acquire #%u result=%d image=%u us=%lld",
+                          android_paint_index, static_cast<int>(acquire_result),
+-                         swapchain_image_index,
+-                         static_cast<long long>(
+-                             std::chrono::duration_cast<std::chrono::microseconds>(
+-                                 acquire_end - acquire_start)
+-                                 .count()));
++                         swapchain_image_index, static_cast<long long>(acquire_us));
+   }
+ #endif
+   switch (acquire_result) {
+@@ -2005,6 +2137,21 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+     }
+   }
+ 
++  if (diagnostics::GetAndroidVulkanPresentModeProbeConfig().enabled &&
++      (android_paint_index < 64 || (android_paint_index % 60) == 0)) {
++    const u64 completed_submission =
++        paint_context_.submission_tracker.UpdateAndGetCompletedSubmission();
++    diagnostics::AndroidVulkanPresentModeProbeLog(
++        "stage=present_wait paint=%u generation=%u present_mode=%s "
++        "paint_submission=%llu completed_submission=%llu approx_signaled=%d",
++        android_paint_index, diagnostics::GetAndroidVulkanSwapchainGeneration(),
++        PresentModeName(static_cast<VkPresentModeKHR>(
++            diagnostics::GetAndroidVulkanSelectedPresentMode())),
++        static_cast<unsigned long long>(current_paint_submission_index),
++        static_cast<unsigned long long>(completed_submission),
++        completed_submission >= current_paint_submission_index ? 1 : 0);
++  }
++
+   VkPresentInfoKHR present_info;
+   present_info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+   present_info.pNext = nullptr;
+@@ -2026,6 +2173,18 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   const auto present_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               present_end - present_start)
+                               .count();
++  if (diagnostics::GetAndroidVulkanPresentModeProbeConfig().enabled &&
++      (android_paint_index < 64 || (android_paint_index % 60) == 0 ||
++       (present_result != VK_SUCCESS && present_result != VK_SUBOPTIMAL_KHR) ||
++       present_us > 50000)) {
++    diagnostics::AndroidVulkanPresentModeProbeLog(
++        "stage=present paint=%u generation=%u present_mode=%s result=%d image=%u us=%lld",
++        android_paint_index, diagnostics::GetAndroidVulkanSwapchainGeneration(),
++        PresentModeName(static_cast<VkPresentModeKHR>(
++            diagnostics::GetAndroidVulkanSelectedPresentMode())),
++        static_cast<int>(present_result), swapchain_image_index,
++        static_cast<long long>(present_us));
++  }
+   diagnostics::AndroidBlackFrameContentProbeLog(
+       "stage=present paint=%u swap_id=%u mailbox=%u result=%d image=%u us=%lld",
+       android_paint_index, black_frame_swap_id, guest_output_mailbox_index,
+diff --git a/tools/check_android_vulkan_present_mode_probe.ps1 b/tools/check_android_vulkan_present_mode_probe.ps1
+new file mode 100644
+index 0000000..e107f00
+--- /dev/null
++++ b/tools/check_android_vulkan_present_mode_probe.ps1
+@@ -0,0 +1,91 @@
++param(
++  [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
++)
++
++$ErrorActionPreference = "Stop"
++
++function Read-Required([string]$RelativePath) {
++  $Path = Join-Path $Root $RelativePath
++  if (-not (Test-Path -LiteralPath $Path)) {
++    throw "Missing required file: $RelativePath"
++  }
++  return Get-Content -Raw -LiteralPath $Path
++}
++
++function Assert-True([bool]$Condition, [string]$Name) {
++  if (-not $Condition) {
++    throw "FAIL $Name"
++  }
++  Write-Output "PASS $Name"
++}
++
++$Header = Read-Required "include/rex/gpu/android_vulkan_present_mode_probe.h"
++$ProbeSource = Read-Required "src/gpu/xenos/host/android_vulkan_present_mode_probe.cpp"
++$ContentProbeSource = Read-Required "src/gpu/xenos/host/android_black_frame_content_probe.cpp"
++$VulkanPresenter = Read-Required "src/gpu/xenos/host/vulkan/vulkan_presenter.cpp"
++$Presenter = Read-Required "src/gpu/xenos/host/presenter.cpp"
++$XenosCMake = Read-Required "src/gpu/xenos/CMakeLists.txt"
++
++Assert-True ($ProbeSource -match 'debug\.hleig\.android_vulkan_present_mode_override') `
++  "present-mode property is read"
++Assert-True ($ProbeSource -match 'std::strcmp\(value, "default"\) == 0') `
++  "default mode is parsed"
++Assert-True ($ProbeSource -match 'std::strcmp\(value, "fifo"\) == 0') `
++  "fifo mode is parsed"
++Assert-True ($ProbeSource -match 'std::strcmp\(value, "mailbox"\) == 0') `
++  "mailbox mode is parsed"
++Assert-True ($ProbeSource -match 'std::strcmp\(value, "immediate"\) == 0') `
++  "immediate mode is parsed"
++Assert-True ($ProbeSource -match 'std::strcmp\(value, "fifo_relaxed"\) == 0') `
++  "fifo_relaxed mode is parsed"
++Assert-True ($ProbeSource -match 'static const AndroidVulkanPresentModeProbeConfig config') `
++  "present-mode property is cached once"
++Assert-True ($ProbeSource -match '"HLEIG-PMP"') `
++  "present-mode probe has a dedicated log tag"
++
++Assert-True ($XenosCMake -match 'host/android_vulkan_present_mode_probe\.cpp') `
++  "present-mode probe is in common Xenos host sources"
++
++Assert-True ($VulkanPresenter -match 'HasPresentMode\(present_modes, requested_override_mode\)') `
++  "requested mode support is checked"
++Assert-True ($VulkanPresenter -match 'present_mode_fallback_reason') `
++  "unsupported override has an explicit fallback reason"
++Assert-True ($VulkanPresenter -match 'VK_PRESENT_MODE_FIFO_KHR;') `
++  "unsupported override falls back to FIFO"
++Assert-True ($VulkanPresenter -match 'stage=swapchain_create') `
++  "swapchain plan is logged"
++Assert-True ($VulkanPresenter -match 'supported_count=%u supported=%s') `
++  "supported present modes are logged"
++Assert-True ($VulkanPresenter -match 'min_images=%u surface_min=%u surface_max=%u') `
++  "swapchain image count bounds are logged"
++Assert-True ($VulkanPresenter -match 'format=%u color_space=%u composite_alpha=%u transform=%u extent=%ux%u') `
++  "swapchain format and transform state are logged"
++Assert-True ($VulkanPresenter -match 'stage=swapchain_images') `
++  "actual swapchain image count is logged"
++Assert-True ($VulkanPresenter -match 'stage=acquire paint=') `
++  "acquire API result is logged"
++Assert-True ($VulkanPresenter -match 'stage=present_wait paint=') `
++  "present wait approximation is logged"
++Assert-True ($VulkanPresenter -match 'approx_signaled=%d') `
++  "present wait approximation exposes a signal state"
++Assert-True ($VulkanPresenter -match 'stage=present paint=') `
++  "present API result is logged"
++Assert-True ($VulkanPresenter -match 'UpdateAndGetCompletedSubmission\(\)') `
++  "present wait uses the existing nonblocking submission query"
++Assert-True ($Presenter -match 'RecordAndroidVulkanSuboptimalRecovery') `
++  "actual suboptimal recovery transitions are counted"
++Assert-True ($ProbeSource -match 'stage=recovery reason=present_suboptimal count=%u') `
++  "suboptimal recovery has a bounded reason log"
++
++$Combined = $ProbeSource + $ContentProbeSource + $VulkanPresenter + $Presenter
++Assert-True (-not ($Combined -match 'vkDeviceWaitIdle')) `
++  "present-mode probe does not use vkDeviceWaitIdle"
++Assert-True (-not ($Combined -match 'vkQueueWaitIdle')) `
++  "present-mode probe does not use vkQueueWaitIdle"
++
++Assert-True ($Combined -match 'HLEIG-BFC') `
++  "content probe remains separate and intact"
++Assert-True ($Combined -match 'HLEIG-PMP') `
++  "present-mode probe has independent logging"
++
++Write-Output "Android Vulkan present-mode probe static checks passed."

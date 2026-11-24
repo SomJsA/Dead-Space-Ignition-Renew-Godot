@@ -1,0 +1,53 @@
+--- a/src/xam/xam_input.cpp
++++ b/src/xam/xam_input.cpp
+@@ -22,6 +22,8 @@
+ #include <rex/types.h>
+ 
+ #if REX_PLATFORM_ANDROID
++#include <atomic>
++#include <bit>
+ #include <android/log.h>
+ #include <sys/system_properties.h>
+ #endif
+@@ -47,6 +49,10 @@
+ constexpr u16 kActionButtons = rex::hid::kPadA | rex::hid::kPadStart;
+ std::array<u16, rex::hid::IInputSystem::kMaxUsers> last_action_buttons{};
+ 
++#if REX_PLATFORM_ANDROID
++std::array<std::atomic<u32>, 4> dpad_read_counts{};
++#endif
++
+ rex::hid::IInputSystem* GetInput() {
+   return CurrentXAM().GetInput();
+ }
+@@ -59,6 +65,14 @@
+ }
+ 
+ }  // namespace
++
++#if REX_PLATFORM_ANDROID
++extern "C" REX_XAM_API u32 rex_xam_android_dpad_read_count(u32 direction) {
++  return direction < dpad_read_counts.size()
++             ? dpad_read_counts[direction].load(std::memory_order_relaxed)
++             : 0;
++}
++#endif
+ 
+ void XamResetInactivity_entry() {}
+ 
+@@ -147,6 +161,15 @@
+     X_INPUT_STATE* out = input_state;
+     *out = ToXInputState(*result);
+ #if REX_PLATFORM_ANDROID
++    if (actual_user_index == 0) {
++      constexpr u16 kDpadMask = rex::hid::kPadDPadUp | rex::hid::kPadDPadDown |
++                                rex::hid::kPadDPadLeft | rex::hid::kPadDPadRight;
++      unsigned dpad = result->state.buttons & kDpadMask;
++      while (dpad) {
++        dpad_read_counts[std::countr_zero(dpad)].fetch_add(1, std::memory_order_relaxed);
++        dpad &= dpad - 1;
++      }
++    }
+     static const bool trace_axes = [] {
+       char enabled[PROP_VALUE_MAX] = {};
+       return __system_property_get("debug.hleig.input_axes", enabled) > 0 && enabled[0] == '1';

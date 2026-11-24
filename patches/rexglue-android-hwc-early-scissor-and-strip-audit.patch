@@ -1,0 +1,301 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -2193,10 +2193,11 @@
+     const auto stats = std::exchange(board_scissor_cull_stats_, BoardScissorCullStats{});
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-CULL",
+                         "frame=%llu candidates=%u enabled=%u state_fallback=%u memory_fallback=%u "
+-                        "estimated=%u skipped=%u estimate_us=%llu",
++                        "estimated=%u skipped=%u early_skipped=%u estimate_us=%llu",
+                         static_cast<unsigned long long>(GetCurrentFrame()), stats.candidates,
+                         stats.enabled, stats.state_fallback, stats.memory_fallback, stats.estimated,
+-                        stats.skipped, static_cast<unsigned long long>(stats.estimate_us));
++                        stats.skipped, stats.early_skipped,
++                        static_cast<unsigned long long>(stats.estimate_us));
+   }
+ #endif
+   const u32 black_frame_swap_id =
+@@ -3877,6 +3878,37 @@
+     return true;
+   }
+ 
++  const bool host_render_targets_used =
++      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
++  const u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
++  const u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
++  draw_state::HostViewport viewport_info;
++  // maxViewportDimensions alone suffices since viewportBoundsRange[1] is at least twice as large.
++  draw_state::GetHostViewport(
++      GetXenosSettings(), regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
++      device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1], true,
++      normalized_depth_control,
++      host_render_targets_used && render_target_cache_->IsDepthFloat24ConvertedInPixelShader(),
++      host_render_targets_used, pixel_shader && pixel_shader->IsDepthWritten(), viewport_info);
++
++#if REX_PLATFORM_ANDROID
++  char board_cull_mode[PROP_VALUE_MAX]{};
++  if (observed_draw & rex::gpu::kXenosGuestDrawShadowCandidate) {
++    render_target_cache_->ProbeBoardScissorCoverage(*vertex_shader, viewport_info);
++    if (!memexport_writes_possible && !active_occlusion_query_.valid) {
++      ++board_scissor_cull_stats_.candidates;
++      __system_property_get("debug.hleig.hwc_scissor_cull", board_cull_mode);
++    }
++  }
++  // Preserve the ownership update above. A proven empty scissor needs no guest pipeline,
++  // dynamic state, vertex/index upload, descriptor preparation or render-pass entry.
++  if (board_cull_mode[0] == '2' &&
++      TryCullBoardScissorDraw(*vertex_shader, viewport_info, primitive_processing_result)) {
++    ++board_scissor_cull_stats_.early_skipped;
++    return true;
++  }
++#endif
++
+   // The pipeline needs the render target cache render pass and translates the shaders.
+   VkPipeline pipeline;
+   void* pipeline_handle = nullptr;
+@@ -3930,26 +3962,6 @@
+     }
+     current_guest_graphics_pipeline_layout_ = pipeline_layout;
+   }
+-
+-  bool host_render_targets_used =
+-      render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
+-  u32 draw_resolution_scale_x = texture_cache_->GetDrawResolutionScaleX();
+-  u32 draw_resolution_scale_y = texture_cache_->GetDrawResolutionScaleY();
+-
+-  draw_state::HostViewport viewport_info;
+-  // maxViewportDimensions alone suffices since viewportBoundsRange[1] is at least twice as large.
+-  draw_state::GetHostViewport(
+-      GetXenosSettings(), regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
+-      device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1], true,
+-      normalized_depth_control,
+-      host_render_targets_used && render_target_cache_->IsDepthFloat24ConvertedInPixelShader(),
+-      host_render_targets_used, pixel_shader && pixel_shader->IsDepthWritten(), viewport_info);
+-
+-#if REX_PLATFORM_ANDROID
+-  if (observed_draw & rex::gpu::kXenosGuestDrawShadowCandidate) {
+-    render_target_cache_->ProbeBoardScissorCoverage(*vertex_shader, viewport_info);
+-  }
+-#endif
+ 
+   UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
+ 
+@@ -4106,8 +4118,7 @@
+       render_target_cache_->GetLastUpdateFramebuffer());
+ 
+ #if REX_PLATFORM_ANDROID
+-  if ((observed_draw & rex::gpu::kXenosGuestDrawShadowCandidate) && !memexport_writes_possible &&
+-      !active_occlusion_query_.valid &&
++  if (board_cull_mode[0] == '1' &&
+       TryCullBoardScissorDraw(*vertex_shader, viewport_info, primitive_processing_result)) {
+     return true;
+   }
+@@ -6204,11 +6215,6 @@
+     const Shader& vertex_shader, const draw_state::HostViewport& viewport,
+     const PrimitiveProcessor::ProcessingResult& geometry) {
+   auto& stats = board_scissor_cull_stats_;
+-  ++stats.candidates;
+-  char enabled[PROP_VALUE_MAX] = {};
+-  if (__system_property_get("debug.hleig.hwc_scissor_cull", enabled) == 0 || enabled[0] != '1') {
+-    return false;
+-  }
+   ++stats.enabled;
+   const auto& regs = *register_file_;
+   const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -474,6 +474,7 @@
+     u32 memory_fallback = 0;
+     u32 estimated = 0;
+     u32 skipped = 0;
++    u32 early_skipped = 0;
+     u64 estimate_us = 0;
+   } board_scissor_cull_stats_;
+ 
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -62,8 +62,13 @@
+ namespace {
+ 
+ enum class DrawIdentityProbeMode {
+-  kOff, kUnique, kFrameCapture, kBoardDependencies, kPacketOrigin, kResolveCoverage
++  kOff, kUnique, kFrameCapture, kBoardDependencies, kPacketOrigin, kResolveCoverage, kStripMerge
+ };
++
++bool HasResolveCoverage(DrawIdentityProbeMode mode) {
++  return mode == DrawIdentityProbeMode::kResolveCoverage ||
++         mode == DrawIdentityProbeMode::kStripMerge;
++}
+ 
+ DrawIdentityProbeMode GetDrawIdentityProbeMode(u64 frame) {
+ #if REX_PLATFORM_ANDROID
+@@ -74,7 +79,7 @@
+   static thread_local u64 arm_frame = 0;
+   static thread_local u64 last_frame = 0;
+   static thread_local u32 rows = 0;
+-  if (enabled[0] != '2' && enabled[0] != '3' && enabled[0] != '4' && enabled[0] != '5') {
++  if (enabled[0] < '2' || enabled[0] > '6') {
+     arm_frame = 0;
+     return enabled[0] == '1' ? DrawIdentityProbeMode::kUnique : DrawIdentityProbeMode::kOff;
+   }
+@@ -96,6 +101,9 @@
+     }
+     if (enabled[0] == '5') {
+       return DrawIdentityProbeMode::kResolveCoverage;
++    }
++    if (enabled[0] == '6') {
++      return DrawIdentityProbeMode::kStripMerge;
+     }
+     return enabled[0] == '3' ? DrawIdentityProbeMode::kBoardDependencies
+                              : DrawIdentityProbeMode::kFrameCapture;
+@@ -114,8 +122,8 @@
+ 
+ void DrawIdentityProbeLog(u64 frame, const char* kind, const std::string& message) {
+ #if REX_PLATFORM_ANDROID
+-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-DRAWID", "kind=%s %s frame=%llu", kind,
+-                      message.c_str(), static_cast<unsigned long long>(frame));
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-DRAWID", "kind=%s frame=%llu %s", kind,
++                      static_cast<unsigned long long>(frame), message.c_str());
+ #else
+   (void)frame;
+   (void)kind;
+@@ -154,7 +162,7 @@
+                                  const xenos::RegisterFile& registers,
+                                  const Shader& vertex_shader, const Shader* pixel_shader,
+                                  u32 index_count, u32 used_texture_mask,
+-                                 IPhysicalMemory& memory) {
++                                 IPhysicalMemory& memory, bool log_raw_projection) {
+   using xenos::Register;
+   constexpr u32 kMaxRangeBytes = 8 * 1024 * 1024;
+   constexpr u32 kFrameByteBudget = 128 * 1024 * 1024;
+@@ -219,11 +227,13 @@
+     const auto fetch = registers.GetTextureFetch(index);
+     std::memcpy(texture_words.data() + texture_word_count, &fetch, sizeof(fetch));
+     texture_word_count += 6;
+-    if (!texture_pages.empty()) {
+-      texture_pages += ',';
+-    }
+-    texture_pages += std::format("{}:{:05X}/{:05X}", index, u32(fetch.base_address),
+-                                 u32(fetch.mip_address));
++    if (!log_raw_projection) {
++      if (!texture_pages.empty()) {
++        texture_pages += ',';
++      }
++      texture_pages += std::format("{}:{:05X}/{:05X}", index, u32(fetch.base_address),
++                                   u32(fetch.mip_address));
++    }
+   }
+   const u64 texture_fetch_hash =
+       XXH3_64bits(texture_words.data(), texture_word_count * sizeof(u32));
+@@ -234,12 +244,23 @@
+       registers[Register::PA_CL_VPORT_YOFFSET], registers[Register::PA_CL_VPORT_ZSCALE],
+       registers[Register::PA_CL_VPORT_ZOFFSET]};
+   message += std::format(
+-      " input_complete={} vfetch={:016X} index_addr={:08X} index_dma={:08X} "
+-      "index_cpu={:016X} vs_const={:016X} ps_const={:016X} tfetch={:016X} "
+-      "viewport={:016X} tex_pages={}",
+-      complete ? 1 : 0, vertex_fetch_hash, index_address, dma.value, index_hash,
+-      vertex_constants, pixel_constants, texture_fetch_hash,
+-      XXH3_64bits(transform.data(), sizeof(transform)), texture_pages.empty() ? "-" : texture_pages);
++      " input_complete={} vfetch={:016X} index_cpu={:016X} vs_const={:016X} "
++      "ps_const={:016X} tfetch={:016X}",
++      complete ? 1 : 0, vertex_fetch_hash, index_hash, vertex_constants, pixel_constants,
++      texture_fetch_hash);
++  if (log_raw_projection) {
++    message += " projection=";
++    for (size_t i = 0; i < transform.size(); ++i) {
++      message += std::format("{}{:08X}", i ? "," : "", transform[i]);
++    }
++    message += std::format(",{:08X},{:08X}", registers[Register::PA_CL_CLIP_CNTL],
++                           registers[Register::PA_SU_VTX_CNTL]);
++  } else {
++    message += std::format(
++        " index_addr={:08X} index_dma={:08X} viewport={:016X} tex_pages={}",
++        index_address, dma.value, XXH3_64bits(transform.data(), sizeof(transform)),
++        texture_pages.empty() ? "-" : texture_pages);
++  }
+ }
+ #endif
+ 
+@@ -1330,7 +1351,7 @@
+       u32 pitch_tiles;
+       resolve_info.GetCopyEDRAMTileSpan(base_tiles, row_length_tiles, rows, pitch_tiles);
+       std::string recipe;
+-      if (copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
++      if (HasResolveCoverage(copy_probe_mode)) {
+         const bool depth = resolve_info.IsCopyingDepth();
+         const auto edram = depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+         const auto& coordinates = resolve_info.coordinate_info;
+@@ -1371,7 +1392,7 @@
+                             !board_resolve_check_failed_;
+       }
+ #endif
+-      const bool log_resolve_ownership = copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage;
++      const bool log_resolve_ownership = HasResolveCoverage(copy_probe_mode);
+       auto dump_copy_source = [&]() {
+         u32 base;
+         u32 row_length;
+@@ -1603,7 +1624,7 @@
+     cleared = true;
+   }
+ 
+-  if (copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage && written_length_out) {
++  if (HasResolveCoverage(copy_probe_mode) && written_length_out) {
+     DrawIdentityProbeLog(
+         command_processor_.GetCurrentFrame(), "resolve_write",
+         std::format("extent={:08X}/{:08X} copied={} cleared={}", written_address_out,
+@@ -1905,18 +1926,22 @@
+         registers.Get<xenos::reg::RB_STENCILREFMASK>().value,
+         registers.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF).value);
+   }
+-  if (probe_mode == DrawIdentityProbeMode::kBoardDependencies &&
++  const bool strip_probe = probe_mode == DrawIdentityProbeMode::kStripMerge;
++  const bool board_dependencies =
++      (probe_mode == DrawIdentityProbeMode::kBoardDependencies || strip_probe) &&
+       last_update_render_pass_key_.key == 0x8D &&
+       GetLastUpdateRenderTargetKey(0) == 0x00688300 &&
+-      GetLastUpdateRenderTargetKey(1) == 0x00088000) {
+-    AppendBoardDrawDependencies(message, frame, GetRegisterFile(), vertex_shader, pixel_shader,
+-                                index_count, used_texture_mask, memory);
+-  }
+-  if (probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
+-    texture_cache.AppendDrawTextureRanges(message, used_texture_mask);
+-  }
+-  if (probe_mode == DrawIdentityProbeMode::kPacketOrigin ||
+-      probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
++      GetLastUpdateRenderTargetKey(1) == 0x00088000;
++  if (board_dependencies) {
++    AppendBoardDrawDependencies(message, frame, registers, vertex_shader, pixel_shader,
++                                index_count, used_texture_mask, memory, strip_probe);
++  }
++  if (strip_probe && board_dependencies) {
++    const auto& origin = command_processor_.GetDrawPacketOrigin();
++    message += std::format(" pm4_addr={:08X} pm4_draw={:08X}", origin.physical_address,
++                          registers.Get<xenos::reg::VGT_DRAW_INITIATOR>().value);
++  } else if (probe_mode == DrawIdentityProbeMode::kPacketOrigin ||
++             probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
+     const auto& origin = command_processor_.GetDrawPacketOrigin();
+     message += std::format(" pm4_addr={:08X} pm4_buffer={:08X} pm4_header={:08X} pm4_draw={:08X}"
+                             " pm4_parent={:08X} pm4_root={:08X} pm4_root_words={}",
+@@ -1926,6 +1951,19 @@
+   }
+   if (observer) {
+     message += std::format(" hwc_shadow={}", shadow_result);
++  }
++  if (probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
++    texture_cache.AppendDrawTextureRanges(message, used_texture_mask);
++  } else if (strip_probe && board_dependencies) {
++    std::string texture_ranges;
++    texture_cache.AppendDrawTextureRanges(texture_ranges, used_texture_mask);
++    // Keep the metadata and range list together within the Android log line.
++    constexpr size_t kMaxStripDrawBytes = 960;
++    const bool complete = message.size() + texture_ranges.size() <= kMaxStripDrawBytes;
++    message += complete ? " texture_ranges_complete=1" : " texture_ranges_complete=0";
++    if (complete) {
++      message += texture_ranges;
++    }
+   }
+   DrawIdentityProbeLog(frame, "draw", message);
+   return shadow_result;

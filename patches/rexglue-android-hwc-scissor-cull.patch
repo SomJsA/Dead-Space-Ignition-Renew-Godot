@@ -1,0 +1,257 @@
+--- a/src/gpu/xenos/shared_memory.cpp
++++ b/src/gpu/xenos/shared_memory.cpp
+@@ -450,6 +450,31 @@
+   return RequestRanges(&range, 1);
+ }
+ 
++#if REX_PLATFORM_ANDROID
++bool SharedMemory::IsRangeValidWithCpuData(const ScopeGuard& lock, u32 start, u32 length) const {
++  (void)lock;
++  if (!length || start >= kBufferSize || length > kBufferSize - start ||
++      system_page_flags_valid_.empty()) {
++    return false;
++  }
++  const u32 first_page = start >> page_size_log2_;
++  const u32 last_page = (start + length - 1) >> page_size_log2_;
++  const u32 first_block = first_page >> 6;
++  const u32 last_block = last_page >> 6;
++  for (u32 block = first_block; block <= last_block; ++block) {
++    const u32 begin = block == first_block ? (first_page & 63) : 0;
++    const u32 end = block == last_block ? (last_page & 63) : 63;
++    const u64 mask = (UINT64_MAX << begin) & (UINT64_MAX >> (63 - end));
++    const u64 cpu_pages =
++        system_page_flags_valid_[block] & ~system_page_flags_valid_and_gpu_written_[block];
++    if ((cpu_pages & mask) != mask) {
++      return false;
++    }
++  }
++  return true;
++}
++#endif
++
+ PhysicalRange SharedMemory::OnPhysicalWrite(PhysicalRange range, bool exact_range) {
+   u32 physical_address_start = range.address;
+   u32 length = range.length;
+--- a/src/gpu/xenos/shared_memory.h
++++ b/src/gpu/xenos/shared_memory.h
+@@ -87,6 +87,10 @@
+    */
+   bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count);
+   bool RequestRange(u32 start, u32 length);
++#if REX_PLATFORM_ANDROID
++  // Check that the uploaded range still matches CPU memory under the watch lock.
++  bool IsRangeValidWithCpuData(const ScopeGuard& lock, u32 start, u32 length) const;
++#endif
+ 
+   /**
+    * Marks the range as modified by the CPU and invalidates GPU written pages inside it. Unless
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
+@@ -2169,6 +2170,17 @@
+ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
+                                        u32 frontbuffer_height) {
+   REX_PROFILE_SCOPE("gpu");
++#if REX_PLATFORM_ANDROID
++  if (board_scissor_cull_stats_.candidates) {
++    const auto stats = std::exchange(board_scissor_cull_stats_, BoardScissorCullStats{});
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-CULL",
++                        "frame=%llu candidates=%u enabled=%u state_fallback=%u memory_fallback=%u "
++                        "estimated=%u skipped=%u estimate_us=%llu",
++                        static_cast<unsigned long long>(GetCurrentFrame()), stats.candidates,
++                        stats.enabled, stats.state_fallback, stats.memory_fallback, stats.estimated,
++                        stats.skipped, static_cast<unsigned long long>(stats.estimate_us));
++  }
++#endif
+   const u32 black_frame_swap_id =
+       diagnostics::NextAndroidBlackFrameContentProbeSwapId();
+   vertex_buffers_in_sync_[0] = 0;
+@@ -4048,6 +4060,14 @@
+       render_target_cache_->GetLastUpdateRenderPass(),
+       render_target_cache_->GetLastUpdateFramebuffer());
+ 
++#if REX_PLATFORM_ANDROID
++  if ((observed_draw & rex::gpu::kXenosGuestDrawShadowCandidate) && !memexport_writes_possible &&
++      !active_occlusion_query_.valid &&
++      TryCullBoardScissorDraw(*vertex_shader, viewport_info, primitive_processing_result)) {
++    return true;
++  }
++#endif
++
+   if (primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+       shader_32bit_index_dma) {
+@@ -5728,6 +5748,52 @@
+   swap_fxaa_source_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+ }
+ 
++#if REX_PLATFORM_ANDROID
++bool VulkanCommandProcessor::TryCullBoardScissorDraw(
++    const Shader& vertex_shader, const draw_state::HostViewport& viewport,
++    const PrimitiveProcessor::ProcessingResult& geometry) {
++  auto& stats = board_scissor_cull_stats_;
++  ++stats.candidates;
++  char enabled[PROP_VALUE_MAX] = {};
++  if (__system_property_get("debug.hleig.hwc_scissor_cull", enabled) == 0 || enabled[0] != '1') {
++    return false;
++  }
++  ++stats.enabled;
++  const auto& regs = *register_file_;
++  const auto initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
++  const auto mode = regs.Get<xenos::reg::PA_SU_SC_MODE_CNTL>();
++  const auto constants = regs.Get<xenos::reg::SQ_VS_CONST>();
++  const auto& bindings = vertex_shader.GetVertexBindings();
++  if (geometry.index_buffer_type != PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA ||
++      geometry.host_primitive_type != xenos::PrimitiveType::kTriangleList ||
++      geometry.IsTessellated() || geometry.host_primitive_reset_enabled ||
++      geometry.host_draw_vertex_count != initiator.num_indices ||
++      mode.poly_mode == xenos::PolygonModeEnable::kDualMode ||
++      mode.multi_prim_ib_ena || constants.base || constants.size < 3 || bindings.size() != 1) {
++    ++stats.state_fallback;
++    return false;
++  }
++  const auto binding = regs.GetVertexFetch(bindings.front().fetch_constant);
++  const u32 index_size = initiator.index_size == xenos::IndexFormat::kInt16 ? sizeof(u16)
++                                                                           : sizeof(u32);
++  const auto start = std::chrono::steady_clock::now();
++  const auto watch_lock = shared_memory_->AcquireLock();
++  if (!shared_memory_->IsRangeValidWithCpuData(watch_lock, geometry.guest_index_base,
++                                              geometry.host_draw_vertex_count * index_size) ||
++      !shared_memory_->IsRangeValidWithCpuData(watch_lock, binding.address << 2,
++                                              binding.size << 2)) {
++    ++stats.memory_fallback;
++    return false;
++  }
++  const bool outside = render_target_cache_->IsAffineTriangleOutsideScissor(vertex_shader, viewport);
++  stats.estimate_us += std::chrono::duration_cast<std::chrono::microseconds>(
++      std::chrono::steady_clock::now() - start).count();
++  ++stats.estimated;
++  stats.skipped += outside;
++  return outside;
++}
++#endif
++
+ void VulkanCommandProcessor::UpdateDynamicState(
+     const draw_state::HostViewport& viewport_info, bool primitive_polygonal,
+     xenos::reg::RB_DEPTHCONTROL normalized_depth_control) {
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -465,6 +465,18 @@
+   void WriteGuestOcclusionResult(u32 sample_count_address, u64 samples);
+ #if REX_PLATFORM_ANDROID
+   friend class VulkanRenderTargetCache;
++  bool TryCullBoardScissorDraw(const Shader& vertex_shader, const draw_state::HostViewport& viewport,
++                               const PrimitiveProcessor::ProcessingResult& geometry);
++  struct BoardScissorCullStats {
++    u32 candidates = 0;
++    u32 enabled = 0;
++    u32 state_fallback = 0;
++    u32 memory_fallback = 0;
++    u32 estimated = 0;
++    u32 skipped = 0;
++    u64 estimate_us = 0;
++  } board_scissor_cull_stats_;
++
+   enum class GpuTimingPhase {
+     kGuestDraws, kResolve, kOutput, kOwnership, kBoardColor, kBoardDepth, kBoardComposite, kCount
+   };
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1697,7 +1697,7 @@
+     shadow_result = observer->observe_draw(&sample);
+   }
+   if (probe_mode == DrawIdentityProbeMode::kOff) {
+-    return 0;
++    return shadow_result;
+   }
+   using DrawIdentityTuple =
+       std::tuple<u64, u64, u32, u32, u32>;
+@@ -1779,7 +1779,7 @@
+     message += std::format(" hwc_shadow={}", shadow_result);
+   }
+   DrawIdentityProbeLog(frame, "draw", message);
+-  return probe_mode == DrawIdentityProbeMode::kPacketOrigin ? shadow_result : 0;
++  return shadow_result;
+ #else
+   (void)vertex_shader;
+   (void)pixel_shader;
+@@ -1794,6 +1794,17 @@
+ }
+ 
+ #if REX_PLATFORM_ANDROID
++namespace {
++
++f32 ProjectBoardViewportY(const draw_state::HostViewport& viewport, f32 guest_y) {
++  const f32 ndc_y = guest_y * viewport.ndc_scale[1] + viewport.ndc_offset[1];
++  return f32(viewport.xy_offset[1]) + f32(viewport.xy_extent[1]) * (0.5f * ndc_y + 0.5f);
++}
++
++constexpr f32 kBoardScissorMarginPixels = 2.0f;
++
++}  // namespace
++
+ void VulkanRenderTargetCache::ProbeBoardScissorCoverage(
+     const Shader& vertex_shader, const draw_state::HostViewport& viewport) {
+   char property[PROP_VALUE_MAX] = {};
+@@ -1810,13 +1821,11 @@
+   const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+       std::chrono::steady_clock::now() - started).count();
+   const auto project = [&](f32 guest_y) {
+-    const f32 ndc_y = guest_y * viewport.ndc_scale[1] + viewport.ndc_offset[1];
+-    return f32(viewport.xy_offset[1]) + f32(viewport.xy_extent[1]) * (0.5f * ndc_y + 0.5f);
++    return ProjectBoardViewportY(viewport, guest_y);
+   };
+   const auto classify = [&](f32 minimum, f32 maximum) {
+-    constexpr f32 kMarginPixels = 2.0f;
+-    return maximum + kMarginPixels < f32(top) ? "above" :
+-           minimum - kMarginPixels > f32(bottom) ? "below" : "overlap";
++    return maximum + kBoardScissorMarginPixels < f32(top) ? "above" :
++           minimum - kBoardScissorMarginPixels > f32(bottom) ? "below" : "overlap";
+   };
+   const bool valid_viewport = viewport.xy_extent[0] && viewport.xy_extent[1] && top < bottom;
+   const char* coverage = "unavailable";
+@@ -1857,6 +1866,26 @@
+       static_cast<long long>(us), affine_coverage, affine_failure, affine_us,
+       static_cast<double>(affine_delta),
+       static_cast<unsigned long long>(command_processor_.GetCurrentFrame()));
++}
++
++bool VulkanRenderTargetCache::IsAffineTriangleOutsideScissor(
++    const Shader& vertex_shader, const draw_state::HostViewport& viewport) {
++  draw_state::Scissor scissor;
++  draw_state::GetScissor(GetRegisterFile(), scissor);
++  if (!viewport.xy_extent[0] || !viewport.xy_extent[1] || !scissor.extent[1]) {
++    return false;
++  }
++  const auto span = EstimateTriangleVertexYSpan(vertex_shader, true);
++  if (!span) {
++    return false;
++  }
++  const f32 y0 = ProjectBoardViewportY(viewport, span->minimum);
++  const f32 y1 = ProjectBoardViewportY(viewport, span->maximum);
++  const f32 top = f32(scissor.offset[1] * GetDrawResolutionScaleY());
++  const f32 bottom = f32((scissor.offset[1] + scissor.extent[1]) * GetDrawResolutionScaleY());
++  return std::isfinite(y0) && std::isfinite(y1) &&
++         (std::max(y0, y1) + kBoardScissorMarginPixels < top ||
++          std::min(y0, y1) - kBoardScissorMarginPixels > bottom);
+ }
+ #endif
+ 
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -125,6 +125,8 @@
+ #if REX_PLATFORM_ANDROID
+   void ProbeBoardScissorCoverage(const Shader& vertex_shader,
+                                  const draw_state::HostViewport& viewport);
++  bool IsAffineTriangleOutsideScissor(const Shader& vertex_shader,
++                                     const draw_state::HostViewport& viewport);
+ #endif
+   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
+   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }

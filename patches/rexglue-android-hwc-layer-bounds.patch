@@ -1,0 +1,295 @@
+diff --git a/src/gpu/xenos/draw_extent_estimator.cpp b/src/gpu/xenos/draw_extent_estimator.cpp
+--- a/src/gpu/xenos/draw_extent_estimator.cpp
++++ b/src/gpu/xenos/draw_extent_estimator.cpp
+@@ -247,8 +247,11 @@
+ 
+ std::optional<DrawExtentEstimator::VertexYSpan> DrawExtentEstimator::EstimateTriangleVertexYSpan(
+     const Shader& vertex_shader, bool affine_position, const char** failure_reason,
+-    TriangleScissor* scissor) {
+-  REX_ASSERT(!scissor || affine_position);
++    TriangleScissor* scissor, std::array<f32, 2>* x_bounds) {
++  REX_ASSERT((!scissor && !x_bounds) || affine_position);
++  if (x_bounds) {
++    *x_bounds = {FLT_MAX, -FLT_MAX};
++  }
+   const auto fail = [&](const char* reason) -> std::optional<VertexYSpan> {
+     if (failure_reason) {
+       *failure_reason = reason;
+@@ -301,7 +304,7 @@
+   const u32 stride = affine_position ? GetBoardPositionStride(vertex_shader.GetUcodeDataHash()) : 0;
+   xenos::VertexFetch fetch{};
+   const u32* vertex_words = nullptr;
+-  std::array<f32, 4> transform_y{}, transform_w{};
++  std::array<f32, 4> transform_x{}, transform_y{}, transform_w{};
+   if (affine_position) {
+     if (!stride) {
+       return fail("shader");
+@@ -329,6 +332,12 @@
+     for (u32 i = 0; i < 4 && i <= constants.size && constants.base + i < 512; ++i) {
+       const u32 word = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) +
+                        (constants.base + i) * 4;
++      if (x_bounds) {
++        transform_x[i] = std::bit_cast<f32>(regs[word]);
++        if (!std::isfinite(transform_x[i])) {
++          return fail("vertex_constants");
++        }
++      }
+       transform_y[i] = std::bit_cast<f32>(regs[word + 1]);
+       transform_w[i] = std::bit_cast<f32>(regs[word + 3]);
+       if (!std::isfinite(transform_y[i]) || !std::isfinite(transform_w[i])) {
+@@ -338,7 +347,7 @@
+   }
+ 
+   const auto transform = regs.Get<xenos::reg::PA_CL_VTE_CNTL>();
+-  if (scissor && (transform.vtx_xy_fmt || !transform.vtx_w0_fmt ||
++  if ((scissor || x_bounds) && (transform.vtx_xy_fmt || !transform.vtx_w0_fmt ||
+                   initiator.num_indices % 3 != 0)) {
+     return fail("triangle_projection");
+   }
+@@ -382,6 +391,7 @@
+       continue;
+     }
+     slot = vertex;
++    f32 output_x = 0.0f;
+     std::optional<f32> output_y;
+     std::optional<f32> output_w;
+     if (affine_position) {
+@@ -397,7 +407,13 @@
+       }
+       output_y = BoardPositionComponent(x, y, z, transform_y);
+       output_w = BoardPositionComponent(x, y, z, transform_w);
+-      if (scissor) {
++      if (x_bounds) {
++        output_x = BoardPositionComponent(x, y, z, transform_x);
++        if (!(BoardPositionMagnitude(x, y, z, transform_x) <= 32.0f * *output_w)) {
++          return fail("triangle_roundoff");
++        }
++      }
++      if (scissor || x_bounds) {
+         // Bound cancellation and round-off relative to W before using the two-pixel margin.
+         const f32 magnitude_limit = 32.0f * *output_w;
+         if (!(BoardPositionMagnitude(x, y, z, transform_y) <= magnitude_limit) ||
+@@ -420,6 +436,14 @@
+     const f32 y = transform.vtx_xy_fmt ? *output_y : *output_y / w;
+     if (!std::isfinite(y) || w < 0.01f || w > 65536.0f || std::abs(y) > 16.0f) {
+       return fail("clip_divide");
++    }
++    if (x_bounds) {
++      const f32 x = output_x / w;
++      if (!std::isfinite(x) || std::abs(x) > 16.0f) {
++        return fail("clip_divide");
++      }
++      (*x_bounds)[0] = std::min((*x_bounds)[0], x);
++      (*x_bounds)[1] = std::max((*x_bounds)[1], x);
+     }
+     result.minimum = std::min(result.minimum, y);
+     result.maximum = std::max(result.maximum, y);
+diff --git a/src/gpu/xenos/draw_extent_estimator.h b/src/gpu/xenos/draw_extent_estimator.h
+--- a/src/gpu/xenos/draw_extent_estimator.h
++++ b/src/gpu/xenos/draw_extent_estimator.h
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <cstdint>
+ #include <optional>
+ #include <vector>
+@@ -71,7 +72,8 @@
+   std::optional<VertexYSpan> EstimateTriangleVertexYSpan(const Shader& vertex_shader,
+                                                        bool affine_position = false,
+                                                        const char** failure_reason = nullptr,
+-                                                       TriangleScissor* scissor = nullptr);
++                                                       TriangleScissor* scissor = nullptr,
++                                                       std::array<f32, 2>* x_bounds = nullptr);
+ #endif
+ 
+  private:
+diff --git a/src/gpu/xenos/pipeline/render_target/cache.h b/src/gpu/xenos/pipeline/render_target/cache.h
+--- a/src/gpu/xenos/pipeline/render_target/cache.h
++++ b/src/gpu/xenos/pipeline/render_target/cache.h
+@@ -437,9 +437,10 @@
+   std::optional<DrawExtentEstimator::VertexYSpan> EstimateTriangleVertexYSpan(
+       const Shader& vertex_shader, bool affine_position = false,
+       const char** failure_reason = nullptr,
+-      DrawExtentEstimator::TriangleScissor* scissor = nullptr) {
++      DrawExtentEstimator::TriangleScissor* scissor = nullptr,
++      std::array<f32, 2>* x_bounds = nullptr) {
+     return draw_extent_estimator_.EstimateTriangleVertexYSpan(
+-        vertex_shader, affine_position, failure_reason, scissor);
++        vertex_shader, affine_position, failure_reason, scissor, x_bounds);
+   }
+ #endif
+ 
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3134,6 +3134,9 @@
+                                                   VK_SUBPASS_CONTENTS_INLINE);
+   }
+   in_render_pass_ = true;
++#if REX_PLATFORM_ANDROID
++  board_layer_pass_ += board_layer_bounds_enabled_;
++#endif
+ }
+ 
+ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+@@ -3231,6 +3234,9 @@
+                                                   VK_SUBPASS_CONTENTS_INLINE);
+   }
+   in_render_pass_ = true;
++#if REX_PLATFORM_ANDROID
++  board_layer_pass_ += board_layer_bounds_enabled_;
++#endif
+ }
+ 
+ void VulkanCommandProcessor::EndRenderPass() {
+@@ -4249,6 +4255,26 @@
+   }
+ 
+ #if REX_PLATFORM_ANDROID
++  if (board_layer_bounds_enabled_) {
++    ++board_layer_draw_ordinal_;
++    if (pass == 0x8D && targets[0] == 0x00688300 && targets[1] == 0x00088000 &&
++        guest_draw_lease_key.vertex_shader_hash == UINT64_C(0x0098C512876ECECD) &&
++        guest_draw_lease_key.pixel_shader_hash == UINT64_C(0x9C0E10E9D9B88F8B) &&
++        (index_count == 6768 || index_count == 11712) &&
++        normalized_color_mask == 0xF && normalized_depth_control.value == UINT32_C(0x00708767) &&
++        !memexport_writes_possible && !active_occlusion_query_.valid && !shader_32bit_index_dma) {
++      VkRect2D bounds{};
++      const bool valid = TryCullBoardScissorDraw(*vertex_shader, viewport_info,
++                                                  primitive_processing_result, nullptr, &bounds);
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-BOUNDS",
++          "frame=%llu submission=%llu pass=%u draw=%u packet=%08X indices=%u valid=%d "
++          "x=%d y=%d width=%u height=%u",
++          static_cast<unsigned long long>(GetCurrentFrame()),
++          static_cast<unsigned long long>(GetCurrentSubmission()), board_layer_pass_,
++          board_layer_draw_ordinal_, GetDrawPacketOrigin().physical_address, index_count,
++          valid, bounds.offset.x, bounds.offset.y, bounds.extent.width, bounds.extent.height);
++    }
++  }
+   if (board_color_draw && gpu_timing_boundaries_.include_dependency_phases) {
+     auto& probe = board_render_pass_probe_;
+     probe.instances += !probe.active;
+@@ -5787,6 +5813,11 @@
+ #if REX_PLATFORM_ANDROID
+     gpu_timing_boundaries_ = {};
+     board_render_pass_probe_ = {};
++    char bounds_mode[PROP_VALUE_MAX] = {};
++    __system_property_get("debug.hleig.board_layer_bounds", bounds_mode);
++    board_layer_bounds_enabled_ = bounds_mode[0] == '1';
++    board_layer_pass_ = 0;
++    board_layer_draw_ordinal_ = 0;
+     char timing_mode[PROP_VALUE_MAX] = {};
+     __system_property_get("debug.hleig.gpu_timestamps", timing_mode);
+     const bool detailed_burst =
+@@ -6337,7 +6368,8 @@
+ #if REX_PLATFORM_ANDROID
+ bool VulkanCommandProcessor::TryCullBoardScissorDraw(
+     const Shader& vertex_shader, const draw_state::HostViewport& viewport,
+-    const PrimitiveProcessor::ProcessingResult& geometry, std::vector<u32>* kept_indices) {
++    const PrimitiveProcessor::ProcessingResult& geometry, std::vector<u32>* kept_indices,
++    VkRect2D* bounds) {
+   auto& stats = board_scissor_cull_stats_;
+   ++stats.enabled;
+   const auto& regs = *register_file_;
+@@ -6349,7 +6381,7 @@
+       geometry.host_primitive_type != xenos::PrimitiveType::kTriangleList ||
+       geometry.IsTessellated() || geometry.host_primitive_reset_enabled ||
+       geometry.host_draw_vertex_count != initiator.num_indices ||
+-      (kept_indices && geometry.host_index_format != initiator.index_size) ||
++      ((kept_indices || bounds) && geometry.host_index_format != initiator.index_size) ||
+       mode.poly_mode == xenos::PolygonModeEnable::kDualMode ||
+       mode.multi_prim_ib_ena || constants.base || constants.size < 3 || bindings.size() != 1) {
+     ++stats.state_fallback;
+@@ -6366,6 +6398,9 @@
+                                               binding.size << 2)) {
+     ++stats.memory_fallback;
+     return false;
++  }
++  if (bounds) {
++    return render_target_cache_->EstimateBoardLayerScissor(vertex_shader, viewport, *bounds);
+   }
+   const bool outside = kept_indices
+                            ? render_target_cache_->FilterBoardTriangleIndices(vertex_shader, viewport,
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -467,7 +467,11 @@
+   friend class VulkanRenderTargetCache;
+   bool TryCullBoardScissorDraw(const Shader& vertex_shader, const draw_state::HostViewport& viewport,
+                                const PrimitiveProcessor::ProcessingResult& geometry,
+-                               std::vector<u32>* kept_indices = nullptr);
++                               std::vector<u32>* kept_indices = nullptr,
++                               VkRect2D* bounds = nullptr);
++  bool board_layer_bounds_enabled_ = false;
++  u32 board_layer_pass_ = 0;
++  u32 board_layer_draw_ordinal_ = 0;
+   std::vector<u32> board_kept_indices_;
+   struct BoardScissorCullStats {
+     u32 candidates = 0;
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -2191,6 +2191,49 @@
+       f32(viewport.xy_offset[1]), viewport_height, viewport.ndc_scale[1], viewport.ndc_offset[1],
+       top - kBoardScissorMarginPixels, bottom + kBoardScissorMarginPixels, kept_indices};
+   return EstimateTriangleVertexYSpan(vertex_shader, true, nullptr, &bounds).has_value();
++}
++
++bool VulkanRenderTargetCache::EstimateBoardLayerScissor(const Shader& vertex_shader,
++                                                         const draw_state::HostViewport& viewport,
++                                                         VkRect2D& bounds) {
++  const std::array<u32, 2> scale{GetDrawResolutionScaleX(), GetDrawResolutionScaleY()};
++  if (scale[0] != 1 || scale[1] != 1) {
++    return false;
++  }
++  for (u32 axis = 0; axis < 2; ++axis) {
++    if (!viewport.xy_extent[axis] || viewport.xy_extent[axis] > 2048 ||
++        !(std::abs(viewport.ndc_scale[axis]) * viewport.xy_extent[axis] <= 2048.0f) ||
++        !(std::abs(viewport.ndc_offset[axis]) <= 4.0f)) {
++      return false;
++    }
++  }
++  std::array<f32, 2> x;
++  const auto y = EstimateTriangleVertexYSpan(vertex_shader, true, nullptr, nullptr, &x);
++  if (!y) {
++    return false;
++  }
++  const std::array<std::array<f32, 2>, 2> guest{x, {{y->minimum, y->maximum}}};
++  draw_state::Scissor scissor;
++  draw_state::GetScissor(GetRegisterFile(), scissor);
++  std::array<i32, 2> start{};
++  std::array<u32, 2> extent{};
++  for (u32 axis = 0; axis < 2; ++axis) {
++    const auto project = [&](f32 coordinate) {
++      const f32 ndc = coordinate * viewport.ndc_scale[axis] + viewport.ndc_offset[axis];
++      return f32(viewport.xy_offset[axis]) + f32(viewport.xy_extent[axis]) * (0.5f * ndc + 0.5f);
++    };
++    const f32 p0 = project(guest[axis][0]);
++    const f32 p1 = project(guest[axis][1]);
++    const f32 left = f32(scissor.offset[axis]);
++    const f32 right = left + f32(scissor.extent[axis]);
++    const f32 minimum = std::floor(std::min(p0, p1) - kBoardScissorMarginPixels);
++    const f32 maximum = std::ceil(std::max(p0, p1) + kBoardScissorMarginPixels);
++    start[axis] = static_cast<i32>(std::clamp(minimum, left, right));
++    extent[axis] = static_cast<u32>(std::clamp(maximum, left, right) - f32(start[axis]));
++  }
++  bounds.offset = {start[0], start[1]};
++  bounds.extent = {extent[0], extent[1]};
++  return true;
+ }
+ #endif
+ 
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -131,6 +131,8 @@
+   bool FilterBoardTriangleIndices(const Shader& vertex_shader,
+                                   const draw_state::HostViewport& viewport,
+                                   std::vector<u32>& kept_indices);
++  bool EstimateBoardLayerScissor(const Shader& vertex_shader,
++                                  const draw_state::HostViewport& viewport, VkRect2D& bounds);
+ #endif
+   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
+   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }

@@ -1,0 +1,840 @@
+diff --git a/include/rex/gpu/android_present_phase_trace.h b/include/rex/gpu/android_present_phase_trace.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b827af42708ff6bd618b9c383fb0984b411443c
+--- /dev/null
++++ b/include/rex/gpu/android_present_phase_trace.h
+@@ -0,0 +1,109 @@
++/**
++ ******************************************************************************
++ * ReXGlue
++ ******************************************************************************
++ *
++ * @brief Android present and command-processing phase diagnostics
++ */
++
++#pragma once
++
++#include <chrono>
++#include <cstdint>
++
++#include <rex/platform.h>
++#include <rex/types.h>
++
++namespace rex::gpu::diagnostics {
++
++enum class DrawAblationMode : u32 {
++  kOff,
++  kParse,
++  kEarly,
++  kLate,
++};
++
++enum class AndroidPresentMode : u32 {
++  // Compatibility/default value: use the existing presenter heuristic. This
++  // does not force guest-output-thread presentation.
++  kInline,
++  kUiThread,
++  kGuestThread,
++};
++
++enum class EffectiveAndroidPresentMode : u32 {
++  kUnknown,
++  kNone,
++  kUiThreadOnRequest,
++  kGuestOutputThreadImmediately,
++};
++
++struct AndroidPresentPhaseTraceConfig {
++  bool phase_trace = false;
++  DrawAblationMode draw_ablation = DrawAblationMode::kOff;
++  AndroidPresentMode present_mode = AndroidPresentMode::kInline;
++};
++
++enum class Phase : u32 {
++  kPm4,
++  kDrawParse,
++  kDrawEntry,
++  kDrawEarly,
++  kDrawLate,
++  kRenderTargetUpdate,
++  kTransfer,
++  kResolve,
++  kSubmitWait,
++  kSubmit,
++  kSwapRefresh,
++  kGuestOutputSubmit,
++  kPresentSubmit,
++  kPresentApi,
++  kPresentTotal,
++  kNotify,
++  kCount,
++};
++
++using TraceClock = std::chrono::steady_clock;
++
++/** Returns the process-wide configuration, reading Android properties once. */
++const AndroidPresentPhaseTraceConfig& GetAndroidPresentPhaseTraceConfig();
++
++bool IsAndroidPresentPhaseTraceEnabled();
++
++/** Adds a phase duration and count to the current frame without logging. */
++void RecordDuration(Phase phase, TraceClock::duration duration, u64 count = 1);
++
++/**
++ * Stores the actual presenter paint mode and logs one bounded line when it
++ * changes. This is called from the presenter state machine, not per draw.
++ */
++void RecordPaintModeChange(EffectiveAndroidPresentMode effective_mode);
++
++/** Flushes one bounded line for the current frame and resets its counters. */
++void EndFrame();
++
++/**
++ * Accumulates one phase duration for the current frame.
++ *
++ * Late and early draw decisions can call RecordSplit to account for the time
++ * spent before that decision while the full IssueDraw entry remains tracked.
++ */
++class ScopedPhase {
++ public:
++  explicit ScopedPhase(Phase phase, u64 count = 1);
++  ~ScopedPhase();
++
++  ScopedPhase(const ScopedPhase&) = delete;
++  ScopedPhase& operator=(const ScopedPhase&) = delete;
++
++  void RecordSplit(Phase phase);
++
++ private:
++  Phase phase_;
++  u64 count_;
++  bool enabled_;
++  TraceClock::time_point start_;
++};
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/CMakeLists.txt b/src/gpu/xenos/CMakeLists.txt
+index 23013adeaac720078a1baba5e1f2e71f9c717e36..02dacf20707bad65a95ebe28e3a82de153bb5066 100644
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -71,7 +71,8 @@ if (REXGLUE_GPU_D3D12)
+   )
+ endif ()
+ 
+-set(REXGPU_XENOS_HOST_SOURCES host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp
++set(REXGPU_XENOS_HOST_SOURCES host/android_present_phase_trace.cpp
++                              host/graphics_upload_buffer_pool.cpp host/fixed_point.cpp
+                               host/frame_diagnostics.cpp host/immediate_drawer.cpp
+                               host/presenter.cpp host/renderdoc_api.cpp
+ )
+@@ -175,6 +178,9 @@ rexgpu_xenos_library(
+ )
+ target_compile_definitions(rexgpu-xenos-null PRIVATE REX_GPU_XENOS_STATIC)
+ target_link_libraries(rexgpu-xenos-null PRIVATE rexgpu-xenos-base)
++if (ANDROID)
++  target_link_libraries(rexgpu-xenos-null PRIVATE log)
++endif ()
+ 
+ rexgpu_xenos_library(
+   rexgpu-xenos-vulkan gpu-xenos-vulkan "ReXGlue Xenos GPU emulation on Vulkan"
+diff --git a/src/gpu/xenos/command_processor.cpp b/src/gpu/xenos/command_processor.cpp
+index 1294e176740451af46ebab3010558ff1e9c17ebf..cddf6baa8324c69302160ae083650fa4676ea274 100644
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -20,6 +20,7 @@
+ #include <format>
+ 
+ #include <rex/bit.h>
++#include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/platform/perf.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/chrono.h>
+@@ -583,6 +584,7 @@ void CommandProcessor::ReturnFromWait() {}
+ 
+ u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
+   REX_PROFILE_SCOPE("gpu");
++  diagnostics::ScopedPhase pm4_phase(diagnostics::Phase::kPm4);
+ 
+   u8* primary_buffer =
+       GetPhysicalForWrite(physical_memory_, primary_buffer_ptr_, primary_buffer_size_);
+@@ -1247,6 +1249,13 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+                                               [[maybe_unused]] u32 packet, const char* opcode_name,
+                                               [[maybe_unused]] u32 viz_query_condition,
+                                               u32 count_remaining) {
++  const diagnostics::AndroidPresentPhaseTraceConfig& trace_config =
++      diagnostics::GetAndroidPresentPhaseTraceConfig();
++  const bool trace_parse = trace_config.draw_ablation == diagnostics::DrawAblationMode::kParse &&
++                           diagnostics::IsAndroidPresentPhaseTraceEnabled();
++  const diagnostics::TraceClock::time_point parse_start =
++      trace_parse ? diagnostics::TraceClock::now() : diagnostics::TraceClock::time_point{};
++
+   REX_ASSERT(count_remaining != 0);
+   if (!count_remaining) {
+     REXGPU_FAIL(false, "{} packet is too small to read VGT_DRAW_INITIATOR", opcode_name);
+@@ -1308,6 +1317,16 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
+ 
+   reader->AdvanceRead(count_remaining * sizeof(u32));
+ 
++  // Parse ablation keeps PM4 decoding and register writes, but stops before
++  // entering the Vulkan IssueDraw implementation.
++  if (trace_config.draw_ablation == diagnostics::DrawAblationMode::kParse) {
++    if (trace_parse) {
++      diagnostics::RecordDuration(diagnostics::Phase::kDrawParse,
++                                  diagnostics::TraceClock::now() - parse_start);
++    }
++    return true;
++  }
++
+   if (draw_succeeded) {
+     auto viz_query = register_file_->Get<xenos::reg::PA_SC_VIZ_QUERY>();
+     if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
+diff --git a/src/gpu/xenos/host/android_present_phase_trace.cpp b/src/gpu/xenos/host/android_present_phase_trace.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..28a127b8906b024da6a3f4206e728945d3d5e923
+--- /dev/null
++++ b/src/gpu/xenos/host/android_present_phase_trace.cpp
+@@ -0,0 +1,263 @@
++/**
++ ******************************************************************************
++ * ReXGlue
++ ******************************************************************************
++ *
++ * @brief Android present and command-processing phase diagnostics
++ */
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstring>
++
++#include <rex/gpu/android_present_phase_trace.h>
++#include <rex/logging/log_category.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
++
++namespace rex::gpu::diagnostics {
++
++namespace {
++
++constexpr size_t kPhaseCount = static_cast<size_t>(Phase::kCount);
++
++struct FrameTrace {
++  std::array<std::atomic<u64>, kPhaseCount> durations_us{};
++  std::array<std::atomic<u64>, kPhaseCount> counts{};
++
++  FrameTrace() {
++    for (size_t i = 0; i < kPhaseCount; ++i) {
++      durations_us[i].store(0, std::memory_order_relaxed);
++      counts[i].store(0, std::memory_order_relaxed);
++    }
++  }
++};
++
++FrameTrace g_frame_trace;
++std::atomic<u64> g_frame_index{1};
++std::atomic<EffectiveAndroidPresentMode> g_effective_present_mode{
++    EffectiveAndroidPresentMode::kUnknown};
++
++const char* GetProperty(const char* name) {
++#if REX_PLATFORM_ANDROID
++  static thread_local char value[PROP_VALUE_MAX] = {};
++  std::memset(value, 0, sizeof(value));
++  if (__system_property_get(name, value) <= 0) {
++    return "";
++  }
++  return value;
++#else
++  (void)name;
++  return "";
++#endif
++}
++
++AndroidPresentPhaseTraceConfig BuildConfig() {
++  AndroidPresentPhaseTraceConfig config;
++
++  const char* phase_trace = GetProperty("debug.hleig.phase_trace");
++  config.phase_trace = std::strcmp(phase_trace, "1") == 0;
++
++  const char* draw_ablation = GetProperty("debug.hleig.draw_ablation");
++  if (std::strcmp(draw_ablation, "parse") == 0) {
++    config.draw_ablation = DrawAblationMode::kParse;
++  } else if (std::strcmp(draw_ablation, "early") == 0 || std::strcmp(draw_ablation, "all") == 0) {
++    config.draw_ablation = DrawAblationMode::kEarly;
++  } else if (std::strcmp(draw_ablation, "late") == 0) {
++    config.draw_ablation = DrawAblationMode::kLate;
++  }
++
++  const char* present_mode = GetProperty("debug.hleig.android_present_mode");
++  if (std::strcmp(present_mode, "ui") == 0) {
++    config.present_mode = AndroidPresentMode::kUiThread;
++  } else if (std::strcmp(present_mode, "guest") == 0) {
++    config.present_mode = AndroidPresentMode::kGuestThread;
++  }
++
++  return config;
++}
++
++const char* DrawAblationModeName(DrawAblationMode mode) {
++  switch (mode) {
++    case DrawAblationMode::kOff:
++      return "off";
++    case DrawAblationMode::kParse:
++      return "parse";
++    case DrawAblationMode::kEarly:
++      return "early";
++    case DrawAblationMode::kLate:
++      return "late";
++  }
++  return "unknown";
++}
++
++const char* AndroidPresentModeName(AndroidPresentMode mode) {
++  switch (mode) {
++    case AndroidPresentMode::kInline:
++      return "inline";
++    case AndroidPresentMode::kUiThread:
++      return "ui";
++    case AndroidPresentMode::kGuestThread:
++      return "guest";
++  }
++  return "unknown";
++}
++
++const char* EffectiveAndroidPresentModeName(EffectiveAndroidPresentMode mode) {
++  switch (mode) {
++    case EffectiveAndroidPresentMode::kUnknown:
++      return "unknown";
++    case EffectiveAndroidPresentMode::kNone:
++      return "none";
++    case EffectiveAndroidPresentMode::kUiThreadOnRequest:
++      return "ui";
++    case EffectiveAndroidPresentMode::kGuestOutputThreadImmediately:
++      return "guest";
++  }
++  return "unknown";
++}
++
++u64 DurationToMicroseconds(TraceClock::duration duration) {
++  if (duration <= TraceClock::duration::zero()) {
++    return 0;
++  }
++  return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(duration).count());
++}
++
++u64 ReadAndReset(std::atomic<u64>& value) {
++  return value.exchange(0, std::memory_order_relaxed);
++}
++
++}  // namespace
++
++const AndroidPresentPhaseTraceConfig& GetAndroidPresentPhaseTraceConfig() {
++  static const AndroidPresentPhaseTraceConfig config = BuildConfig();
++  return config;
++}
++
++bool IsAndroidPresentPhaseTraceEnabled() {
++  return GetAndroidPresentPhaseTraceConfig().phase_trace;
++}
++
++void RecordDuration(Phase phase, TraceClock::duration duration, u64 count) {
++  if (!IsAndroidPresentPhaseTraceEnabled() || phase >= Phase::kCount || !count) {
++    return;
++  }
++  const size_t index = static_cast<size_t>(phase);
++  g_frame_trace.durations_us[index].fetch_add(DurationToMicroseconds(duration),
++                                              std::memory_order_relaxed);
++  g_frame_trace.counts[index].fetch_add(count, std::memory_order_relaxed);
++}
++
++ScopedPhase::ScopedPhase(Phase phase, u64 count)
++    : phase_(phase),
++      count_(count),
++      enabled_(IsAndroidPresentPhaseTraceEnabled()),
++      start_(enabled_ ? TraceClock::now() : TraceClock::time_point{}) {}
++
++ScopedPhase::~ScopedPhase() {
++  if (enabled_) {
++    RecordDuration(phase_, TraceClock::now() - start_, count_);
++  }
++}
++
++void ScopedPhase::RecordSplit(Phase phase) {
++  if (enabled_) {
++    RecordDuration(phase, TraceClock::now() - start_);
++  }
++}
++
++void RecordPaintModeChange(EffectiveAndroidPresentMode effective_mode) {
++  const EffectiveAndroidPresentMode previous_mode =
++      g_effective_present_mode.exchange(effective_mode, std::memory_order_relaxed);
++  if (previous_mode == effective_mode || !IsAndroidPresentPhaseTraceEnabled()) {
++    return;
++  }
++
++  const AndroidPresentPhaseTraceConfig& config = GetAndroidPresentPhaseTraceConfig();
++  char line[256];
++  std::snprintf(
++      line, sizeof(line), "event=paint_mode requested_present_mode=%s effective_present_mode=%s",
++      AndroidPresentModeName(config.present_mode), EffectiveAndroidPresentModeName(effective_mode));
++#if REX_PLATFORM_ANDROID
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-PHASE", "%s", line);
++#else
++  REXGPU_INFO("{}", line);
++#endif
++}
++
++void EndFrame() {
++  const AndroidPresentPhaseTraceConfig& config = GetAndroidPresentPhaseTraceConfig();
++  if (!config.phase_trace) {
++    return;
++  }
++
++  std::array<u64, kPhaseCount> durations_us;
++  std::array<u64, kPhaseCount> counts;
++  for (size_t i = 0; i < kPhaseCount; ++i) {
++    durations_us[i] = ReadAndReset(g_frame_trace.durations_us[i]);
++    counts[i] = ReadAndReset(g_frame_trace.counts[i]);
++  }
++
++  const auto get_duration = [&durations_us](Phase phase) {
++    return static_cast<unsigned long long>(durations_us[static_cast<size_t>(phase)]);
++  };
++  const auto get_count = [&counts](Phase phase) {
++    return static_cast<unsigned long long>(counts[static_cast<size_t>(phase)]);
++  };
++
++  const EffectiveAndroidPresentMode effective_present_mode =
++      g_effective_present_mode.load(std::memory_order_relaxed);
++
++  char line[1152];
++  std::snprintf(
++      line, sizeof(line),
++      "event=frame frame=%llu requested_present_mode=%s effective_present_mode=%s "
++      "draw_ablation=%s "
++      "pm4_us=%llu pm4_calls=%llu "
++      "draw_parse_us=%llu draw_parse_skips=%llu "
++      "draw_entry_us=%llu draw_entries=%llu "
++      "draw_early_us=%llu draw_early_skips=%llu "
++      "draw_late_us=%llu draw_late_skips=%llu "
++      "rt_update_us=%llu rt_updates=%llu "
++      "transfer_us=%llu transfer_calls=%llu "
++      "resolve_us=%llu resolve_calls=%llu "
++      "submit_wait_us=%llu submit_wait_calls=%llu "
++      "submit_us=%llu submit_calls=%llu "
++      "swap_refresh_us=%llu swap_refreshes=%llu "
++      "guest_output_submit_us=%llu guest_output_submit_calls=%llu "
++      "present_submit_us=%llu present_submit_calls=%llu "
++      "present_api_us=%llu present_api_calls=%llu "
++      "present_total_us=%llu present_calls=%llu "
++      "notify_us=%llu notify_calls=%llu",
++      static_cast<unsigned long long>(g_frame_index.fetch_add(1, std::memory_order_relaxed)),
++      AndroidPresentModeName(config.present_mode),
++      EffectiveAndroidPresentModeName(effective_present_mode),
++      DrawAblationModeName(config.draw_ablation), get_duration(Phase::kPm4), get_count(Phase::kPm4),
++      get_duration(Phase::kDrawParse), get_count(Phase::kDrawParse),
++      get_duration(Phase::kDrawEntry), get_count(Phase::kDrawEntry),
++      get_duration(Phase::kDrawEarly), get_count(Phase::kDrawEarly), get_duration(Phase::kDrawLate),
++      get_count(Phase::kDrawLate), get_duration(Phase::kRenderTargetUpdate),
++      get_count(Phase::kRenderTargetUpdate), get_duration(Phase::kTransfer),
++      get_count(Phase::kTransfer), get_duration(Phase::kResolve), get_count(Phase::kResolve),
++      get_duration(Phase::kSubmitWait), get_count(Phase::kSubmitWait), get_duration(Phase::kSubmit),
++      get_count(Phase::kSubmit), get_duration(Phase::kSwapRefresh), get_count(Phase::kSwapRefresh),
++      get_duration(Phase::kGuestOutputSubmit), get_count(Phase::kGuestOutputSubmit),
++      get_duration(Phase::kPresentSubmit), get_count(Phase::kPresentSubmit),
++      get_duration(Phase::kPresentApi), get_count(Phase::kPresentApi),
++      get_duration(Phase::kPresentTotal), get_count(Phase::kPresentTotal),
++      get_duration(Phase::kNotify), get_count(Phase::kNotify));
++
++#if REX_PLATFORM_ANDROID
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-PHASE", "%s", line);
++#else
++  REXGPU_INFO("{}", line);
++#endif
++}
++
++}  // namespace rex::gpu::diagnostics
+diff --git a/src/gpu/xenos/host/presenter.cpp b/src/gpu/xenos/host/presenter.cpp
+index 939c8fddbc712410b3819bbf1c3a11a0250dd764..7e3fc3f95bffc9133f8ddeacc053630ecd3ef115 100644
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -15,6 +15,7 @@
+ #include <utility>
+ 
+ #include <rex/assert.h>
++#include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/ui/window.h>
+ #include <rex/platform.h>
+@@ -604,6 +605,19 @@ void Presenter::SetPaintModeFromUIThread(PaintMode new_mode) {
+     std::lock_guard<std::mutex> lock(paint_mode_mutex_);
+     paint_mode_ = new_mode;
+   }
++  switch (new_mode) {
++    case PaintMode::kNone:
++      diagnostics::RecordPaintModeChange(diagnostics::EffectiveAndroidPresentMode::kNone);
++      break;
++    case PaintMode::kUIThreadOnRequest:
++      diagnostics::RecordPaintModeChange(
++          diagnostics::EffectiveAndroidPresentMode::kUiThreadOnRequest);
++      break;
++    case PaintMode::kGuestOutputThreadImmediately:
++      diagnostics::RecordPaintModeChange(
++          diagnostics::EffectiveAndroidPresentMode::kGuestOutputThreadImmediately);
++      break;
++  }
+   UpdateUITicksNeededFromUIThread();
+ }
+ 
+@@ -611,6 +625,14 @@ Presenter::PaintMode Presenter::GetDesiredPaintModeFromUIThread(bool is_paintabl
+   if (!is_paintable) {
+     return PaintMode::kNone;
+   }
++  const diagnostics::AndroidPresentMode requested_present_mode =
++      diagnostics::GetAndroidPresentPhaseTraceConfig().present_mode;
++  if (requested_present_mode == diagnostics::AndroidPresentMode::kGuestThread) {
++    return PaintMode::kGuestOutputThreadImmediately;
++  }
++  if (requested_present_mode == diagnostics::AndroidPresentMode::kUiThread) {
++    return PaintMode::kUIThreadOnRequest;
++  }
+   if (surface_paint_connection_has_implicit_vsync_) {
+     // Avoids host vertical sync CPU waits in the thread generating the guest output.
+     return PaintMode::kUIThreadOnRequest;
+diff --git a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+index bfce1fd9ed46915de6e6f562c70c28e4edfa70ac..9a15e9c2724895a2fb51f245b1149fbff8d200c4 100644
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -21,6 +21,7 @@
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/math.h>
+ #include <rex/bit.h>
+@@ -597,7 +598,14 @@ bool VulkanPresenter::DriverRefreshGuestOutput(
+   VulkanGuestOutputRefreshContext context(is_8bpc_out, image_instance.image->GetImage(),
+                                           image_instance.image->GetView(), image_instance.version,
+                                           image_instance.ever_successfully_refreshed);
++  const auto refresher_start = diagnostics::IsAndroidPresentPhaseTraceEnabled()
++                                   ? diagnostics::TraceClock::now()
++                                   : diagnostics::TraceClock::time_point{};
+   bool refresher_succeeded = refresher(context);
++  if (refresher_start != diagnostics::TraceClock::time_point{}) {
++    diagnostics::RecordDuration(diagnostics::Phase::kGuestOutputSubmit,
++                                diagnostics::TraceClock::now() - refresher_start);
++  }
+   if (refresher_succeeded) {
+     image_instance.ever_successfully_refreshed = true;
+   }
+@@ -984,6 +992,7 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_drawers) {
++  diagnostics::ScopedPhase present_total_phase(diagnostics::Phase::kPresentTotal);
+   static std::atomic<unsigned> android_paint_count{0};
+   const unsigned android_paint_index = android_paint_count.fetch_add(1, std::memory_order_relaxed);
+ #if REX_PLATFORM_ANDROID
+@@ -1422,6 +1431,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   submit_info.signalSemaphoreCount = 1;
+   submit_info.pSignalSemaphores = &present_semaphore;
+   {
++    diagnostics::ScopedPhase present_submit_phase(diagnostics::Phase::kPresentSubmit);
+     VulkanSubmissionTracker::FenceAcquisition fence_acquisition(
+         paint_context_.submission_tracker.AcquireFenceToAdvanceSubmission());
+     VulkanSubmissionTracker::FenceAcquisition ui_fence_acquisition;
+@@ -1481,6 +1491,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
+   VkResult present_result;
+   const auto present_start = std::chrono::steady_clock::now();
+   {
++    diagnostics::ScopedPhase present_api_phase(diagnostics::Phase::kPresentApi);
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+     present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 01319ff32953ad67a94402bcf7860ec5ad07c023..23c32e524a0844e6082f99cddb706b4abe01907a 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -27,6 +27,7 @@
+ #include <glslang/Public/ShaderLang.h>
+ #include <glslang/build_info.h>
+ #include <rex/assert.h>
++#include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/gpu/xenos_guest_draw_lease.h>
+ #include <rex/platform/perf.h>
+ #include <rex/bit.h>
+@@ -62,26 +63,10 @@ namespace rex::gpu::vulkan {
+ 
+ namespace {
+ 
+-enum class DrawAblationMode {
+-  kOff,
+-  kEarly,
+-  kLate,
+-};
++using diagnostics::DrawAblationMode;
+ 
+ DrawAblationMode GetDrawAblationMode() {
+-#if REX_PLATFORM_ANDROID
+-  char value[PROP_VALUE_MAX] = {};
+-  if (__system_property_get("debug.hleig.draw_ablation", value) <= 0) {
+-    return DrawAblationMode::kOff;
+-  }
+-  if (std::strcmp(value, "early") == 0 || std::strcmp(value, "all") == 0) {
+-    return DrawAblationMode::kEarly;
+-  }
+-  if (std::strcmp(value, "late") == 0) {
+-    return DrawAblationMode::kLate;
+-  }
+-#endif
+-  return DrawAblationMode::kOff;
++  return diagnostics::GetAndroidPresentPhaseTraceConfig().draw_ablation;
+ }
+ 
+ bool PacketNoOutputPointProbeEnabled() {
+@@ -2309,6 +2294,9 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+   u32 display_width = std::max(static_cast<u32>(1), video_mode.width);
+   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
+ 
++  const auto swap_refresh_start = diagnostics::IsAndroidPresentPhaseTraceEnabled()
++                                      ? diagnostics::TraceClock::now()
++                                      : diagnostics::TraceClock::time_point{};
+   presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+@@ -2792,6 +2780,10 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         // Everything submits before the image returns to the presenter, release barrier included.
+         return EndSubmission(true);
+       });
++  if (swap_refresh_start != diagnostics::TraceClock::time_point{}) {
++    diagnostics::RecordDuration(diagnostics::Phase::kSwapRefresh,
++                                diagnostics::TraceClock::now() - swap_refresh_start);
++  }
+ 
+   // The frame ends even without presenting, otherwise per frame resources leak.
+   EndSubmission(true);
+@@ -3445,8 +3437,10 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type,
+ 
+ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index_count,
+                                        IndexBuffer* index_buffer_info, bool major_mode_explicit) {
++  diagnostics::ScopedPhase draw_entry_phase(diagnostics::Phase::kDrawEntry);
+   const DrawAblationMode draw_ablation_mode = GetDrawAblationMode();
+   if (draw_ablation_mode == DrawAblationMode::kEarly) {
++    draw_entry_phase.RecordSplit(diagnostics::Phase::kDrawEarly);
+     return true;
+   }
+ #if REXGPU_FINE_GRAINED_DRAW_SCOPES
+@@ -3676,6 +3670,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+       vertex_shader->GetUcodeDataHash() == UINT64_C(0x1E6883FCCDE1F688));
+ 
+   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
++  diagnostics::ScopedPhase render_target_update_phase(diagnostics::Phase::kRenderTargetUpdate);
+   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
+                                     normalized_color_mask, *vertex_shader)) {
+     return draw_fail("render_target_update");
+@@ -3957,6 +3952,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+       shader_32bit_index_dma) {
+     if (draw_ablation_mode == DrawAblationMode::kLate) {
++      draw_entry_phase.RecordSplit(diagnostics::Phase::kDrawLate);
+       return true;
+     }
+     deferred_command_buffer_.CmdVkDraw(primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
+@@ -3991,6 +3987,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+             ? VK_INDEX_TYPE_UINT16
+             : VK_INDEX_TYPE_UINT32);
+     if (draw_ablation_mode == DrawAblationMode::kLate) {
++      draw_entry_phase.RecordSplit(diagnostics::Phase::kDrawLate);
+       return true;
+     }
+     deferred_command_buffer_.CmdVkDrawIndexed(primitive_processing_result.host_draw_vertex_count, 1,
+@@ -4926,7 +4923,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+   // The fence check reclaims transient resources early and limits queued frames.
+   u64 await_submission =
+       is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
+-  CheckSubmissionFenceAndDeviceLoss(await_submission);
++  {
++    diagnostics::ScopedPhase submit_wait_phase(diagnostics::Phase::kSubmitWait);
++    CheckSubmissionFenceAndDeviceLoss(await_submission);
++  }
+   if (device_lost_ || submission_completed_ < await_submission) {
+     return false;
+   }
+@@ -5211,6 +5211,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     }
+     VkResult submit_result;
+     {
++      diagnostics::ScopedPhase submit_phase(diagnostics::Phase::kSubmit);
+       gpu::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
+           vulkan_device->AcquireQueue(vulkan_device->GetQueueFamilyGraphicsCompute(), 0);
+       submit_result = dfn.vkQueueSubmit(queue_acquisition.GetQueue(), 1, &submit_info, fence);
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index 9e0fa39eb7c0912bc63ab43215fa76b50c023f3a..6df4f3c81c410e0b8c404587152ceedc5df40e26 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -35,6 +35,7 @@
+ #include <SPIRV/GLSL.std.450.h>
+ 
+ #include <rex/assert.h>
++#include <rex/gpu/android_present_phase_trace.h>
+ #include "gpu/xenos/pipeline/shader/spirv_builder.h"
+ #include "gpu/xenos/pipeline/shader/spirv_translator.h"
+ #include "gpu/xenos/pipeline/texture/cache.h"
+@@ -1078,6 +1079,7 @@ void VulkanRenderTargetCache::EndSubmission() {
+ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemory& shared_memory,
+                                       VulkanTextureCache& texture_cache, u32& written_address_out,
+                                       u32& written_length_out) {
++  diagnostics::ScopedPhase resolve_phase(diagnostics::Phase::kResolve);
+   written_address_out = 0;
+   written_length_out = 0;
+ 
+@@ -4290,6 +4292,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+     const std::vector<Transfer>* render_target_transfers,
+     const u64* render_target_resolve_clear_values,
+     const Transfer::Rectangle* resolve_clear_rectangle) {
++  diagnostics::ScopedPhase transfer_phase(diagnostics::Phase::kTransfer);
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+ 
+   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+diff --git a/src/gpu/xenos/xenos_graphics_driver_base.cpp b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+index a0da3a9a71cd474824cb2884a53daef498cc7b7f..26b08c580fdab60d058b89ddcfdfeecd7f4efa6f 100644
+--- a/src/gpu/xenos/xenos_graphics_driver_base.cpp
++++ b/src/gpu/xenos/xenos_graphics_driver_base.cpp
+@@ -26,6 +26,7 @@
+ #include "gpu/xenos/vblank_pacing.h"
+ #include <rex/assert.h>
+ #include <rex/chrono.h>
++#include <rex/gpu/android_present_phase_trace.h>
+ #include <rex/logging/log_category.h>
+ #include <rex/gpu/graphics_driver.h>
+ #include <rex/gpu/graphics_system.h>
+@@ -284,11 +285,19 @@ FrameStatus XenosGraphicsDriverBase::WaitForFrame(u32 timeout_ms) {
+ }
+ 
+ void XenosGraphicsDriverBase::NotifySwap() {
++  const auto notify_start = diagnostics::IsAndroidPresentPhaseTraceEnabled()
++                                ? diagnostics::TraceClock::now()
++                                : diagnostics::TraceClock::time_point{};
+   {
+     std::lock_guard lock(frame_mutex_);
+     ++swap_count_;
+   }
+   frame_signal_.notify_all();
++  if (notify_start != diagnostics::TraceClock::time_point{}) {
++    diagnostics::RecordDuration(diagnostics::Phase::kNotify,
++                                diagnostics::TraceClock::now() - notify_start);
++  }
++  diagnostics::EndFrame();
+ }
+ 
+ void XenosGraphicsDriverBase::DispatchInterruptCallback(u32 source, u32 cpu) {
+diff --git a/tools/check_android_present_phase_trace.ps1 b/tools/check_android_present_phase_trace.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd31153bcafd5bdb8b4a74837ef015a900816b1a
+--- /dev/null
++++ b/tools/check_android_present_phase_trace.ps1
+@@ -0,0 +1,100 @@
++param(
++  [string]$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
++)
++
++$ErrorActionPreference = "Stop"
++
++function Read-Required([string]$RelativePath) {
++  $Path = Join-Path $Root $RelativePath
++  if (-not (Test-Path -LiteralPath $Path)) {
++    throw "Missing required file: $RelativePath"
++  }
++  return Get-Content -Raw -LiteralPath $Path
++}
++
++function Assert-True([bool]$Condition, [string]$Name) {
++  if (-not $Condition) {
++    throw "FAIL $Name"
++  }
++  Write-Output "PASS $Name"
++}
++
++$TraceHeader = Read-Required "include/rex/gpu/android_present_phase_trace.h"
++$TraceSource = Read-Required "src/gpu/xenos/host/android_present_phase_trace.cpp"
++$CommandProcessor = Read-Required "src/gpu/xenos/command_processor.cpp"
++$VulkanCommandProcessor = Read-Required "src/gpu/xenos/vulkan/command_processor.cpp"
++$Presenter = Read-Required "src/gpu/xenos/host/presenter.cpp"
++$NotifySource = Read-Required "src/gpu/xenos/xenos_graphics_driver_base.cpp"
++$VulkanPresenter = Read-Required "src/gpu/xenos/host/vulkan/vulkan_presenter.cpp"
++$XenosCMake = Read-Required "src/gpu/xenos/CMakeLists.txt"
++
++Assert-True ($TraceHeader -match "bool phase_trace = false;") `
++  "phase trace defaults off"
++Assert-True ($TraceHeader -match "draw_ablation = DrawAblationMode::kOff;") `
++  "draw ablation defaults off"
++Assert-True ($TraceHeader -match "present_mode = AndroidPresentMode::kInline;") `
++  "Android present defaults inline"
++Assert-True ($TraceSource -match '"debug\.hleig\.phase_trace"') `
++  "phase trace property is cached by the trace config"
++Assert-True ($TraceSource -match '"debug\.hleig\.draw_ablation"') `
++  "draw ablation property is cached by the trace config"
++Assert-True ($TraceSource -match '"debug\.hleig\.android_present_mode"') `
++  "Android present mode property is cached by the trace config"
++$HasAllAblationModes = ($TraceSource -match '"parse"') -and
++  ($TraceSource -match '"early"') -and ($TraceSource -match '"late"')
++Assert-True $HasAllAblationModes "all draw ablation modes are parsed"
++Assert-True ($TraceSource -match '"guest"') "guest present mode is parsed"
++Assert-True ($TraceSource -match "requested_present_mode=%s effective_present_mode=%s") `
++  "phase lines distinguish requested and effective present modes"
++Assert-True ($TraceSource -match "event=paint_mode requested_present_mode=%s effective_present_mode=%s") `
++  "paint mode changes have one bounded diagnostic line"
++
++$ParseIndex = $CommandProcessor.IndexOf("DrawAblationMode::kParse")
++$IssueDrawIndex = $CommandProcessor.IndexOf("draw_succeeded = IssueDraw(")
++Assert-True ($ParseIndex -ge 0 -and $ParseIndex -lt $IssueDrawIndex) `
++  "parse ablation returns after PM4 decode and before IssueDraw"
++
++$EarlyIndex = $VulkanCommandProcessor.IndexOf("draw_ablation_mode == DrawAblationMode::kEarly")
++$BeginSubmissionIndex = $VulkanCommandProcessor.IndexOf("BeginSubmission(true)", $EarlyIndex)
++Assert-True ($EarlyIndex -ge 0 -and $EarlyIndex -lt $BeginSubmissionIndex) `
++  "early ablation is at IssueDraw entry"
++
++$LateIndex = $VulkanCommandProcessor.IndexOf("draw_ablation_mode == DrawAblationMode::kLate")
++$VkDrawIndex = $VulkanCommandProcessor.IndexOf("CmdVkDraw(", $LateIndex)
++Assert-True ($LateIndex -ge 0 -and $LateIndex -lt $VkDrawIndex) `
++  "late ablation is before Vulkan draw encoding"
++
++$UiModeIndex = $Presenter.IndexOf("AndroidPresentMode::kUiThread")
++$PaintModeReturnIndex = $Presenter.IndexOf("return PaintMode::kUIThreadOnRequest;", $UiModeIndex)
++Assert-True ($UiModeIndex -ge 0 -and $PaintModeReturnIndex -gt $UiModeIndex) `
++  "UI present mode uses kUIThreadOnRequest"
++$GuestModeIndex = $Presenter.IndexOf("AndroidPresentMode::kGuestThread")
++$GuestModeReturnIndex = $Presenter.IndexOf("return PaintMode::kGuestOutputThreadImmediately;",
++                                           $GuestModeIndex)
++$HeuristicIndex = $Presenter.IndexOf("surface_paint_connection_has_implicit_vsync_",
++                                     $GuestModeIndex)
++Assert-True ($GuestModeIndex -ge 0 -and $GuestModeReturnIndex -gt $GuestModeIndex -and
++             $HeuristicIndex -gt $GuestModeReturnIndex) `
++  "guest present mode explicitly forces kGuestOutputThreadImmediately"
++Assert-True ($Presenter -match "diagnostics::RecordPaintModeChange") `
++  "actual presenter paint mode changes are recorded"
++Assert-True ($VulkanPresenter -match "DriverRefreshGuestOutput") `
++  "guest-output refresh remains on the existing driver path"
++Assert-True ($VulkanPresenter -match "guest_output_image_refresher_submission_tracker_") `
++  "guest-output submission tracker remains active"
++Assert-True ($VulkanCommandProcessor -match "closed_frame_submissions_\[") `
++  "three-frame submission fence remains active"
++Assert-True ($NotifySource -match "diagnostics::EndFrame\(\);") `
++  "phase trace flushes once at swap notification"
++Assert-True ($XenosCMake -match "target_link_libraries\(rexgpu-xenos-null PRIVATE log\)") `
++  "Android null Xenos backend resolves the phase trace log symbol"
++
++$TraceLogOccurrences = [regex]::Matches($TraceSource, "HLEIG-PHASE").Count
++$OtherLogOccurrences = [regex]::Matches(
++  $CommandProcessor + $VulkanCommandProcessor + $Presenter + $NotifySource + $VulkanPresenter,
++  "HLEIG-PHASE"
++).Count
++Assert-True ($TraceLogOccurrences -eq 2) "phase logs are bounded to frame and paint-mode changes"
++Assert-True ($OtherLogOccurrences -eq 0) "draw and command sources have no phase log statements"
++
++Write-Output "Android present phase trace static checks passed."

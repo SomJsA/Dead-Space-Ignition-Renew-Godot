@@ -1,0 +1,272 @@
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3753,10 +3753,9 @@
+     return draw_fail("render_target_update");
+   }
+   diagnostics::RecordDrawEntryClass(diagnostics::DrawEntryClass::kRaster);
+-  render_target_cache_->LogDrawIdentity(vertex_shader->GetUcodeDataHash(),
+-                                        pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
+-                                        pixel_shader != nullptr, prim_type, index_count,
+-                                        normalized_color_mask, normalized_depth_control);
++  render_target_cache_->LogDrawIdentity(*vertex_shader, pixel_shader, prim_type, index_count,
++                                        normalized_color_mask, normalized_depth_control,
++                                        used_texture_mask, physical_memory_);
+ 
+   rex::gpu::XenosGuestDrawLeaseDrawKey guest_draw_lease_key;
+   guest_draw_lease_key.field_mask =
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -30,6 +30,7 @@
+ #if REX_PLATFORM_ANDROID
+ #include <android/log.h>
+ #include <sys/system_properties.h>
++#include <xxhash.h>
+ #endif
+ 
+ #include <SPIRV/GLSL.std.450.h>
+@@ -41,6 +42,7 @@
+ #include "gpu/xenos/pipeline/texture/cache.h"
+ #include <rex/xenos/register.h>
+ #include "gpu/xenos/draw_state.h"
++#include "gpu/xenos/physical_memory.h"
+ #include "gpu/xenos/vulkan/command_processor.h"
+ #include "gpu/xenos/vulkan/deferred_command_buffer.h"
+ #include "gpu/xenos/vulkan/render_target_cache.h"
+@@ -56,7 +58,7 @@
+ 
+ namespace {
+ 
+-enum class DrawIdentityProbeMode { kOff, kUnique, kFrameCapture };
++enum class DrawIdentityProbeMode { kOff, kUnique, kFrameCapture, kBoardDependencies };
+ 
+ DrawIdentityProbeMode GetDrawIdentityProbeMode(u64 frame) {
+ #if REX_PLATFORM_ANDROID
+@@ -67,7 +69,7 @@
+   static thread_local u64 arm_frame = 0;
+   static thread_local u64 last_frame = 0;
+   static thread_local u32 rows = 0;
+-  if (enabled[0] != '2') {
++  if (enabled[0] != '2' && enabled[0] != '3') {
+     arm_frame = 0;
+     return enabled[0] == '1' ? DrawIdentityProbeMode::kUnique : DrawIdentityProbeMode::kOff;
+   }
+@@ -84,7 +86,8 @@
+   }
+   if (rows < kMaxRowsPerFrame) {
+     ++rows;
+-    return DrawIdentityProbeMode::kFrameCapture;
++    return enabled[0] == '3' ? DrawIdentityProbeMode::kBoardDependencies
++                             : DrawIdentityProbeMode::kFrameCapture;
+   }
+   if (rows == kMaxRowsPerFrame) {
+     ++rows;
+@@ -108,6 +111,126 @@
+   (void)message;
+ #endif
+ }
++
++#if REX_PLATFORM_ANDROID
++u64 HashDrawConstants(const xenos::RegisterFile& registers, const Shader& shader,
++                      xenos::Register constant_base) {
++  const auto& map = shader.GetConstantRegisterMap();
++  std::array<u32, 256 * 4 + 8 + 32> words{};
++  size_t count = 0;
++  for (u32 index = 0; index < 256; ++index) {
++    if (map.float_bitmap[index >> 6] & (u64(1) << (index & 63))) {
++      const u32 first = std::to_underlying(constant_base) + index * 4;
++      std::memcpy(words.data() + count, &registers[first], sizeof(u32) * 4);
++      count += 4;
++    }
++  }
++  for (u32 index = 0; index < 8; ++index) {
++    const u32 address = std::to_underlying(xenos::Register::SHADER_CONSTANT_BOOL_000_031) + index;
++    words[count++] = registers[address] & map.bool_bitmap[index];
++  }
++  u32 loops = map.loop_bitmap;
++  u32 index;
++  while (rex::bit_scan_forward(loops, &index)) {
++    loops &= loops - 1;
++    const u32 address = std::to_underlying(xenos::Register::SHADER_CONSTANT_LOOP_00) + index;
++    words[count++] = registers[address];
++  }
++  return XXH3_64bits(words.data(), count * sizeof(u32));
++}
++
++void AppendBoardDrawDependencies(std::string& message, u64 frame,
++                                 const xenos::RegisterFile& registers,
++                                 const Shader& vertex_shader, const Shader* pixel_shader,
++                                 u32 index_count, u32 used_texture_mask,
++                                 IPhysicalMemory& memory) {
++  using xenos::Register;
++  constexpr u32 kMaxRangeBytes = 8 * 1024 * 1024;
++  constexpr u32 kFrameByteBudget = 128 * 1024 * 1024;
++  static thread_local u64 last_frame = 0;
++  static thread_local u32 bytes_remaining = 0;
++  if (frame != last_frame) {
++    last_frame = frame;
++    bytes_remaining = kFrameByteBudget;
++  }
++  bool complete = true;
++  auto hash_range = [&](u32 address, u32 length) -> u64 {
++    if (!length || length > kMaxRangeBytes || length > bytes_remaining ||
++        address > kPhysicalAddressMask || length - 1 > kPhysicalAddressMask - address) {
++      complete = false;
++      return 0;
++    }
++    const auto* data = GetPhysicalForRead(memory, address, length);
++    if (!data) {
++      complete = false;
++      return 0;
++    }
++    bytes_remaining -= length;
++    return XXH3_64bits(data, length);
++  };
++
++  const auto draw = registers.Get<xenos::reg::VGT_DRAW_INITIATOR>();
++  const auto dma = registers.Get<xenos::reg::VGT_DMA_SIZE>();
++  u32 index_address = 0;
++  u64 index_hash = 0;
++  if (draw.source_select == xenos::SourceSelect::kDMA) {
++    const u32 index_size = draw.index_size == xenos::IndexFormat::kInt16 ? 2 : 4;
++    index_address = registers[Register::VGT_DMA_BASE] & ~(index_size - 1);
++    index_hash = hash_range(index_address, index_count * index_size);
++  } else if (draw.source_select != xenos::SourceSelect::kAutoIndex) {
++    complete = false;
++  }
++
++  std::array<u64, 96 * 2> vertices{};
++  size_t vertex_words = 0;
++  const auto& map = vertex_shader.GetConstantRegisterMap();
++  for (u32 block = 0; block < 3; ++block) {
++    u32 used = map.vertex_fetch_bitmap[block];
++    u32 index;
++    while (rex::bit_scan_forward(used, &index)) {
++      used &= used - 1;
++      const auto fetch = registers.GetVertexFetch(block * 32 + index);
++      vertices[vertex_words++] = (u64(fetch.dword_1) << 32) | fetch.dword_0;
++      vertices[vertex_words++] = hash_range(fetch.address << 2, fetch.size << 2);
++    }
++  }
++  const u64 vertex_fetch_hash = XXH3_64bits(vertices.data(), vertex_words * sizeof(u64));
++  const u64 vertex_constants = HashDrawConstants(registers, vertex_shader,
++                                                 Register::SHADER_CONSTANT_000_X);
++  const u64 pixel_constants = pixel_shader ? HashDrawConstants(
++      registers, *pixel_shader, Register::SHADER_CONSTANT_256_X) : 0;
++  std::array<u32, 32 * 6> texture_words{};
++  size_t texture_word_count = 0;
++  std::string texture_pages;
++  u32 index;
++  while (rex::bit_scan_forward(used_texture_mask, &index)) {
++    used_texture_mask &= used_texture_mask - 1;
++    const auto fetch = registers.GetTextureFetch(index);
++    std::memcpy(texture_words.data() + texture_word_count, &fetch, sizeof(fetch));
++    texture_word_count += 6;
++    if (!texture_pages.empty()) {
++      texture_pages += ',';
++    }
++    texture_pages += std::format("{}:{:05X}/{:05X}", index, u32(fetch.base_address),
++                                 u32(fetch.mip_address));
++  }
++  const u64 texture_fetch_hash =
++      XXH3_64bits(texture_words.data(), texture_word_count * sizeof(u32));
++  const std::array<u32, 9> transform = {
++      registers[Register::PA_CL_VTE_CNTL], registers[Register::PA_SU_SC_MODE_CNTL],
++      registers[Register::PA_SC_WINDOW_OFFSET], registers[Register::PA_CL_VPORT_XSCALE],
++      registers[Register::PA_CL_VPORT_XOFFSET], registers[Register::PA_CL_VPORT_YSCALE],
++      registers[Register::PA_CL_VPORT_YOFFSET], registers[Register::PA_CL_VPORT_ZSCALE],
++      registers[Register::PA_CL_VPORT_ZOFFSET]};
++  message += std::format(
++      " input_complete={} vfetch={:016X} index_addr={:08X} index_dma={:08X} "
++      "index_cpu={:016X} vs_const={:016X} ps_const={:016X} tfetch={:016X} "
++      "viewport={:016X} tex_pages={}",
++      complete ? 1 : 0, vertex_fetch_hash, index_address, dma.value, index_hash,
++      vertex_constants, pixel_constants, texture_fetch_hash,
++      XXH3_64bits(transform.data(), sizeof(transform)), texture_pages.empty() ? "-" : texture_pages);
++}
++#endif
+ 
+ }  // namespace
+ 
+@@ -1518,15 +1641,19 @@
+ }
+ 
+ void VulkanRenderTargetCache::LogDrawIdentity(
+-    u64 vertex_shader_hash, u64 pixel_shader_hash, bool has_pixel_shader,
++    const Shader& vertex_shader, const Shader* pixel_shader,
+     xenos::PrimitiveType primitive_type, u32 index_count, u32 normalized_color_mask,
+-    xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const {
++    xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
++    u32 used_texture_mask, IPhysicalMemory& memory) const {
+ #if REX_PLATFORM_ANDROID
+   const u64 frame = command_processor_.GetCurrentFrame();
+   const DrawIdentityProbeMode probe_mode = GetDrawIdentityProbeMode(frame);
+   if (probe_mode == DrawIdentityProbeMode::kOff) {
+     return;
+   }
++  const u64 vertex_shader_hash = vertex_shader.GetUcodeDataHash();
++  const u64 pixel_shader_hash = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
++  const bool has_pixel_shader = pixel_shader != nullptr;
+   using DrawIdentityTuple =
+       std::tuple<u64, u64, u32, u32, u32>;
+   static std::mutex seen_identity_mutex;
+@@ -1578,7 +1705,7 @@
+       format_render_target(last_update_framebuffer_attachments_[2]),
+       format_render_target(last_update_framebuffer_attachments_[3]),
+       format_render_target(last_update_framebuffer_attachments_[4]));
+-  if (probe_mode == DrawIdentityProbeMode::kFrameCapture) {
++  if (probe_mode != DrawIdentityProbeMode::kUnique) {
+     const auto& registers = GetRegisterFile();
+     message += std::format(
+         " screen_tl={:08X} screen_br={:08X} win_tl={:08X} win_br={:08X} "
+@@ -1590,15 +1717,23 @@
+         registers.Get<xenos::reg::RB_STENCILREFMASK>().value,
+         registers.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF).value);
+   }
++  if (probe_mode == DrawIdentityProbeMode::kBoardDependencies &&
++      last_update_render_pass_key_.key == 0x8D &&
++      GetLastUpdateRenderTargetKey(0) == 0x00688300 &&
++      GetLastUpdateRenderTargetKey(1) == 0x00088000) {
++    AppendBoardDrawDependencies(message, frame, GetRegisterFile(), vertex_shader, pixel_shader,
++                                index_count, used_texture_mask, memory);
++  }
+   DrawIdentityProbeLog(frame, "draw", message);
+ #else
+-  (void)vertex_shader_hash;
+-  (void)pixel_shader_hash;
+-  (void)has_pixel_shader;
++  (void)vertex_shader;
++  (void)pixel_shader;
+   (void)primitive_type;
+   (void)index_count;
+   (void)normalized_color_mask;
+   (void)normalized_depth_control;
++  (void)used_texture_mask;
++  (void)memory;
+ #endif
+ }
+ 
+@@ -4840,7 +4975,7 @@
+               it_merged_first->transfer.start_tiles, it_merged_last->transfer.end_tiles,
+               transfer_rectangle_count, transfer_render_pass_key.key,
+               static_cast<u32>(dest_rt_key.pitch_tiles_at_32bpp));
+-          if (probe_mode == DrawIdentityProbeMode::kFrameCapture) {
++          if (probe_mode != DrawIdentityProbeMode::kUnique) {
+             message += " spans=";
+             for (auto span = it_merged_first; span <= it_merged_last; ++span) {
+               if (span != it_merged_first) {
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -117,10 +117,11 @@
+     }
+     return last_update_framebuffer_attachments_[index]->GetKey().key;
+   }
+-  void LogDrawIdentity(u64 vertex_shader_hash, u64 pixel_shader_hash, bool has_pixel_shader,
++  void LogDrawIdentity(const Shader& vertex_shader, const Shader* pixel_shader,
+                        xenos::PrimitiveType primitive_type, u32 index_count,
+                        u32 normalized_color_mask,
+-                       xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const;
++                       xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
++                       u32 used_texture_mask, IPhysicalMemory& memory) const;
+   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
+   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
+   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,

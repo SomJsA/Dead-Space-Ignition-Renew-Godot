@@ -1,0 +1,232 @@
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1253,6 +1253,9 @@
+ }
+ 
+ void VulkanRenderTargetCache::ClearCache() {
++#if REX_PLATFORM_ANDROID
++  board_zero_clear_ = {};
++#endif
+   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+   const VkDevice device = vulkan_device->GetDevice();
+@@ -1292,6 +1295,9 @@
+                                       VulkanTextureCache& texture_cache, u32& written_address_out,
+                                       u32& written_length_out) {
+   diagnostics::ScopedPhase resolve_phase(diagnostics::Phase::kResolve);
++#if REX_PLATFORM_ANDROID
++  board_zero_clear_ = {};
++#endif
+   written_address_out = 0;
+   written_length_out = 0;
+ 
+@@ -1636,6 +1642,14 @@
+ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
+                                      xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                                      u32 normalized_color_mask, const Shader& vertex_shader) {
++  const BoardZeroClear* previous_zero_clear = nullptr;
++#if REX_PLATFORM_ANDROID
++  // Only the first draw after the resolve is eligible to copy a known zero clear.
++  const BoardZeroClear zero_clear = std::exchange(board_zero_clear_, {});
++  if (zero_clear.mode) {
++    previous_zero_clear = &zero_clear;
++  }
++#endif
+   const bool probe_stencil_write_possible =
+       normalized_depth_control.stencil_enable &&
+       (normalized_depth_control.stencilfail != xenos::StencilOp::kKeep ||
+@@ -1702,7 +1716,8 @@
+       }
+ #endif
+       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
+-                                       depth_and_color_render_targets, transfers);
++                                       depth_and_color_render_targets, transfers, nullptr, nullptr,
++                                       previous_zero_clear);
+ #if REX_PLATFORM_ANDROID
+       if (time_ownership) {
+         command_processor_.SetGpuTimingPhase(VulkanCommandProcessor::GpuTimingPhase::kGuestDraws);
+@@ -4831,11 +4846,55 @@
+   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
+ }
+ 
++#if REX_PLATFORM_ANDROID
++namespace {
++
++constexpr u32 kBoardClearWidth = 1280;
++constexpr u32 kBoardClearHeight = 368;
++constexpr u32 kBoard2xKeys[] = {0x00688300, 0x00088000};
++constexpr u32 kBoard4xKeys[] = {0x00708300, 0x00108000};
++
++}  // namespace
++
++bool VulkanRenderTargetCache::GetBoardZeroTransferRect(
++    const BoardZeroClear& clear, const Transfer& transfer, RenderTargetKey destination,
++    VkClearRect& clear_rect) {
++  const u32 slot = destination.is_depth ? 0 : 1;
++  if (destination.key != kBoard4xKeys[slot] || transfer.host_depth_source || !transfer.source ||
++      transfer.source != clear.sources[slot]) {
++    return false;
++  }
++
++  const RenderTargetKey source = transfer.source->GetKey();
++  Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithoutCutout];
++  const u32 source_count = transfer.GetRectangles(
++      source.base_tiles, source.GetPitchTiles(), source.msaa_samples, false, rectangles);
++  if (source_count != 1 || rectangles[0].x_pixels != 0 || rectangles[0].y_pixels != 0 ||
++      rectangles[0].width_pixels != kBoardClearWidth ||
++      rectangles[0].height_pixels != kBoardClearHeight) {
++    return false;
++  }
++
++  const u32 destination_count = transfer.GetRectangles(
++      destination.base_tiles, destination.GetPitchTiles(), destination.msaa_samples, false,
++      rectangles);
++  if (destination_count != 1) {
++    return false;
++  }
++  const auto& rect = rectangles[0];
++  clear_rect = {{{static_cast<i32>(rect.x_pixels), static_cast<i32>(rect.y_pixels)},
++                 {rect.width_pixels, rect.height_pixels}},
++                0, 1};
++  return true;
++}
++#endif
++
+ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+     u32 render_target_count, RenderTarget* const* render_targets,
+     const std::vector<Transfer>* render_target_transfers,
+     const u64* render_target_resolve_clear_values,
+-    const Transfer::Rectangle* resolve_clear_rectangle) {
++    const Transfer::Rectangle* resolve_clear_rectangle,
++    [[maybe_unused]] const BoardZeroClear* previous_zero_clear) {
+   diagnostics::ScopedPhase transfer_phase(diagnostics::Phase::kTransfer);
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+ 
+@@ -4868,6 +4927,34 @@
+                        static_cast<u32>(key.resource_format));
+   };
+   const u64 frame = command_processor_.GetCurrentFrame();
++#if REX_PLATFORM_ANDROID
++  char zero_transfer_mode = 0;
++  if (resolve_clear_needed && render_target_count == 2 && !IsDrawResolutionScaled() &&
++      resolve_clear_rectangle->x_pixels == 0 && resolve_clear_rectangle->y_pixels == 0 &&
++      resolve_clear_rectangle->width_pixels == kBoardClearWidth &&
++      resolve_clear_rectangle->height_pixels == kBoardClearHeight &&
++      render_target_resolve_clear_values[0] == 0 && render_target_resolve_clear_values[1] == 0) {
++    char property[PROP_VALUE_MAX] = {};
++    __system_property_get("debug.hleig.zero_transfer", property);
++    if (property[0] == '1' || property[0] == '2') {
++      zero_transfer_mode = property[0];
++    }
++  }
++
++  bool use_zero_clear = previous_zero_clear && previous_zero_clear->frame == frame &&
++                        !resolve_clear_needed && !IsDrawResolutionScaled();
++  if (use_zero_clear) {
++    // A destination copy earlier in this batch may overwrite a proven source.
++    for (u32 index = 0; index < render_target_count; ++index) {
++      if (!render_target_transfers[index].empty() &&
++          (render_targets[index] == previous_zero_clear->sources[0] ||
++           render_targets[index] == previous_zero_clear->sources[1])) {
++        use_zero_clear = false;
++        break;
++      }
++    }
++  }
++#endif
+   if (resolve_clear_needed && GetDrawIdentityProbeMode(frame) != DrawIdentityProbeMode::kOff) {
+     std::string destinations;
+     for (u32 i = 0; i < render_target_count; ++i) {
+@@ -5109,6 +5196,35 @@
+     // The render pass is entered later, as source barriers may be inserted.
+     VkImageView transfer_dest_view = dest_rt_key.is_depth ? dest_vulkan_rt.GetViewDepthStencil()
+                                                           : dest_vulkan_rt.GetViewColorTransfer();
++
++#if REX_PLATFORM_ANDROID
++    VkClearRect proven_zero_rect;
++    if (use_zero_clear && current_transfers.size() == 1 &&
++        GetBoardZeroTransferRect(*previous_zero_clear, current_transfers.front(), dest_rt_key,
++                                 proven_zero_rect) &&
++        static_cast<u32>(proven_zero_rect.rect.offset.x) + proven_zero_rect.rect.extent.width <=
++            transfer_framebuffer->host_extent.width &&
++        static_cast<u32>(proven_zero_rect.rect.offset.y) + proven_zero_rect.rect.extent.height <=
++            transfer_framebuffer->host_extent.height) {
++      const bool apply_clear = previous_zero_clear->mode == '2';
++      __android_log_print(
++          ANDROID_LOG_INFO, "HLEIG-ZERO-TRANSFER",
++          "frame=%llu dst=%08X width=%u height=%u applied=%u",
++          static_cast<unsigned long long>(frame), dest_rt_key.key,
++          proven_zero_rect.rect.extent.width, proven_zero_rect.rect.extent.height,
++          static_cast<u32>(apply_clear));
++      if (apply_clear) {
++        VkClearAttachment attachment = {};
++        attachment.aspectMask = dest_rt_key.is_depth
++                                    ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
++                                    : VK_IMAGE_ASPECT_COLOR_BIT;
++        command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
++            transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
++        command_buffer.CmdVkClearAttachments(1, &attachment, 1, &proven_zero_rect);
++        continue;
++      }
++    }
++#endif
+ 
+     if (!current_transfers.empty()) {
+       u32 dest_pitch_tiles = dest_rt_key.GetPitchTiles();
+@@ -5705,6 +5821,14 @@
+         }
+       }
+       command_buffer.CmdVkClearAttachments(1, &resolve_clear_attachment, 1, &resolve_clear_rect);
++#if REX_PLATFORM_ANDROID
++      const u32 slot = dest_rt_key.is_depth ? 0 : 1;
++      if (zero_transfer_mode && dest_rt_key.key == kBoard2xKeys[slot]) {
++        board_zero_clear_.sources[slot] = dest_rt;
++        board_zero_clear_.frame = frame;
++        board_zero_clear_.mode = zero_transfer_mode;
++      }
++#endif
+     }
+   }
+   dead_depth_transfer_mode_mask_ = 0;
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -789,6 +789,17 @@
+    */
+   VkPipeline const* GetTransferPipelines(TransferPipelineKey key);
+ 
++  struct BoardZeroClear {
++    const RenderTarget* sources[2] = {};
++    u64 frame = 0;
++    char mode = 0;
++  };
++
++#if REX_PLATFORM_ANDROID
++  static bool GetBoardZeroTransferRect(const BoardZeroClear& clear, const Transfer& transfer,
++                                       RenderTargetKey destination, VkClearRect& clear_rect);
++#endif
++
+   /**
+    * Performs ownership transfers for render targets. Each render target and vector may be null
+    * or empty when there is nothing to do. resolve_clear_rectangle is expected from
+@@ -801,7 +812,8 @@
+       u32 render_target_count, RenderTarget* const* render_targets,
+       const std::vector<Transfer>* render_target_transfers,
+       const u64* render_target_resolve_clear_values = nullptr,
+-      const Transfer::Rectangle* resolve_clear_rectangle = nullptr);
++      const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
++      const BoardZeroClear* previous_zero_clear = nullptr);
+ 
+   /**
+    * Returns the compute pipeline copying a host render target to the EDRAM buffer, or
+@@ -915,6 +927,9 @@
+ 
+   /** Temporary storage for Resolve. */
+   std::vector<Transfer> clear_transfers_[2];
++#if REX_PLATFORM_ANDROID
++  BoardZeroClear board_zero_clear_;
++#endif
+ 
+   /** Temporary storage for PerformTransfersAndResolveClears. */
+   std::vector<TransferInvocation> current_transfer_invocations_;

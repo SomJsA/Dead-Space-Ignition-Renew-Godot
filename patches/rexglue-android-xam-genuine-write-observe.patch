@@ -1,0 +1,710 @@
+diff --git a/src/xam/app/xgi_app.cpp b/src/xam/app/xgi_app.cpp
+--- a/src/xam/app/xgi_app.cpp
++++ b/src/xam/app/xgi_app.cpp
+@@ -568,6 +568,12 @@
+     }
+     case 0x000B0025: {
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++      if (const auto capture_result =
++              hleig_observe::TryAcknowledgeCapturedWrite(buffer_ptr, buffer_length)) {
++        REXXAM_INFO("XSessionWriteStats observation_only_no_store result={:08X}",
++                    *capture_result);
++        return *capture_result;
++      }
+       if (hleig_observe::LeaderboardProviderEnabled()) {
+         LeaderboardStore* store = CurrentXAM().GetLeaderboardStore();
+         if (store) {
+diff --git a/src/xam/hleig_private_observe/include/hleig_private_observe/observe_hook.h b/src/xam/hleig_private_observe/include/hleig_private_observe/observe_hook.h
+--- a/src/xam/hleig_private_observe/include/hleig_private_observe/observe_hook.h
++++ b/src/xam/hleig_private_observe/include/hleig_private_observe/observe_hook.h
+@@ -3,11 +3,13 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ namespace hleig_private_observe {
+ 
+ constexpr std::uint32_t kXamStatsApp = 0xFB;
++constexpr std::uint32_t kSessionEndMessage = 0x000B0015;
+ constexpr std::uint32_t kReadStatsMessage = 0x000B0021;
+ constexpr std::uint32_t kWriteStatsMessage = 0x000B0025;
+ constexpr std::uint32_t kFlushStatsMessage = 0x000B0026;
+@@ -41,7 +43,21 @@
+   std::uint32_t request_address = 0;
+   std::uint32_t overlapped_address = 0;
+   GuestMemory guest_memory;
++  std::uint64_t trace_id = 0;
+ };
++
++struct MessageDispatch {
++  std::uint64_t trace_id = 0;
++  std::uint32_t message = 0;
++  std::uint32_t dispatch_result = 0;
++  std::optional<std::uint32_t> submitted_result;
++  std::uint32_t api_result = 0;
++};
++
++// Validates the title's captured write ABI and exact lab owner using bounded
++// guest reads. This does not write guest memory or load the leaderboard store.
++bool ValidateTitleWriteRequest(const MessageRequest& request,
++                               std::uint64_t owner_xuid) noexcept;
+ 
+ struct ResultCapture {
+   std::string source;
+@@ -79,6 +95,7 @@
+   // Both methods are observation-only. They never propagate exceptions and
+   // must not be used to construct the XAM result returned to the title.
+   bool observe_request(const MessageRequest& request) noexcept;
++  bool observe_dispatch(const MessageDispatch& dispatch) noexcept;
+   bool observe_result(const ResultCapture& result) noexcept;
+   bool observe_gate(const GateHit& gate) noexcept;
+ 
+diff --git a/src/xam/hleig_private_observe/src/observe_hook.cpp b/src/xam/hleig_private_observe/src/observe_hook.cpp
+--- a/src/xam/hleig_private_observe/src/observe_hook.cpp
++++ b/src/xam/hleig_private_observe/src/observe_hook.cpp
+@@ -28,14 +28,15 @@
+ 
+ constexpr std::uint32_t kReadRequestSize = 28;
+ constexpr std::uint32_t kWriteRequestSize = 24;
++constexpr std::uint32_t kPackedFlushRequestSize = 20;
++constexpr std::uint32_t kSessionEndRequestSize = 16;
+ constexpr std::uint32_t kStatsSpecSize = 136;
+ constexpr std::uint32_t kWriteViewHeaderSize = 12;
+-constexpr std::uint32_t kWriteColumnSize = 48;
++constexpr std::uint32_t kWritePropertySize = 24;
+ constexpr std::uint32_t kResultHeaderSize = 8;
+ constexpr std::uint32_t kMaxViews = 10;
+ constexpr std::uint32_t kMaxColumns = 64;
+ constexpr std::uint32_t kMaxXuids = 4;
+-constexpr std::size_t kMaxRawRequestBytes = 4096;
+ constexpr std::uint64_t kGuestAddressSpaceSize = UINT64_C(1) << 32;
+ 
+ std::string GetEnvironmentValue(const char* name) {
+@@ -173,6 +174,8 @@
+ 
+ const char* KindName(std::uint32_t message) {
+   switch (message) {
++    case kSessionEndMessage:
++      return "XSessionEnd";
+     case kReadStatsMessage:
+       return "XUserReadStats";
+     case kWriteStatsMessage:
+@@ -184,6 +187,21 @@
+   }
+ }
+ 
++bool IsKnownRequestSize(std::uint32_t message, std::uint32_t size) {
++  switch (message) {
++    case kReadStatsMessage:
++      return size == kReadRequestSize;
++    case kWriteStatsMessage:
++      return size == kWriteRequestSize;
++    case kFlushStatsMessage:
++      return size == kWriteRequestSize || size == kPackedFlushRequestSize;
++    case kSessionEndMessage:
++      return size == kSessionEndRequestSize;
++    default:
++      return false;
++  }
++}
++
+ bool ReadGuest(const GuestMemory& memory, std::uint32_t address,
+                std::size_t size, std::vector<std::uint8_t>& output,
+                std::string& error) {
+@@ -212,6 +230,19 @@
+     return false;
+   }
+   return true;
++}
++
++void AppendCapturedRange(std::ostringstream& ranges, std::uint32_t address,
++                         const std::string& label,
++                         const std::vector<std::uint8_t>& bytes) {
++  if (ranges.tellp() > 0) {
++    ranges << ",";
++  }
++  ranges << "{\"label\":" << JsonString(label)
++         << ",\"address\":" << address << ",\"address_hex\":"
++         << JsonString(Hex32(address)) << ",\"size\":" << bytes.size()
++         << ",\"data_hex\":" << JsonString(Hex(bytes.data(), bytes.size()))
++         << "}";
+ }
+ 
+ bool AppendRange(std::ostringstream& ranges, const GuestMemory& memory,
+@@ -229,14 +260,7 @@
+   if (!ReadGuest(memory, address, size, bytes, error)) {
+     return false;
+   }
+-  if (ranges.tellp() > 0) {
+-    ranges << ",";
+-  }
+-  ranges << "{\"label\":" << JsonString(label)
+-         << ",\"address\":" << address << ",\"address_hex\":"
+-         << JsonString(Hex32(address)) << ",\"size\":" << size
+-         << ",\"data_hex\":" << JsonString(Hex(bytes.data(), bytes.size()))
+-         << "}";
++  AppendCapturedRange(ranges, address, label, bytes);
+   return true;
+ }
+ 
+@@ -284,15 +308,64 @@
+   return output.str();
+ }
+ 
+-std::string SemanticWriteRequest(const std::uint8_t* request,
+-                                 const GuestMemory& memory,
+-                                 std::size_t max_dereference_bytes,
+-                                 std::string& ranges_json,
+-                                 std::string& error) {
+-  if (request == nullptr) {
+-    error = "request pointer is null";
+-    return "{}";
+-  }
++bool CaptureWriteRanges(const std::uint8_t* request, const GuestMemory& memory,
++                        std::size_t max_dereference_bytes,
++                        std::ostringstream* ranges, std::string& error) {
++  const std::uint32_t num_views = ReadBe32(request + 16);
++  const std::uint32_t views_ptr = ReadBe32(request + 20);
++  if (num_views > kMaxViews) {
++    error = "write request view count exceeds ten";
++    return false;
++  }
++  if (num_views == 0) {
++    return true;
++  }
++  const std::size_t headers_size =
++      static_cast<std::size_t>(num_views) * kWriteViewHeaderSize;
++  if (headers_size > max_dereference_bytes) {
++    error = "write view headers exceed the observation limit";
++    return false;
++  }
++  std::vector<std::uint8_t> view_headers;
++  if (!ReadGuest(memory, views_ptr, headers_size, view_headers, error)) {
++    return false;
++  }
++  if (ranges != nullptr) {
++    AppendCapturedRange(*ranges, views_ptr, "write view headers", view_headers);
++  }
++  std::size_t remaining = max_dereference_bytes - headers_size;
++  for (std::uint32_t index = 0; index < num_views; ++index) {
++    const std::uint8_t* header =
++        view_headers.data() + static_cast<std::size_t>(index) *
++                                  kWriteViewHeaderSize;
++    const std::uint32_t view_id = ReadBe32(header);
++    const std::uint32_t property_count = ReadBe32(header + 4);
++    const std::uint32_t properties_ptr = ReadBe32(header + 8);
++    if (view_id == 0 || property_count == 0 || property_count > kMaxColumns) {
++      error = "write view requires a nonzero ID and 1..64 properties";
++      return false;
++    }
++    const std::size_t properties_size =
++        static_cast<std::size_t>(property_count) * kWritePropertySize;
++    if (properties_size > remaining) {
++      error = "write properties exceed the remaining observation limit";
++      return false;
++    }
++    std::vector<std::uint8_t> properties;
++    if (!ReadGuest(memory, properties_ptr, properties_size, properties, error)) {
++      return false;
++    }
++    if (ranges != nullptr) {
++      AppendCapturedRange(*ranges, properties_ptr,
++                          "write properties[" + std::to_string(index) + "]",
++                          properties);
++    }
++    remaining -= properties_size;
++  }
++  return true;
++}
++
++std::string SemanticWriteRequest(const std::uint8_t* request) {
+   const std::uint32_t session_object_ptr = ReadBe32(request);
+   const std::uint32_t padding = ReadBe32(request + 4);
+   const std::uint64_t xuid = ReadBe64(request + 8);
+@@ -305,46 +378,43 @@
+          << JsonString(Hex64(xuid)) << ",\"num_views\":" << num_views
+          << ",\"views_ptr\":" << views_ptr << "}";
+ 
+-  std::ostringstream ranges;
+-  if (num_views > kMaxViews) {
+-    error = "write request view count exceeds ten";
+-    ranges_json = ranges.str();
+-    return output.str();
+-  }
+-  std::vector<std::uint8_t> view_headers;
+-  const std::size_t headers_size =
+-      static_cast<std::size_t>(num_views) * kWriteViewHeaderSize;
+-  if (headers_size != 0) {
+-    if (!AppendRange(ranges, memory, views_ptr, headers_size,
+-                     "write view headers", max_dereference_bytes, error)) {
+-      ranges_json = ranges.str();
+-      return output.str();
+-    }
+-    if (!ReadGuest(memory, views_ptr, headers_size, view_headers, error)) {
+-      ranges_json = ranges.str();
+-      return output.str();
+-    }
+-  }
+-  for (std::uint32_t index = 0; index < num_views && error.empty(); ++index) {
+-    const std::uint8_t* header =
+-        view_headers.data() + static_cast<std::size_t>(index) *
+-                                  kWriteViewHeaderSize;
+-    const std::uint32_t column_count = ReadBe32(header + 4);
+-    const std::uint32_t columns_ptr = ReadBe32(header + 8);
+-    if (column_count == 0 || column_count > kMaxColumns) {
+-      error = "write view column count must be in 1..64";
+-      break;
+-    }
+-    AppendRange(ranges, memory, columns_ptr,
+-                static_cast<std::size_t>(column_count) * kWriteColumnSize,
+-                "write columns[" + std::to_string(index) + "]",
+-                max_dereference_bytes, error);
+-  }
+-  ranges_json = ranges.str();
+   return output.str();
+ }
+ 
++std::string SemanticSessionEndRequest(const std::uint8_t* request) {
++  std::ostringstream output;
++  output << "{\"session_object_ptr\":" << ReadBe32(request)
++         << ",\"flags\":" << ReadBe32(request + 4)
++         << ",\"session_nonce\":" << JsonString(Hex64(ReadBe64(request + 8))) << "}";
++  return output.str();
++}
++
+ }  // namespace
++
++bool ValidateTitleWriteRequest(const MessageRequest& request,
++                               std::uint64_t owner_xuid) noexcept {
++  try {
++    if (request.app != kXamStatsApp || request.message != kWriteStatsMessage ||
++        !IsKnownRequestSize(request.message, request.request_size)) {
++      return false;
++    }
++    std::vector<std::uint8_t> copied_request;
++    std::string error;
++    const std::uint8_t* data = request.request;
++    if (data == nullptr) {
++      if (!ReadGuest(request.guest_memory, request.request_address,
++                     request.request_size, copied_request, error)) {
++        return false;
++      }
++      data = copied_request.data();
++    }
++    return ReadBe32(data) != 0 && ReadBe64(data + 8) == owner_xuid &&
++           CaptureWriteRanges(data, request.guest_memory,
++                              kDefaultMaxDereferenceBytes, nullptr, error);
++  } catch (...) {
++    return false;
++  }
++}
+ 
+ bool CompiledWithObserveSupport() noexcept {
+   return kCompiledWithObserveSupport;
+@@ -446,55 +516,54 @@
+       if (!enabled) {
+         return false;
+       }
+-      if (request.request_size == 0 ||
+-          request.request_size > kMaxRawRequestBytes) {
+-        return WriteLineLocked(ErrorEvent("xam_request", "invalid raw request"));
+-      }
+       if (request.app != kXamStatsApp) {
+         return false;
+       }
+-      const std::uint32_t expected_size =
+-          request.message == kReadStatsMessage ? kReadRequestSize
+-                                               : kWriteRequestSize;
+       if (request.message != kReadStatsMessage &&
+           request.message != kWriteStatsMessage &&
+-          request.message != kFlushStatsMessage) {
++          request.message != kFlushStatsMessage &&
++          request.message != kSessionEndMessage) {
+         return false;
+       }
+ 
+       const std::uint8_t* request_data = request.request;
+       std::vector<std::uint8_t> copied_request;
+-      if (request_data == nullptr) {
+-        std::string read_error;
++      std::string capture_error;
++      if (!IsKnownRequestSize(request.message, request.request_size)) {
++        capture_error = "unexpected raw request size";
++        request_data = nullptr;
++      } else if (request_data == nullptr) {
+         if (!ReadGuest(request.guest_memory, request.request_address,
+-                       request.request_size, copied_request, read_error)) {
+-          return WriteLineLocked(ErrorEvent("xam_request", read_error));
++                       request.request_size, copied_request, capture_error)) {
++          request_data = nullptr;
++        } else {
++          request_data = copied_request.data();
+         }
+-        request_data = copied_request.data();
+       }
+ 
+       std::string parse_error;
+       std::string ranges_json;
+       std::string payload = "{}";
+-      if (request.request_size != expected_size) {
+-        parse_error = "request size " + std::to_string(request.request_size) +
+-                      " does not match expected " +
+-                      std::to_string(expected_size);
+-      } else if (request.message == kReadStatsMessage) {
++      if (request_data != nullptr && request.message == kReadStatsMessage) {
+         payload = SemanticReadRequest(
+             request_data, request.guest_memory,
+             config.max_dereference_bytes, ranges_json, parse_error);
+-      } else {
+-        payload = SemanticWriteRequest(
+-            request_data, request.guest_memory,
+-            config.max_dereference_bytes, ranges_json, parse_error);
++      } else if (request_data != nullptr && request.message == kWriteStatsMessage) {
++        payload = SemanticWriteRequest(request_data);
++        std::ostringstream ranges;
++        CaptureWriteRanges(request_data, request.guest_memory,
++                           config.max_dereference_bytes, &ranges, parse_error);
++        ranges_json = ranges.str();
++      } else if (request_data != nullptr && request.message == kSessionEndMessage) {
++        payload = SemanticSessionEndRequest(request_data);
+       }
+ 
+       std::ostringstream line;
+       line << "{\"schema_version\":" << kObserveSchemaVersion
+            << ",\"event\":\"xam_request\",\"timestamp_utc\":"
+            << JsonString(UtcNow()) << ",\"status\":"
+-           << JsonString(parse_error.empty() ? "observed" : "partial")
++           << JsonString(!capture_error.empty() ? "error" :
++                         (parse_error.empty() ? "observed" : "partial"))
+            << ",\"app\":" << request.app << ",\"message\":"
+            << request.message << ",\"message_hex\":"
+            << JsonString(Hex32(request.message)) << ",\"kind\":"
+@@ -507,10 +576,17 @@
+            << JsonString(Hex32(request.overlapped_address))
+            << ",\"request_size\":" << request.request_size
+            << ",\"request_hex\":"
+-           << JsonString(Hex(request_data, request.request_size))
++           << JsonString(request_data == nullptr
++                             ? std::string{}
++                             : Hex(request_data, request.request_size))
+            << ",\"payload\":" << payload << ",\"ranges\":["
+            << ranges_json << "]";
+-      if (!parse_error.empty()) {
++      if (request.trace_id != 0) {
++        line << ",\"trace_id\":" << request.trace_id;
++      }
++      if (!capture_error.empty()) {
++        line << ",\"error\":" << JsonString(capture_error);
++      } else if (!parse_error.empty()) {
+         line << ",\"error\":" << JsonString(parse_error);
+       }
+       line << "}";
+@@ -518,6 +594,35 @@
+     } catch (...) {
+       std::lock_guard<std::mutex> lock(mutex);
+       error = "unexpected exception while observing a request";
++      return false;
++    }
++  }
++
++  bool ObserveDispatch(const MessageDispatch& dispatch) noexcept {
++    try {
++      std::lock_guard<std::mutex> lock(mutex);
++      if (!enabled || dispatch.trace_id == 0 ||
++          (dispatch.message != kWriteStatsMessage &&
++           dispatch.message != kSessionEndMessage &&
++           dispatch.message != kFlushStatsMessage)) {
++        return false;
++      }
++      std::ostringstream line;
++      line << "{\"schema_version\":" << kObserveSchemaVersion
++           << ",\"event\":\"xam_dispatch\",\"timestamp_utc\":"
++           << JsonString(UtcNow()) << ",\"status\":\"observed\",\"trace_id\":"
++           << dispatch.trace_id << ",\"message\":" << dispatch.message
++           << ",\"kind\":" << JsonString(KindName(dispatch.message))
++           << ",\"dispatch_result\":" << dispatch.dispatch_result
++           << ",\"submitted_result\":";
++      if (dispatch.submitted_result.has_value()) {
++        line << *dispatch.submitted_result;
++      } else {
++        line << "null";
++      }
++      line << ",\"api_result\":" << dispatch.api_result << "}";
++      return WriteLineLocked(line.str());
++    } catch (...) {
+       return false;
+     }
+   }
+@@ -667,6 +772,10 @@
+   return impl_ != nullptr && impl_->ObserveRequest(request);
+ }
+ 
++bool Observer::observe_dispatch(const MessageDispatch& dispatch) noexcept {
++  return impl_ != nullptr && impl_->ObserveDispatch(dispatch);
++}
++
+ bool Observer::observe_result(const ResultCapture& result) noexcept {
+   return impl_ != nullptr && impl_->ObserveResult(result);
+ }
+diff --git a/src/xam/xam_msg.cpp b/src/xam/xam_msg.cpp
+--- a/src/xam/xam_msg.cpp
++++ b/src/xam/xam_msg.cpp
+@@ -61,11 +61,15 @@
+                                        u32 buffer_length,
+                                        [[maybe_unused]] XMSGSTARTIOREQUEST_UNKNOWNARG* unknown) {
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
+-  hleig_observe::ObserveMessageRequest(app, message, overlapped_ptr, buffer_ptr,
+-                                       buffer_length);
++  const u64 trace_id = hleig_observe::ObserveMessageRequest(
++      app, message, overlapped_ptr, buffer_ptr, buffer_length);
+ #endif
+   auto result =
+       CurrentXAM().GetAppManager().DispatchMessageAsync(app, message, buffer_ptr, buffer_length);
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++  const u32 dispatch_result = result;
++  std::optional<u32> submitted_result;
++#endif
+   if (result == kernel::X_E_NOTFOUND) {
+     REXXAM_ERROR("XMsgStartIORequestEx: app {:08X} undefined", app);
+     result = kernel::X_E_INVALIDARG;
+@@ -73,11 +77,18 @@
+   }
+   if (overlapped_ptr) {
+     CurrentTitle().overlapped_dispatcher.Complete(overlapped_ptr, {.result = result});
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++    submitted_result = result;
++#endif
+     result = kernel::X_ERROR_IO_PENDING;
+   }
+   if (result == kernel::X_ERROR_SUCCESS || result == kernel::X_ERROR_IO_PENDING) {
+     CurrentTitle().threads.GetCallingThread()->SetLastError(0);
+   }
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++  hleig_observe::ObserveMessageDispatch(trace_id, message, dispatch_result,
++                                       submitted_result, result);
++#endif
+   return result;
+ }
+ 
+diff --git a/src/xam/xam_observe.cpp b/src/xam/xam_observe.cpp
+--- a/src/xam/xam_observe.cpp
++++ b/src/xam/xam_observe.cpp
+@@ -5,12 +5,15 @@
+ #include "xam/xam_state.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdlib>
+ #include <cstdint>
+ #include <cstring>
+ #include <string>
+ 
+ #include <hleig_private_observe/observe_hook.h>
++#include <rex/kernel/types/status.h>
++#include <rex/memory/virtual_memory.h>
+ 
+ #if defined(__ANDROID__)
+ #include <sys/system_properties.h>
+@@ -22,6 +25,7 @@
+ constexpr std::uint64_t kGuestAddressSpaceSize = UINT64_C(1) << 32;
+ constexpr std::uint32_t kStatsViewSize = 16;
+ constexpr std::uint32_t kMaxStatsViews = 10;
++constexpr std::uint32_t kIgnitionTitleId = 0x58410A7B;
+ constexpr std::uint64_t kSyntheticLocalXuid =
+     UINT64_C(0xB13EBABEBABEBABE);
+ constexpr std::uint32_t kLeaderboardPrivilegeCommunication = 251;
+@@ -71,6 +75,7 @@
+   return requested;
+ }
+ 
++template <bool CheckProtection>
+ bool ReadGuestRange(void* context, std::uint32_t address,
+                     std::uint8_t* output, std::size_t size) noexcept {
+   if (context == nullptr || output == nullptr || address == 0 || size == 0) {
+@@ -97,6 +102,26 @@
+     }
+     const std::uint8_t* source =
+         title.membase.TranslateVirtual<const std::uint8_t*>(current);
++    if constexpr (CheckProtection) {
++      // The title's binding owns both the guest heap and the host translation.
++      // Probe the backing OS mapping as well because heap membership alone
++      // does not mean that the particular guest page is readable.
++      const std::uintptr_t page_mask = rex::memory::GetPageSize() - 1;
++      const auto host = reinterpret_cast<std::uintptr_t>(source);
++      const auto offset = static_cast<std::size_t>(host & page_mask);
++      auto* page = reinterpret_cast<void*>(host & ~page_mask);
++      std::size_t accessible = 0;
++      rex::memory::PageAccess access{};
++      if (source == nullptr ||
++          title.membase.TranslateVirtual<const std::uint8_t*>(last) !=
++              source + chunk - 1 ||
++          !rex::memory::QueryProtect(page, accessible, access) ||
++          (access != rex::memory::PageAccess::kReadOnly &&
++           access != rex::memory::PageAccess::kReadWrite) ||
++          offset > accessible || chunk > accessible - offset) {
++        return false;
++      }
++    }
+     std::memcpy(output + consumed, source, chunk);
+     consumed += chunk;
+   }
+@@ -104,10 +129,10 @@
+ }
+ 
+ hleig_private_observe::GuestMemory GuestMemoryFor(
+-    const XAMTitle& title) noexcept {
++    const XAMTitle& title, bool check_protection = false) noexcept {
+   hleig_private_observe::GuestMemory memory;
+   memory.context = const_cast<XAMTitle*>(&title);
+-  memory.read = &ReadGuestRange;
++  memory.read = check_protection ? &ReadGuestRange<true> : &ReadGuestRange<false>;
+   return memory;
+ }
+ 
+@@ -125,14 +150,24 @@
+   }
+ }
+ 
++bool GenuineWriteCaptureEnabled(const XAMState& state) {
++  static const bool requested = [] {
++    const std::string value = GetRuntimeSetting(
++        "HLEIG_XAM_GENUINE_WRITE_TRACE", "debug.hleig.xam_genuine_write_trace");
++    return value == "1" || value == "true" || value == "TRUE";
++  }();
++  return requested && state.GetTitleID() == kIgnitionTitleId &&
++         ProfileOnlinePolicyEnabled();
++}
++
+ bool HasStatsResultShape(const XAMTitle& title, std::uint32_t buffer_address,
+                          std::uint32_t buffer_size) noexcept {
+   if (buffer_size < 8) {
+     return false;
+   }
+   std::uint8_t header[8]{};
+-  if (!ReadGuestRange(const_cast<XAMTitle*>(&title), buffer_address, header,
+-                      sizeof(header))) {
++  if (!ReadGuestRange<false>(const_cast<XAMTitle*>(&title), buffer_address,
++                             header, sizeof(header))) {
+     return false;
+   }
+   const auto read_be32 = [](const std::uint8_t* data) {
+@@ -156,23 +191,29 @@
+ 
+ }  // namespace
+ 
+-void ObserveMessageRequest(u32 app, u32 message, u32 overlapped_address,
+-                           u32 request_address,
+-                           u32 request_size) noexcept {
++u64 ObserveMessageRequest(u32 app, u32 message, u32 overlapped_address,
++                          u32 request_address, u32 request_size) noexcept {
+   try {
+     if (app != hleig_private_observe::kXamStatsApp ||
+         (message != hleig_private_observe::kReadStatsMessage &&
+          message != hleig_private_observe::kWriteStatsMessage &&
+-         message != hleig_private_observe::kFlushStatsMessage)) {
+-      return;
++         message != hleig_private_observe::kFlushStatsMessage &&
++         message != hleig_private_observe::kSessionEndMessage)) {
++      return 0;
+     }
+     XAMState* state = FindCurrentXAM();
+     if (state == nullptr) {
+-      return;
++      return 0;
+     }
+     auto& observer = ObserverInstance();
+     if (!observer.enabled()) {
+-      return;
++      return 0;
++    }
++    const bool trace_dispatch =
++        message != hleig_private_observe::kReadStatsMessage &&
++        GenuineWriteCaptureEnabled(*state);
++    if (!trace_dispatch && message == hleig_private_observe::kSessionEndMessage) {
++      return 0;
+     }
+     const XAMTitle& title = state->GetTitle();
+     hleig_private_observe::MessageRequest request;
+@@ -181,9 +222,49 @@
+     request.request_size = request_size;
+     request.request_address = request_address;
+     request.overlapped_address = overlapped_address;
+-    request.guest_memory = GuestMemoryFor(title);
+-    (void)observer.observe_request(request);
+-  } catch (...) {
++    request.guest_memory = GuestMemoryFor(title, trace_dispatch);
++    if (trace_dispatch) {
++      static std::atomic<u64> next_trace_id{1};
++      request.trace_id = next_trace_id.fetch_add(1, std::memory_order_relaxed);
++    }
++    return observer.observe_request(request) ? request.trace_id : 0;
++  } catch (...) {
++    return 0;
++  }
++}
++
++void ObserveMessageDispatch(u64 trace_id, u32 message, u32 dispatch_result,
++                            std::optional<u32> submitted_result,
++                            u32 api_result) noexcept {
++  if (trace_id == 0) {
++    return;
++  }
++  try {
++    (void)ObserverInstance().observe_dispatch(
++        {trace_id, message, dispatch_result, submitted_result, api_result});
++  } catch (...) {
++  }
++}
++
++std::optional<u32> TryAcknowledgeCapturedWrite(u32 request_address,
++                                             u32 request_size) noexcept {
++  try {
++    XAMState* state = FindCurrentXAM();
++    if (state == nullptr || !GenuineWriteCaptureEnabled(*state)) {
++      return std::nullopt;
++    }
++    hleig_private_observe::MessageRequest request;
++    request.app = hleig_private_observe::kXamStatsApp;
++    request.message = hleig_private_observe::kWriteStatsMessage;
++    request.request_address = request_address;
++    request.request_size = request_size;
++    request.guest_memory = GuestMemoryFor(state->GetTitle(), true);
++    return hleig_private_observe::ValidateTitleWriteRequest(
++               request, kSyntheticLocalXuid)
++               ? kernel::X_E_SUCCESS
++               : kernel::X_E_INVALIDARG;
++  } catch (...) {
++    return std::nullopt;
+   }
+ }
+ 
+diff --git a/src/xam/xam_observe.h b/src/xam/xam_observe.h
+--- a/src/xam/xam_observe.h
++++ b/src/xam/xam_observe.h
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++
++#include <optional>
+ 
+ #include <rex/types.h>
+ 
+@@ -8,8 +10,13 @@
+ 
+ // Observation-only entry points. Callers must discard any return state and
+ // keep the original XAM result, overlapped completion and guest bytes intact.
+-void ObserveMessageRequest(u32 app, u32 message, u32 overlapped_address,
+-                           u32 request_address, u32 request_size) noexcept;
++u64 ObserveMessageRequest(u32 app, u32 message, u32 overlapped_address,
++                          u32 request_address, u32 request_size) noexcept;
++void ObserveMessageDispatch(u64 trace_id, u32 message, u32 dispatch_result,
++                            std::optional<u32> submitted_result,
++                            u32 api_result) noexcept;
++std::optional<u32> TryAcknowledgeCapturedWrite(u32 request_address,
++                                             u32 request_size) noexcept;
+ void ObserveEnumerateResult(u32 buffer_address, u32 buffer_size) noexcept;
+ u32 ApplyProfileOnlineSigninGate(u32 user_index, u32 native_state,
+                                  const char* source,

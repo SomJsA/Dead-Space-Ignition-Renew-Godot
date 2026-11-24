@@ -1,0 +1,277 @@
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -15,6 +15,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <format>
+ #include <iterator>
+@@ -62,24 +63,47 @@
+ namespace {
+ 
+ enum class DrawIdentityProbeMode {
+-  kOff, kUnique, kFrameCapture, kBoardDependencies, kPacketOrigin, kResolveCoverage, kStripMerge
++  kOff, kUnique, kFrameCapture, kBoardDependencies, kPacketOrigin, kResolveCoverage, kStripMerge,
++  kTemporalBoard
+ };
++
++#if REX_PLATFORM_ANDROID
++struct TemporalDrawCapture {
++  FILE* file = nullptr;
++  bool attempted = false;
++
++  ~TemporalDrawCapture() { Close(); }
++
++  void Close() {
++    if (file) {
++      std::fclose(file);
++      file = nullptr;
++    }
++  }
++};
++thread_local TemporalDrawCapture temporal_draw_capture;
++#endif
+ 
+ bool HasResolveCoverage(DrawIdentityProbeMode mode) {
+   return mode == DrawIdentityProbeMode::kResolveCoverage ||
+-         mode == DrawIdentityProbeMode::kStripMerge;
++         mode == DrawIdentityProbeMode::kStripMerge ||
++         mode == DrawIdentityProbeMode::kTemporalBoard;
+ }
+ 
+ DrawIdentityProbeMode GetDrawIdentityProbeMode(u64 frame) {
+ #if REX_PLATFORM_ANDROID
+-  constexpr u64 kCaptureFrames = 2;
+   constexpr u32 kMaxRowsPerFrame = 4096;
+   char enabled[PROP_VALUE_MAX] = {};
+   __system_property_get("debug.hleig.draw_identity", enabled);
+   static thread_local u64 arm_frame = 0;
+   static thread_local u64 last_frame = 0;
+   static thread_local u32 rows = 0;
+-  if (enabled[0] < '2' || enabled[0] > '6') {
++  auto& temporal = temporal_draw_capture;
++  if (enabled[0] != '7') {
++    temporal.Close();
++    temporal.attempted = false;
++  }
++  if (enabled[0] < '2' || enabled[0] > '7') {
+     arm_frame = 0;
+     return enabled[0] == '1' ? DrawIdentityProbeMode::kUnique : DrawIdentityProbeMode::kOff;
+   }
+@@ -87,7 +111,28 @@
+     arm_frame = frame;
+   }
+   // The property can change partway through a frame. Capture the next complete frames.
+-  if (frame <= arm_frame || frame - arm_frame > kCaptureFrames) {
++  const u64 capture_frames = enabled[0] == '7' ? 5 : 2;
++  if (frame <= arm_frame || frame - arm_frame > capture_frames) {
++    if (enabled[0] == '7' && temporal.file) {
++      std::fprintf(temporal.file, " I HLEIG-DRAWID: kind=capture_end last_frame=%llu\n",
++                   static_cast<unsigned long long>(arm_frame + capture_frames));
++      temporal.Close();
++    }
++    return DrawIdentityProbeMode::kOff;
++  }
++  if (enabled[0] == '7' && !temporal.attempted) {
++    temporal.attempted = true;
++    char path[PROP_VALUE_MAX] = {};
++    if (__system_property_get("debug.hleig.draw_capture_path", path)) {
++      temporal.file = std::fopen(path, "w");
++    }
++    if (temporal.file) {
++      std::setvbuf(temporal.file, nullptr, _IOFBF, 256 * 1024);
++    } else {
++      __android_log_print(ANDROID_LOG_ERROR, "HLEIG-DRAWID", "temporal capture file open failed");
++    }
++  }
++  if (enabled[0] == '7' && !temporal.file) {
+     return DrawIdentityProbeMode::kOff;
+   }
+   if (frame != last_frame) {
+@@ -105,13 +150,21 @@
+     if (enabled[0] == '6') {
+       return DrawIdentityProbeMode::kStripMerge;
+     }
++    if (enabled[0] == '7') {
++      return DrawIdentityProbeMode::kTemporalBoard;
++    }
+     return enabled[0] == '3' ? DrawIdentityProbeMode::kBoardDependencies
+                              : DrawIdentityProbeMode::kFrameCapture;
+   }
+   if (rows == kMaxRowsPerFrame) {
+     ++rows;
+-    __android_log_print(ANDROID_LOG_WARN, "HLEIG-DRAWID", "kind=truncated frame=%llu rows=%u",
+-                        static_cast<unsigned long long>(frame), kMaxRowsPerFrame);
++    if (temporal.file) {
++      std::fprintf(temporal.file, " I HLEIG-DRAWID: kind=truncated frame=%llu rows=%u\n",
++                   static_cast<unsigned long long>(frame), kMaxRowsPerFrame);
++    } else {
++      __android_log_print(ANDROID_LOG_WARN, "HLEIG-DRAWID", "kind=truncated frame=%llu rows=%u",
++                          static_cast<unsigned long long>(frame), kMaxRowsPerFrame);
++    }
+   }
+   return DrawIdentityProbeMode::kOff;
+ #else
+@@ -122,6 +175,11 @@
+ 
+ void DrawIdentityProbeLog(u64 frame, const char* kind, const std::string& message) {
+ #if REX_PLATFORM_ANDROID
++  if (FILE* file = temporal_draw_capture.file) {
++    std::fprintf(file, " I HLEIG-DRAWID: kind=%s frame=%llu %s\n", kind,
++                 static_cast<unsigned long long>(frame), message.c_str());
++    return;
++  }
+   __android_log_print(ANDROID_LOG_INFO, "HLEIG-DRAWID", "kind=%s frame=%llu %s", kind,
+                       static_cast<unsigned long long>(frame), message.c_str());
+ #else
+@@ -1941,7 +1999,8 @@
+         registers.Get<xenos::reg::RB_STENCILREFMASK>().value,
+         registers.Get<xenos::reg::RB_STENCILREFMASK>(xenos::Register::RB_STENCILREFMASK_BF).value);
+   }
+-  const bool strip_probe = probe_mode == DrawIdentityProbeMode::kStripMerge;
++  const bool temporal_probe = probe_mode == DrawIdentityProbeMode::kTemporalBoard;
++  const bool strip_probe = probe_mode == DrawIdentityProbeMode::kStripMerge || temporal_probe;
+   const bool board_dependencies =
+       (probe_mode == DrawIdentityProbeMode::kBoardDependencies || strip_probe) &&
+       last_update_render_pass_key_.key == 0x8D &&
+@@ -1979,6 +2038,30 @@
+     if (complete) {
+       message += texture_ranges;
+     }
++  }
++  if (temporal_probe && board_dependencies) {
++    using xenos::Register;
++    constexpr Register kStateRegisters[] = {
++        Register::RB_COLORCONTROL, Register::RB_BLENDCONTROL0, Register::RB_BLENDCONTROL1,
++        Register::RB_BLENDCONTROL2, Register::RB_BLENDCONTROL3,
++        Register::RB_BLEND_RED, Register::RB_BLEND_GREEN, Register::RB_BLEND_BLUE,
++        Register::RB_BLEND_ALPHA, Register::RB_ALPHA_REF, Register::RB_MODECONTROL,
++        Register::PA_SU_POLY_OFFSET_FRONT_SCALE, Register::PA_SU_POLY_OFFSET_FRONT_OFFSET,
++        Register::PA_SU_POLY_OFFSET_BACK_SCALE, Register::PA_SU_POLY_OFFSET_BACK_OFFSET,
++        Register::SQ_PROGRAM_CNTL, Register::SQ_CONTEXT_MISC, Register::SQ_VS_CONST,
++        Register::SQ_PS_CONST, Register::VGT_DMA_SIZE, Register::VGT_INDX_OFFSET,
++        Register::VGT_MIN_VTX_INDX, Register::VGT_MAX_VTX_INDX,
++    };
++    std::array<u32, std::size(kStateRegisters)> state{};
++    for (size_t i = 0; i < state.size(); ++i) {
++      state[i] = registers[kStateRegisters[i]];
++    }
++    std::string identity = std::format(
++        "pm4_addr={:08X} fixed_state={:016X}",
++        command_processor_.GetDrawPacketOrigin().physical_address,
++        XXH3_64bits(state.data(), sizeof(state)));
++    texture_cache.AppendDrawTextureGenerations(identity, used_texture_mask);
++    DrawIdentityProbeLog(frame, "texture_generation", identity);
+   }
+   DrawIdentityProbeLog(frame, "draw", message);
+   return shadow_result;
+diff --git a/src/gpu/xenos/vulkan/texture_cache.cpp b/src/gpu/xenos/vulkan/texture_cache.cpp
+--- a/src/gpu/xenos/vulkan/texture_cache.cpp
++++ b/src/gpu/xenos/vulkan/texture_cache.cpp
+@@ -653,6 +653,41 @@
+   }
+ }
+ 
++void VulkanTextureCache::AppendDrawTextureGenerations(std::string& message,
++                                                       u32 used_texture_mask) const {
++  std::string generations;
++  u32 index;
++  bool complete = true;
++  while (rex::bit_scan_forward(used_texture_mask, &index)) {
++    used_texture_mask &= ~(UINT32_C(1) << index);
++    const TextureBinding* binding = GetValidTextureBinding(index);
++    if (!binding || binding->key.dimension == xenos::DataDimension::k3D ||
++        (!binding->texture && !binding->texture_signed)) {
++      complete = false;
++      break;
++    }
++    const VulkanTexture* texture = static_cast<const VulkanTexture*>(binding->texture);
++    const VulkanTexture* texture_signed =
++        static_cast<const VulkanTexture*>(binding->texture_signed);
++    const u64 unsigned_generation = texture ? texture->GetContentGeneration() : 0;
++    const u64 signed_generation = texture_signed ? texture_signed->GetContentGeneration() : 0;
++    if ((texture && !unsigned_generation) || (texture_signed && !signed_generation)) {
++      complete = false;
++      break;
++    }
++    if (!generations.empty()) {
++      generations += ',';
++    }
++    generations += std::format("{}:{:X}:{:X}", index, unsigned_generation, signed_generation);
++    if (generations.size() > 750) {
++      complete = false;
++      break;
++    }
++  }
++  message += complete ? " complete=1 generations=" : " complete=0 generations=";
++  message += complete && !generations.empty() ? generations : "none";
++}
++
+ bool VulkanTextureCache::DescribeCompositionTexture(u32 index, VkBufferCopy& copy,
+                                                     std::string& metadata) const {
+   const TextureBinding* binding = GetValidTextureBinding(index);
+@@ -1294,6 +1329,9 @@
+ bool VulkanTextureCache::LoadHostTextureDataFromResidentMemory(Texture& texture, bool load_base,
+                                                                bool load_mips) {
+   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
++#if REX_PLATFORM_ANDROID
++  vulkan_texture.SetContentGeneration(0);
++#endif
+   TextureKey texture_key = vulkan_texture.GetKey();
+ 
+   const HostFormatPair& host_format_pair = GetHostFormatPair(texture_key);
+@@ -1829,6 +1867,9 @@
+     copy_region.imageExtent.depth = std::max(depth >> level, UINT32_C(1));
+   }
+ 
++#if REX_PLATFORM_ANDROID
++  vulkan_texture.SetContentGeneration(++texture_content_generation_);
++#endif
+   return true;
+ }
+ 
+diff --git a/src/gpu/xenos/vulkan/texture_cache.h b/src/gpu/xenos/vulkan/texture_cache.h
+--- a/src/gpu/xenos/vulkan/texture_cache.h
++++ b/src/gpu/xenos/vulkan/texture_cache.h
+@@ -92,6 +92,7 @@
+   void LogDrawTextureBindings(const char* stage, u64 shader_hash, u32 used_texture_mask);
+ #if REX_PLATFORM_ANDROID
+   void AppendDrawTextureRanges(std::string& message, u32 used_texture_mask) const;
++  void AppendDrawTextureGenerations(std::string& message, u32 used_texture_mask) const;
+   bool DescribeCompositionTexture(u32 index, VkBufferCopy& copy, std::string& metadata) const;
+   VkImageView GetBoardCompositionView(u32 index) const;
+ #endif
+@@ -221,6 +222,10 @@
+ 
+     VkImage GetImage() const { return image_; }
+     bool IsTransferSourceSupported() const { return transfer_source_supported_; }
++#if REX_PLATFORM_ANDROID
++    u64 GetContentGeneration() const { return GetOutdatedMask() ? 0 : content_generation_; }
++    void SetContentGeneration(u64 generation) { content_generation_ = generation; }
++#endif
+ 
+     /**
+      * Sets the usage without a transition, the caller inserts the barrier.
+@@ -281,6 +286,9 @@
+     VkImage image_;
+     VmaAllocation allocation_;
+     bool transfer_source_supported_ = false;
++#if REX_PLATFORM_ANDROID
++    u64 content_generation_ = 0;
++#endif
+ 
+     Usage usage_ = Usage::kUndefined;
+ 
+@@ -346,6 +354,9 @@
+   xenos::ClampMode NormalizeClampMode(xenos::ClampMode clamp_mode) const;
+ 
+   VulkanCommandProcessor& command_processor_;
++#if REX_PLATFORM_ANDROID
++  u64 texture_content_generation_ = 0;
++#endif
+   VkPipelineStageFlags guest_shader_pipeline_stages_;
+ 
+   // VMA suballocates because some drivers limit allocations to 4096.

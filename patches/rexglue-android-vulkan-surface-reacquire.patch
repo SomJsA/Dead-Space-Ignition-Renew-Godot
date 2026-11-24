@@ -1,0 +1,88 @@
+--- a/src/gpu/xenos/CMakeLists.txt
++++ b/src/gpu/xenos/CMakeLists.txt
+@@ -205,7 +205,7 @@
+           Vulkan::Headers
+ )
+ if (ANDROID)
+-  target_link_libraries(rexgpu-xenos-vulkan PRIVATE log)
++  target_link_libraries(rexgpu-xenos-vulkan PRIVATE log android SDL3::SDL3)
+ endif ()
+ 
+ if (REXGLUE_GPU_D3D12)
+--- a/src/gpu/xenos/host/presenter.cpp
++++ b/src/gpu/xenos/host/presenter.cpp
+@@ -170,7 +170,15 @@
+         IsPaintConnectionVsyncStale(surface_paint_connection_vsync_, driver_.IsVSyncEnabled())) {
+       surface_paint_connection_state_ = SurfacePaintConnectionState::kConnectedOutdated;
+     }
+-    if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
++    bool needs_reconnection =
++        surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated;
++#if REX_PLATFORM_ANDROID
++    // The SDL native window property may be empty during activity recreation.
++    needs_reconnection |=
++        surface_->GetType() == gpu::Surface::kTypeIndexAndroidWindow &&
++        surface_paint_connection_state_ == SurfacePaintConnectionState::kUnconnectedRetryAtStateChange;
++#endif
++    if (needs_reconnection) {
+       UpdateSurfacePaintConnectionFromUIThread(nullptr, false);
+     }
+     if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+--- a/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
++++ b/src/gpu/xenos/host/vulkan/vulkan_presenter.cpp
+@@ -39,6 +39,7 @@
+ #include <rex/utility.h>
+ #endif
+ #if REX_PLATFORM_ANDROID
++#include <SDL3/SDL_video.h>
+ #include <android/native_window.h>
+ #include <android/log.h>
+ #endif
+@@ -683,13 +684,33 @@
+ #if REX_PLATFORM_ANDROID
+       case gpu::Surface::kTypeIndexAndroidWindow: {
+         auto& android_surface = static_cast<const gpu::NativeSurface&>(new_surface);
++        auto* sdl_window = static_cast<SDL_Window*>(android_surface.GetWindow().sdl);
++        if (!sdl_window) {
++          return SurfacePaintConnectResult::kFailureSurfaceUnusable;
++        }
++        const SDL_PropertiesID properties = SDL_GetWindowProperties(sdl_window);
++        if (!properties || !SDL_LockProperties(properties)) {
++          return SurfacePaintConnectResult::kFailure;
++        }
++        auto* native_window = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
++            properties, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
++        // SDL clears the property before dropping its Android window reference.
++        // Keep our own reference across Vulkan creation after unlocking the properties.
++        if (native_window) {
++          ANativeWindow_acquire(native_window);
++        }
++        SDL_UnlockProperties(properties);
++        if (!native_window) {
++          return SurfacePaintConnectResult::kFailure;
++        }
+         VkAndroidSurfaceCreateInfoKHR surface_create_info;
+         surface_create_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+         surface_create_info.pNext = nullptr;
+         surface_create_info.flags = 0;
+-        surface_create_info.window = static_cast<ANativeWindow*>(android_surface.GetHWND());
++        surface_create_info.window = native_window;
+         vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
+             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
++        ANativeWindow_release(native_window);
+ #if REX_PLATFORM_ANDROID
+         __android_log_print(ANDROID_LOG_INFO, "HLEIG-VK", "vkCreateAndroidSurfaceKHR result=%d",
+                              static_cast<int>(vulkan_surface_create_result));
+@@ -722,8 +743,10 @@
+     if (paint_context_.swapchain == VK_NULL_HANDLE) {
+       ifn.vkDestroySurfaceKHR(instance, paint_context_.vulkan_surface, nullptr);
+       paint_context_.vulkan_surface = VK_NULL_HANDLE;
+-      return surface_unusable ? SurfacePaintConnectResult::kFailureSurfaceUnusable
+-                              : SurfacePaintConnectResult::kFailure;
++      // The Android window can be replaced when the activity regains its surface.
++      return surface_unusable && surface_type != gpu::Surface::kTypeIndexAndroidWindow
++                 ? SurfacePaintConnectResult::kFailureSurfaceUnusable
++                 : SurfacePaintConnectResult::kFailure;
+     }
+   }
+ 

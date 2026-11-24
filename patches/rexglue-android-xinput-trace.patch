@@ -1,0 +1,59 @@
+--- a/src/xam/CMakeLists.txt
++++ b/src/xam/CMakeLists.txt
+@@ -89,6 +89,8 @@
+   if (WIN32)
+     target_link_libraries(${xam_target} PRIVATE ws2_32)
+     target_compile_definitions(${xam_target} PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
++  elseif (ANDROID)
++    target_link_libraries(${xam_target} PRIVATE log)
+   endif ()
+ endforeach ()
+ if (APPLE)
+--- a/src/xam/xam_input.cpp
++++ b/src/xam/xam_input.cpp
+@@ -18,7 +18,13 @@
+ #include <rex/memory/mapped_ptr.h>
+ #include <rex/kernel/title_runtime.h>
+ #include <rex/kernel/types/status.h>
++#include <rex/platform.h>
+ #include <rex/types.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
+ 
+ #include "xam/input_convert.h"
+ #include <rex/kernel/thread_state.h>
+@@ -140,6 +146,31 @@
+   if (input_state) {
+     X_INPUT_STATE* out = input_state;
+     *out = ToXInputState(*result);
++#if REX_PLATFORM_ANDROID
++    static const bool trace_axes = [] {
++      char enabled[PROP_VALUE_MAX] = {};
++      return __system_property_get("debug.hleig.input_axes", enabled) > 0 && enabled[0] == '1';
++    }();
++    if (trace_axes) {
++      struct Axes {
++        i16 x = 0;
++        i16 y = 0;
++        u16 buttons = 0;
++        bool seen = false;
++      };
++      static thread_local std::array<Axes, rex::hid::IInputSystem::kMaxUsers> last_axes{};
++      auto& previous = last_axes[actual_user_index];
++      const i16 x = result->state.thumb_lx;
++      const i16 y = result->state.thumb_ly;
++      const u16 buttons = result->state.buttons;
++      if (!previous.seen || x != previous.x || y != previous.y || buttons != previous.buttons) {
++        __android_log_print(ANDROID_LOG_INFO, "HLEIG-XAM-INPUT",
++                            "user=%u buttons=%04X left_x=%d left_y=%d", actual_user_index,
++                            static_cast<unsigned>(buttons), static_cast<int>(x), static_cast<int>(y));
++        previous = {x, y, buttons, true};
++      }
++    }
++#endif
+   }
+   return kernel::X_ERROR_SUCCESS;
+ }

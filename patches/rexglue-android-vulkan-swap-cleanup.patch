@@ -1,0 +1,21 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 98e46d7..603d19a 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -2226,6 +2226,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+         frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_width_unscaled,
+         frontbuffer_height_unscaled, static_cast<u32>(frontbuffer_format));
+     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
++    EndSubmission(true);
+     return;
+   }
+   // Swap textures may be allocation padded, so the swap packet frontbuffer region is preferred.
+@@ -2815,7 +2816,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
+             "stage=guest_refresh frame=%u result=%s submission_commands_closed=1",
+             black_frame_probe_swap_index,
+             refresh_submission_succeeded ? "submitted" : "submit_failed");
+-        return true;
++        return refresh_submission_succeeded;
+       });
+ 
+   VulkanBlackFrameProbeLog("stage=guest_publish frame=%u display=%ux%u",

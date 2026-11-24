@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "xbox360-text-write.schema.json",
+  "title": "Xbox 360 STZ capacity-preserving text write mapping",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "encoding",
+    "replacements"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "encoding": {
+      "enum": [
+        "utf-8",
+        "utf8",
+        "utf-16",
+        "utf-16-be",
+        "utf16-be",
+        "utf-16-le",
+        "utf16-le"
+      ]
+    },
+    "source_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "replacements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "text"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[0-9A-Fa-f]{8}$"
+          },
+          "text": {
+            "type": "string",
+            "not": {
+              "pattern": "\\u0000"
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,80 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'com.hleig.xbox360'
+    compileSdkVersion 35
+    ndkVersion = '29.0.14206865'
+
+    defaultConfig {
+        applicationId = 'com.hleig.xbox360'
+        minSdkVersion 26
+        targetSdkVersion 35
+        versionCode 2
+        versionName '0.2-android-launcher'
+        def labBuild = providers.gradleProperty('hleigLab').isPresent()
+        def roomAudit = providers.gradleProperty('hleigRoomAudit').isPresent()
+        def remoteLeaderboard = providers.gradleProperty('hleigRemoteLeaderboard').isPresent()
+        def presetToken = remoteLeaderboard
+                ? providers.environmentVariable('HLEIG_REMOTE_PRESET_TOKEN').getOrElse('') : ''
+        buildConfigField 'String', 'HLEIG_LEADERBOARD_PRESET_TOKEN', groovy.json.JsonOutput.toJson(presetToken)
+        buildConfigField 'boolean', 'HLEIG_ROOM_AUDIT', roomAudit.toString()
+        resValue 'bool', 'has_remote_leaderboard', remoteLeaderboard.toString()
+        manifestPlaceholders = [hleigAllowBackup: (labBuild || remoteLeaderboard) ? 'false' : 'true',
+                                hleigLeaderboardCleartext: remoteLeaderboard.toString()]
+        if (labBuild) {
+            applicationId 'com.hleig.xbox360.leaderboardlab'
+        } else if (remoteLeaderboard) {
+            applicationId 'com.hleig.xbox360.internal'
+            versionCode 12
+            versionName = roomAudit ? '0.12-xbox360-zh-cn-audit' : '0.12-xbox360-zh-cn'
+        } else if (providers.gradleProperty('hleigPreview').isPresent()) {
+            applicationId 'com.hleig.xbox360.preview'
+            versionCode 4
+            versionName '0.4-xbox360-zh-cn-preview'
+        }
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    sourceSets {
+        main {
+            jniLibs.setSrcDirs([providers.gradleProperty('hleigNativeDir').getOrElse('src/main/jniLibs')])
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // ReXGlue loads provider modules by path at runtime, so Android must
+            // extract the native libraries instead of leaving them compressed in the APK.
+            useLegacyPackaging = true
+        }
+    }
+
+    buildTypes {
+        automation {
+            initWith debug
+            debuggable true
+            signingConfig signingConfigs.debug
+        }
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    testImplementation 'junit:junit:4.13.2'
+}

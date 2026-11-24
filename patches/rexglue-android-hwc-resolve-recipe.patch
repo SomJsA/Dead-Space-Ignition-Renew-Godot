@@ -1,0 +1,127 @@
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1306,21 +1306,40 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+       u32 rows;
+       u32 pitch_tiles;
+       resolve_info.GetCopyEDRAMTileSpan(base_tiles, row_length_tiles, rows, pitch_tiles);
++      std::string recipe;
++      if (copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage) {
++        const bool depth = resolve_info.IsCopyingDepth();
++        const auto edram = depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
++        const auto& coordinates = resolve_info.coordinate_info;
++        const auto& dest = resolve_info.copy_dest_coordinate_info;
++        recipe = std::format(
++            " copy_control={:08X} dest_info={:08X} src_origin={} src_format={} src_msaa={} "
++            "sample_select={} rect_8={},{},{},{} dest_xy_8={},{} dest_wh_32={},{} scale={},{}",
++            resolve_info.rb_copy_control.value, resolve_info.copy_dest_info.value,
++            depth ? resolve_info.depth_original_base : resolve_info.color_original_base,
++            edram.format, 1u << static_cast<u32>(edram.msaa_samples),
++            static_cast<u32>(dest.copy_sample_select), coordinates.edram_offset_x_div_8,
++            coordinates.edram_offset_y_div_8, coordinates.width_div_8, resolve_info.height_div_8,
++            dest.offset_x_div_8, dest.offset_y_div_8, dest.pitch_aligned_div_32,
++            dest.height_aligned_div_32, GetDrawResolutionScaleX(), GetDrawResolutionScaleY());
++      }
+       DrawIdentityProbeLog(
+           frame, "resolve",
+           std::format("mode=copy shader={} src=edram dst=guest:{:08X} extent={:08X}/{:08X} "
+-                      "tiles={} row={} rows={} pitch={} rects=1",
++                      "tiles={} row={} rows={} pitch={} rects=1{}",
+                       static_cast<u32>(copy_shader), resolve_info.copy_dest_base,
+                       resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+-                      base_tiles, row_length_tiles, rows, pitch_tiles));
++                      base_tiles, row_length_tiles, rows, pitch_tiles, recipe));
+     }
+     if (copy_shader != draw_state::ResolveCopyShaderIndex::kUnknown) {
+       const draw_state::ResolveCopyShaderTraits& copy_shader_info =
+           draw_state::kResolveCopyShaderInfo[static_cast<size_t>(copy_shader)];
+       bool direct_resolved = false;
+       if (GetPath() == Path::kHostRenderTargets) {
++        const bool log_resolve_ownership = copy_probe_mode == DrawIdentityProbeMode::kResolveCoverage;
+         if (command_processor_.GetXenosSettings().direct_host_resolve.Get()) {
+-          direct_resolved = TryDirectResolve(resolve_info, copy_shader, draw_resolution_scaled);
++          direct_resolved =
++              TryDirectResolve(resolve_info, copy_shader, draw_resolution_scaled, log_resolve_ownership);
+           if (direct_resolved) {
+             ++direct_resolve_success_count_;
+           } else {
+@@ -1333,7 +1352,8 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+           u32 dump_rows;
+           u32 dump_pitch;
+           resolve_info.GetCopyEDRAMTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+-          if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
++          if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                 log_resolve_ownership)) {
+             REXGPU_FAIL(false,
+                         "VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+           }
+@@ -6102,7 +6122,8 @@ VkPipeline VulkanRenderTargetCache::GetDirectResolvePipeline(DirectResolvePipeli
+ 
+ bool VulkanRenderTargetCache::TryDirectResolve(const draw_state::ResolveRequest& resolve_info,
+                                                draw_state::ResolveCopyShaderIndex copy_shader,
+-                                               bool draw_resolution_scaled) {
++                                               bool draw_resolution_scaled,
++                                               bool log_resolve_ownership) {
+   ++direct_resolve_attempt_count_;
+   if (direct_resolve_pipeline_layout_color_ == VK_NULL_HANDLE ||
+       direct_resolve_pipeline_layout_depth_ == VK_NULL_HANDLE) {
+@@ -6142,15 +6163,34 @@ bool VulkanRenderTargetCache::TryDirectResolve(const draw_state::ResolveRequest&
+   }
+ 
+   // Falls back to the dump path, as no source image direct shaders exist.
+-  return DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++  return DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                           log_resolve_ownership);
+ }
+ 
+ bool VulkanRenderTargetCache::DumpRenderTargets(u32 dump_base, u32 dump_row_length_used,
+-                                                u32 dump_rows, u32 dump_pitch) {
++                                                u32 dump_rows, u32 dump_pitch,
++                                                bool log_resolve_ownership) {
+   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
+ 
+   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
+                                  dump_rectangles_);
++  if (log_resolve_ownership) {
++    std::string owner;
++    if (!dump_rectangles_.empty()) {
++      const auto& first = dump_rectangles_.front();
++      const auto key = first.render_target->GetKey();
++      owner = std::format(
++          " first_owner={},{},{},{},{} first_span={},{},{},{}", key.base_tiles,
++          key.pitch_tiles_at_32bpp, key.resource_format, key.is_depth,
++          1u << static_cast<u32>(key.msaa_samples), first.row_first, first.rows,
++          first.row_first_start, first.row_last_end);
++    }
++    DrawIdentityProbeLog(
++        command_processor_.GetCurrentFrame(), "resolve_owners",
++        std::format("tiles={} row={} rows={} pitch={} owners={} native_2x={}{}", dump_base,
++                    dump_row_length_used, dump_rows, dump_pitch, dump_rectangles_.size(),
++                    msaa_2x_attachments_supported_, owner));
++  }
+   if (dump_rectangles_.empty()) {
+     return true;
+   }
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -813,7 +813,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   VkPipeline GetDirectResolvePipeline(DirectResolvePipelineKey key);
+   bool TryDirectResolve(const draw_state::ResolveRequest& resolve_info,
+                         draw_state::ResolveCopyShaderIndex copy_shader,
+-                        bool draw_resolution_scaled);
++                        bool draw_resolution_scaled, bool log_resolve_ownership);
+ 
+   /**
+    * Writes the host render target contents inside the dump rectangles to edram_buffer_.
+@@ -821,9 +821,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+    * @param dump_base First EDRAM tile to dump.
+    * @param dump_row_length_used Used row length in tiles.
+    * @param dump_pitch Row pitch in tiles.
++   * @param log_resolve_ownership Records the source rectangles for the current resolve trace.
+    * @return True on success.
+    */
+-  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch);
++  bool DumpRenderTargets(u32 dump_base, u32 dump_row_length_used, u32 dump_rows, u32 dump_pitch,
++                         bool log_resolve_ownership);
+ 
+   bool gamma_render_target_as_unorm16_ = false;
+ 

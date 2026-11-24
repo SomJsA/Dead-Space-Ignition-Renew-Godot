@@ -1,0 +1,214 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -48,6 +48,12 @@
+ #include "gpu/xenos/host/vulkan/vulkan_presenter.h"
+ #include "gpu/xenos/host/vulkan/vulkan_provider.h"
+ #include "gpu/xenos/host/vulkan/vulkan_upload_buffer_pool.h"
++
++#if REX_PLATFORM_ANDROID
++namespace rex::gpu {
++struct XenosGuestDrawLeaseDrawKey;
++}
++#endif
+ 
+ namespace rex::gpu::vulkan {
+ 
+@@ -563,14 +569,26 @@
+   };
+   static constexpr u32 kGpuTimingMaxBoundaries = 192;
+   static constexpr u32 kGpuTimingQueriesPerSample = kGpuTimingMaxBoundaries + 2;
++  static constexpr u32 kGpuBoardDrawsPerSlice = 16;
++
++  struct GpuBoardDrawSlice {
++    u64 signature = UINT64_C(14695981039346656037);
++    u64 indices = 0;
++    u32 boundary = 0;
++    u32 strip = 0;
++    u32 first_draw = 0;
++    u32 draws = 0;
++  };
+ 
+   struct GpuTimingBoundaries {
+     std::array<GpuTimingPhase, kGpuTimingMaxBoundaries + 1> phases{};
++    std::vector<GpuBoardDrawSlice> board_slices;
+     u32 count = 0;
+     bool enabled = false;
+     bool include_ownership = false;
+     bool include_board_passes = false;
+     bool include_dependency_phases = false;
++    bool include_board_slices = false;
+     bool truncated = false;
+   };
+ 
+@@ -616,7 +634,8 @@
+     u32 completed = 0;
+     u32 bytes = 0;
+   } board_composition_;
+-  void SetGpuTimingPhase(GpuTimingPhase phase);
++  void SetGpuTimingPhase(GpuTimingPhase phase, bool split = false);
++  void RecordGpuBoardDraw(u32 strip, const XenosGuestDrawLeaseDrawKey& key, u32 initiator);
+   bool WantsGpuOwnershipTiming() const { return gpu_timing_boundaries_.include_ownership; }
+   bool WantsGpuDependencyTiming() const {
+     return gpu_timing_boundaries_.include_dependency_phases;
+@@ -631,6 +650,8 @@
+   static constexpr u32 kGpuTimestampSlots = 32;
+   std::array<GpuTimestampSample, kGpuTimestampSlots> gpu_timestamp_samples_{};
+   GpuTimingBoundaries gpu_timing_boundaries_;
++  u64 gpu_board_timing_frame_ = UINT64_MAX;
++  std::array<u32, 2> gpu_board_timing_strip_draws_{};
+   VkQueryPool gpu_timestamp_pool_ = VK_NULL_HANDLE;
+   PFN_vkCmdWriteTimestamp gpu_write_timestamp_ = nullptr;
+   PFN_vkGetQueryPoolResults gpu_read_timestamps_ = nullptr;
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -1815,6 +1815,7 @@
+   board_composition_ = {};
+   gpu_timestamp_samples_.fill({});
+   gpu_timing_boundaries_ = {};
++  gpu_board_timing_frame_ = UINT64_MAX;
+   gpu_timestamp_probe_initialized_ = false;
+ #endif
+ 
+@@ -3899,7 +3900,22 @@
+                targets[0] == 0x00708300 && targets[1] == 0x00108000) {
+       phase = GpuTimingPhase::kAuxiliaryMsaa;
+     }
+-    SetGpuTimingPhase(phase);
++    u32 board_strip = 0;
++    if (board_color_draw && gpu_timing_boundaries_.include_board_slices) {
++      const u32 top_left = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>().value;
++      const u32 bottom_right = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>().value;
++      if (top_left == 0 && bottom_right == UINT32_C(0x01700500)) {
++        board_strip = 1;
++      } else if (top_left == UINT32_C(0x01700000) && bottom_right == UINT32_C(0x02D00500)) {
++        board_strip = 2;
++      }
++    }
++    if (board_strip) {
++      RecordGpuBoardDraw(board_strip, guest_draw_lease_key,
++                         regs.Get<xenos::reg::VGT_DRAW_INITIATOR>().value);
++    } else {
++      SetGpuTimingPhase(phase);
++    }
+   }
+   if (final_board_composition) {
+     if (normalized_color_mask == 0xF && !memexport_writes_possible &&
+@@ -5496,9 +5512,14 @@
+   capture.submission = 0;
+ }
+ 
+-void VulkanCommandProcessor::SetGpuTimingPhase(GpuTimingPhase phase) {
++void VulkanCommandProcessor::SetGpuTimingPhase(GpuTimingPhase phase, bool split) {
+   auto& boundaries = gpu_timing_boundaries_;
+-  if (!submission_open_ || !boundaries.enabled || boundaries.phases[boundaries.count] == phase) {
++  if (!submission_open_ || !boundaries.enabled) {
++    return;
++  }
++  const bool labelled = !boundaries.board_slices.empty() &&
++                        boundaries.board_slices.back().boundary == boundaries.count;
++  if (!split && !labelled && boundaries.phases[boundaries.count] == phase) {
+     return;
+   }
+   if (boundaries.count == kGpuTimingMaxBoundaries) {
+@@ -5507,6 +5528,38 @@
+   }
+   boundaries.phases[++boundaries.count] = phase;
+   deferred_command_buffer_.CmdTimestampBoundary(boundaries.count);
++}
++
++void VulkanCommandProcessor::RecordGpuBoardDraw(u32 strip, const XenosGuestDrawLeaseDrawKey& key,
++                                               u32 initiator) {
++  auto& boundaries = gpu_timing_boundaries_;
++  if (gpu_board_timing_frame_ != GetCurrentFrame()) {
++    gpu_board_timing_frame_ = GetCurrentFrame();
++    gpu_board_timing_strip_draws_.fill(0);
++  }
++  const u32 ordinal = ++gpu_board_timing_strip_draws_[strip - 1];
++  auto& slices = boundaries.board_slices;
++  if (slices.empty() || slices.back().boundary != boundaries.count ||
++      slices.back().strip != strip || (ordinal - 1) % kGpuBoardDrawsPerSlice == 0) {
++    SetGpuTimingPhase(GpuTimingPhase::kBoardColor, true);
++    if (boundaries.truncated) {
++      return;
++    }
++    GpuBoardDrawSlice slice;
++    slice.boundary = boundaries.count;
++    slice.strip = strip;
++    slice.first_draw = ordinal;
++    slices.push_back(slice);
++  }
++  auto& slice = slices.back();
++  // Keep the shape signature independent of relocated PM4 packet addresses.
++  const std::array<u64, 5> fields{key.vertex_shader_hash, key.pixel_shader_hash,
++                                  key.primitive_type, key.index_count, initiator};
++  for (u64 field : fields) {
++    slice.signature = (slice.signature ^ field) * UINT64_C(1099511628211);
++  }
++  ++slice.draws;
++  slice.indices += key.index_count;
+ }
+ 
+ void VulkanCommandProcessor::InitializeGpuTimestampProbe() {
+@@ -5564,7 +5617,7 @@
+ u32 VulkanCommandProcessor::BeginGpuTimestampProbe(VkCommandBuffer command_buffer, u64 submission) {
+   char enabled[PROP_VALUE_MAX] = {};
+   __system_property_get("debug.hleig.gpu_timestamps", enabled);
+-  if (enabled[0] < '1' || enabled[0] > '6' ||
++  if (enabled[0] < '1' || enabled[0] > '7' ||
+       (enabled[0] == '6' && !IsGpuTimestampBurstFrame(GetCurrentFrame()))) {
+     return UINT32_MAX;
+   }
+@@ -5657,6 +5710,21 @@
+               us_per_tick,
+           static_cast<double>(phase_ticks[static_cast<size_t>(GpuTimingPhase::kFinalComposition)]) *
+               us_per_tick);
++      if (ordered && !boundaries.truncated) {
++        for (const auto& slice : boundaries.board_slices) {
++          const u64 ticks_in_slice =
++              (ticks[slice.boundary + 1] - ticks[slice.boundary]) & gpu_timestamp_mask_;
++          __android_log_print(
++              ANDROID_LOG_INFO, "HLEIG-BOARD-DRAW-TIME",
++              "submission=%llu frame=%llu strip=%u first=%u count=%u indices=%llu "
++              "signature=%016llX gpu_us=%.3f",
++              static_cast<unsigned long long>(sample.submission),
++              static_cast<unsigned long long>(sample.frame),
++              slice.strip, slice.first_draw, slice.draws,
++              static_cast<unsigned long long>(slice.indices),
++              static_cast<unsigned long long>(slice.signature), ticks_in_slice * us_per_tick);
++        }
++      }
+     }
+     sample = {};
+   }
+@@ -5865,13 +5933,16 @@
+     __system_property_get("debug.hleig.gpu_timestamps", timing_mode);
+     const bool detailed_burst =
+         timing_mode[0] == '6' && IsGpuTimestampBurstFrame(GetCurrentFrame());
++    const bool board_slices = timing_mode[0] == '7';
+     gpu_timing_boundaries_.enabled =
+-        (timing_mode[0] >= '2' && timing_mode[0] <= '5') || detailed_burst;
++        (timing_mode[0] >= '2' && timing_mode[0] <= '5') || detailed_burst || board_slices;
+     gpu_timing_boundaries_.include_ownership =
+-        (timing_mode[0] >= '3' && timing_mode[0] <= '5') || detailed_burst;
++        (timing_mode[0] >= '3' && timing_mode[0] <= '5') || detailed_burst || board_slices;
+     gpu_timing_boundaries_.include_board_passes =
+-        timing_mode[0] == '4' || timing_mode[0] == '5' || detailed_burst;
+-    gpu_timing_boundaries_.include_dependency_phases = timing_mode[0] == '5' || detailed_burst;
++        timing_mode[0] == '4' || timing_mode[0] == '5' || detailed_burst || board_slices;
++    gpu_timing_boundaries_.include_dependency_phases =
++        timing_mode[0] == '5' || detailed_burst || board_slices;
++    gpu_timing_boundaries_.include_board_slices = board_slices;
+ #endif
+ 
+     dynamic_viewport_update_needed_ = true;
+@@ -6184,7 +6255,7 @@
+ #if REX_PLATFORM_ANDROID
+     if (timestamp_slot != UINT32_MAX) {
+       gpu_timestamp_samples_[timestamp_slot] = {
+-          submission_current, GetCurrentFrame(), is_closing_frame, gpu_timing_boundaries_};
++          submission_current, GetCurrentFrame(), is_closing_frame, std::move(gpu_timing_boundaries_)};
+     }
+ #endif
+     current_submission_wait_stage_masks_.clear();

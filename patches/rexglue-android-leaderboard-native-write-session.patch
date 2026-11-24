@@ -1,0 +1,309 @@
+diff --git a/src/xam/app/xgi_app.cpp b/src/xam/app/xgi_app.cpp
+--- a/src/xam/app/xgi_app.cpp
++++ b/src/xam/app/xgi_app.cpp
+@@ -18,8 +18,16 @@
+ #include <rex/xam/app_manager.h>
+ #include <rex/xam/title_lifecycle.h>
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstdint>
+ #include "xam/leaderboard_store.h"
+ #include "xam/xam_observe.h"
++#include <rex/memory/endian.h>
++#if defined(__ANDROID__)
++#include <android/log.h>
++#endif
+ #endif
+ #include "xam/stub_log.h"
+ #include "xam/xam_state.h"
+@@ -30,6 +38,123 @@
+ using namespace rex::kernel;
+ namespace apps {
+ using namespace rex::kernel;
++
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++namespace {
++
++constexpr std::size_t kNativeViewSize = 12;
++constexpr std::size_t kNativePropertySize = 24;
++constexpr u32 kNativeTimeRating = 0x20000008;
++constexpr u32 kNativeIntegerColumn = 0x1000000A;
++constexpr u32 kNativeDoubleColumn = 0x3000000D;
++
++struct NativeLeaderboardWrite {
++  LeaderboardWritePayload payload;
++  std::vector<LeaderboardViewInput> views;
++};
++
++std::optional<NativeLeaderboardWrite> DecodeNativeLeaderboardWrite(u32 address, u32 length) {
++  std::array<u8, sizeof(LeaderboardWritePayload)> header;
++  NativeLeaderboardWrite write;
++  auto& payload = write.payload;
++  if (length != header.size() ||
++      !hleig_observe::ReadNativeLeaderboardBytes(address, header) ||
++      !ParseLeaderboardWritePayload(header, &payload) ||
++      !hleig_observe::IsSyntheticLocalXuid(payload.xuid)) {
++    return std::nullopt;
++  }
++  if (payload.num_views == 0) {
++    return write;
++  }
++  if (payload.session_object_ptr == 0) {
++    return std::nullopt;
++  }
++
++  std::vector<u8> headers(payload.num_views * kNativeViewSize);
++  if (!hleig_observe::ReadNativeLeaderboardBytes(payload.views_ptr, headers)) {
++    return std::nullopt;
++  }
++  write.views.reserve(payload.num_views);
++  for (u32 index = 0; index < payload.num_views; ++index) {
++    const auto* view = headers.data() + index * kNativeViewSize;
++    LeaderboardViewInput input;
++    input.view_id = memory::load_and_swap<u32>(view);
++    const auto count = memory::load_and_swap<u32>(view + 4);
++    const auto properties_ptr = memory::load_and_swap<u32>(view + 8);
++    std::array<u8, 3 * kNativePropertySize> properties;
++    if (count == 0 || count > 3 ||
++        std::ranges::find(write.views, input.view_id, &LeaderboardViewInput::view_id) !=
++            write.views.end() ||
++        !hleig_observe::ReadNativeLeaderboardBytes(
++            properties_ptr, std::span(properties).first(count * kNativePropertySize))) {
++      return std::nullopt;
++    }
++    for (u32 property_index = 0; property_index < count; ++property_index) {
++      const auto* property = properties.data() + property_index * kNativePropertySize;
++      const auto id = memory::load_and_swap<u32>(property);
++      const u8 type = property[8];
++      if (id == kNativeTimeRating && type == 2 && !input.rating) {
++        input.rating = std::bit_cast<std::int64_t>(memory::load_and_swap<u64>(property + 16));
++        continue;
++      }
++      LeaderboardValue value;
++      value.value_type = type;
++      if (id == kNativeIntegerColumn && type == 1) {
++        value.column_id = 1;
++        value.value_bits = memory::load_and_swap<u32>(property + 16);
++      } else if (id == kNativeDoubleColumn && type == 3) {
++        value.column_id = 2;
++        value.value_bits = memory::load_and_swap<u64>(property + 16);
++      } else {
++        return std::nullopt;
++      }
++      if (std::ranges::find(input.values, value.column_id, &LeaderboardValue::column_id) !=
++          input.values.end()) {
++        return std::nullopt;
++      }
++      input.values.push_back(value);
++    }
++    if (!input.rating) {
++      return std::nullopt;
++    }
++    write.views.push_back(std::move(input));
++  }
++  return write;
++}
++
++}  // namespace
++
++kernel::X_HRESULT XGIApp::FlushNativeStatsSession(u32 session, u64 xuid, bool end_session) {
++  std::lock_guard lock(native_stats_mutex_);
++  const auto found = native_stats_sessions_.find(session);
++  if (found == native_stats_sessions_.end()) {
++    return kernel::X_E_SUCCESS;
++  }
++  if (!end_session && xuid != found->second) {
++    return kernel::X_E_INVALIDARG;
++  }
++  auto* store = CurrentXAM().GetLeaderboardStore();
++  const auto bytes = store ? store->Flush(found->second) : std::nullopt;
++  const char* source = end_session ? "session_end" : "flush_stats";
++#if defined(__ANDROID__)
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-LB-PROVIDER",
++                      "event=native_stats_barrier via=%s session=%08X xuid=%016llX status=%s bytes=%zu",
++                      source, session, static_cast<unsigned long long>(found->second),
++                      bytes ? "ok" : "failed", bytes.value_or(0));
++#endif
++  if (!bytes) {
++    REXXAM_WARN("native_stats_barrier via={} session={:08X} xuid={:016X} status=failed",
++                source, session, found->second);
++    return kernel::X_E_FAIL;
++  }
++  REXXAM_INFO("native_stats_barrier via={} session={:08X} xuid={:016X} status=ok bytes={}",
++              source, session, found->second, *bytes);
++  if (end_session) {
++    native_stats_sessions_.erase(found);
++  }
++  return kernel::X_E_SUCCESS;
++}
++#endif
+ 
+ XGIApp::XGIApp(const XAMKernelInterfaces& title, rex::xam::IAchievementManager& achievements)
+     : rex::xam::XAMApplet(title, 0xFB), achievements_(achievements) {}
+@@ -204,6 +329,16 @@
+       return kernel::X_STATUS_SUCCESS;
+     }
+     case 0x000B0015: {
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++      if (hleig_observe::NativeLeaderboardWritesEnabled()) {
++        std::array<u8, 16> end;
++        if (buffer_length != end.size() ||
++            !hleig_observe::ReadNativeLeaderboardBytes(buffer_ptr, end)) {
++          return kernel::X_E_INVALIDARG;
++        }
++        return FlushNativeStatsSession(memory::load_and_swap<u32>(end.data()), 0, true);
++      }
++#endif
+       REX_ASSERT(!buffer_length || buffer_length == 16);
+ 
+ #pragma pack(push, 4)
+@@ -568,6 +703,40 @@
+     }
+     case 0x000B0025: {
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++      if (hleig_observe::NativeLeaderboardWritesEnabled()) {
++        const auto write = DecodeNativeLeaderboardWrite(buffer_ptr, buffer_length);
++        if (!write) {
++          return kernel::X_E_INVALIDARG;
++        }
++        if (write->views.empty()) {
++          return kernel::X_E_SUCCESS;
++        }
++        auto* store = CurrentXAM().GetLeaderboardStore();
++        if (!store) {
++          return kernel::X_E_FAIL;
++        }
++        const auto& payload = write->payload;
++        std::lock_guard lock(native_stats_mutex_);
++        const auto [session, inserted] =
++            native_stats_sessions_.try_emplace(payload.session_object_ptr, payload.xuid);
++        if (session->second != payload.xuid) {
++          return kernel::X_E_INVALIDARG;
++        }
++        const bool saved = store->WriteViews(payload.xuid, write->views);
++        if (!saved && inserted) {
++          native_stats_sessions_.erase(session);
++        }
++        REXXAM_INFO("native_stats_write session={:08X} xuid={:016X} views={} status={}",
++                    payload.session_object_ptr, payload.xuid, write->views.size(),
++                    saved ? "committed" : "failed");
++#if defined(__ANDROID__)
++        __android_log_print(ANDROID_LOG_INFO, "HLEIG-LB-PROVIDER",
++                            "event=native_stats_write session=%08X xuid=%016llX views=%zu status=%s",
++                            payload.session_object_ptr, static_cast<unsigned long long>(payload.xuid),
++                            write->views.size(), saved ? "committed" : "failed");
++#endif
++        return saved ? kernel::X_E_SUCCESS : kernel::X_E_FAIL;
++      }
+       if (const auto capture_result =
+               hleig_observe::TryAcknowledgeCapturedWrite(buffer_ptr, buffer_length)) {
+         REXXAM_INFO("XSessionWriteStats observation_only_no_store result={:08X}",
+@@ -676,6 +845,20 @@
+     }
+     case 0x000B0026: {
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++      if (hleig_observe::NativeLeaderboardWritesEnabled()) {
++        std::array<u8, sizeof(LeaderboardWritePayload)> flush;
++        if ((buffer_length != 20 && buffer_length != flush.size()) ||
++            !hleig_observe::ReadNativeLeaderboardBytes(
++                buffer_ptr, std::span(flush).first(buffer_length))) {
++          return kernel::X_E_INVALIDARG;
++        }
++        const u64 xuid = memory::load_and_swap<u64>(
++            flush.data() + (buffer_length == 20 ? 4 : 8));
++        if (!hleig_observe::IsSyntheticLocalXuid(xuid)) {
++          return kernel::X_E_INVALIDARG;
++        }
++        return FlushNativeStatsSession(memory::load_and_swap<u32>(flush.data()), xuid, false);
++      }
+       if (hleig_observe::LeaderboardProviderEnabled()) {
+         if (buffer_length && buffer_length != sizeof(LeaderboardWritePayload)) {
+           return kernel::X_ERROR_INVALID_PARAMETER;
+diff --git a/src/xam/app/xam_apps.h b/src/xam/app/xam_apps.h
+--- a/src/xam/app/xam_apps.h
++++ b/src/xam/app/xam_apps.h
+@@ -20,6 +20,9 @@
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++#include <mutex>
++#endif
+ 
+ #include <rex/platform.h>
+ #include <rex/types.h>
+@@ -59,6 +62,11 @@
+   kernel::X_HRESULT DispatchMessageSync(u32 message, u32 buffer_ptr, u32 buffer_length) override;
+ 
+  private:
++#if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
++  kernel::X_HRESULT FlushNativeStatsSession(u32 session, u64 xuid, bool end_session);
++  std::mutex native_stats_mutex_;
++  std::unordered_map<u32, u64> native_stats_sessions_;
++#endif
+   rex::xam::IAchievementManager& achievements_;
+ };
+ 
+diff --git a/src/xam/xam_observe.cpp b/src/xam/xam_observe.cpp
+--- a/src/xam/xam_observe.cpp
++++ b/src/xam/xam_observe.cpp
+@@ -268,6 +268,29 @@
+   }
+ }
+ 
++bool NativeLeaderboardWritesEnabled() noexcept {
++  try {
++    static const bool requested = [] {
++      const auto value = GetRuntimeSetting(
++          "HLEIG_XAM_NATIVE_STATS", "debug.hleig.xam_native_stats");
++      return value == "1" || value == "true" || value == "TRUE";
++    }();
++    const auto* state = FindCurrentXAM();
++    return requested && state != nullptr && GenuineWriteCaptureEnabled(*state);
++  } catch (...) {
++    return false;
++  }
++}
++
++bool ReadNativeLeaderboardBytes(u32 address, std::span<u8> bytes) noexcept {
++  const auto* state = FindCurrentXAM();
++  if (state == nullptr) {
++    return false;
++  }
++  const auto memory = GuestMemoryFor(state->GetTitle(), true);
++  return memory.read(memory.context, address, bytes.data(), bytes.size());
++}
++
+ void ObserveEnumerateResult(u32 buffer_address,
+                             u32 buffer_size) noexcept {
+   try {
+diff --git a/src/xam/xam_observe.h b/src/xam/xam_observe.h
+--- a/src/xam/xam_observe.h
++++ b/src/xam/xam_observe.h
+@@ -3,13 +3,13 @@
+ #if defined(HLEIG_XAM_OBSERVE_TEST_ONLY)
+ 
+ #include <optional>
++#include <span>
+ 
+ #include <rex/types.h>
+ 
+ namespace rex::xam::hleig_observe {
+ 
+-// Observation-only entry points. Callers must discard any return state and
+-// keep the original XAM result, overlapped completion and guest bytes intact.
++// These observer entry points keep results, completions and guest bytes intact.
+ u64 ObserveMessageRequest(u32 app, u32 message, u32 overlapped_address,
+                           u32 request_address, u32 request_size) noexcept;
+ void ObserveMessageDispatch(u64 trace_id, u32 message, u32 dispatch_result,
+@@ -17,6 +17,8 @@
+                             u32 api_result) noexcept;
+ std::optional<u32> TryAcknowledgeCapturedWrite(u32 request_address,
+                                              u32 request_size) noexcept;
++bool NativeLeaderboardWritesEnabled() noexcept;
++bool ReadNativeLeaderboardBytes(u32 address, std::span<u8> bytes) noexcept;
+ void ObserveEnumerateResult(u32 buffer_address, u32 buffer_size) noexcept;
+ u32 ApplyProfileOnlineSigninGate(u32 user_index, u32 native_state,
+                                  const char* source,

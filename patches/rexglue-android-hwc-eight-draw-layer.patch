@@ -1,0 +1,469 @@
+diff --git a/src/gpu/xenos/vulkan/board_layer_probe_api.h b/src/gpu/xenos/vulkan/board_layer_probe_api.h
+--- a/src/gpu/xenos/vulkan/board_layer_probe_api.h
++++ b/src/gpu/xenos/vulkan/board_layer_probe_api.h
+@@ -37,7 +37,7 @@
+ struct BoardLayerReplayApi {
+   uint32_t version;
+   void* (*create)(VkPhysicalDevice, VkDevice, uint32_t, VkRect2D, const BoardLayerReplayDraw*,
+-                  bool live);
++                  uint32_t draw_count, bool live);
+   void (*record)(void*, VkCommandBuffer);
+   bool (*collect)(void*, BoardLayerReplayResult*);
+   void (*merge)(void*, VkCommandBuffer);
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -2201,12 +2201,12 @@
+     const auto stats = std::exchange(board_layer_cache_stats_, BoardLayerCacheStats{});
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-CACHE",
+         "frame=%llu ready=%zu pending=%d hits=%u key_misses=%u forced_misses=%u unsafe_stream=%u "
+-        "bytes=%llu key_us=%llu",
++        "bytes=%llu key_us=%llu draws_replaced=%u",
+         static_cast<unsigned long long>(GetCurrentFrame()), board_layer_cache_entries_.size(),
+         board_layer_replay_context_ != nullptr, stats.hits,
+         stats.key_misses, stats.forced_misses, stats.unsafe_stream,
+         static_cast<unsigned long long>(stats.checked_bytes),
+-        static_cast<unsigned long long>(stats.key_us));
++        static_cast<unsigned long long>(stats.key_us), stats.draws_replaced);
+   }
+   if (board_scissor_cull_stats_.candidates) {
+     const auto stats = std::exchange(board_scissor_cull_stats_, BoardScissorCullStats{});
+@@ -4289,9 +4289,10 @@
+ #if REX_PLATFORM_ANDROID
+     if (board_layer_replay_enabled_ && pixel_shader &&
+         pass == 0x8D && targets[0] == 0x00688300 && targets[1] == 0x00088000 &&
+-        guest_draw_lease_key.vertex_shader_hash == UINT64_C(0x0098C512876ECECD) &&
+-        guest_draw_lease_key.pixel_shader_hash == UINT64_C(0x9C0E10E9D9B88F8B) &&
+-        (host_draw_index_count == 6768 || host_draw_index_count == 11712) &&
++        (board_layer_wide_replay_ ||
++         (guest_draw_lease_key.vertex_shader_hash == UINT64_C(0x0098C512876ECECD) &&
++          guest_draw_lease_key.pixel_shader_hash == UINT64_C(0x9C0E10E9D9B88F8B) &&
++          (host_draw_index_count == 6768 || host_draw_index_count == 11712))) &&
+         normalized_depth_control.value == UINT32_C(0x00708767) && normalized_color_mask == 0xF &&
+         !memexport_writes_possible && !active_occlusion_query_.valid && !filtered_index_handle) {
+       ObserveBoardLayerReplayDraw(*vertex_shader, *pixel_shader, viewport_info,
+@@ -5983,11 +5984,14 @@
+     __system_property_get("debug.hleig.board_layer_bounds", bounds_mode);
+     char replay_mode[PROP_VALUE_MAX] = {};
+     __system_property_get("debug.hleig.board_layer_replay", replay_mode);
+-    board_layer_cache_live_ = replay_mode[0] == '2' || replay_mode[0] == '3';
+-    board_layer_cache_force_miss_ = replay_mode[0] == '3';
++    board_layer_wide_replay_ = replay_mode[0] >= '4' && replay_mode[0] <= '6';
++    board_layer_cache_live_ = replay_mode[0] == '2' || replay_mode[0] == '3' ||
++                              replay_mode[0] == '5' || replay_mode[0] == '6';
++    board_layer_cache_force_miss_ = replay_mode[0] == '3' || replay_mode[0] == '6';
+     board_layer_replay_enabled_ =
+         !board_layer_replay_failed_ &&
+-        ((replay_mode[0] == '1' && !board_layer_replay_attempted_) || board_layer_cache_live_);
++        (((replay_mode[0] == '1' || replay_mode[0] == '4') &&
++          !board_layer_replay_attempted_) || board_layer_cache_live_);
+     board_layer_bounds_enabled_ = bounds_mode[0] == '1';
+     board_layer_pass_ = 0;
+     board_layer_draw_ordinal_ = 0;
+@@ -6557,6 +6561,43 @@
+     size_t draw_offset) {
+   const auto& regs = *register_file_;
+   const auto* device = GetVulkanDevice();
++  struct DrawShape {
++    u64 vertex, pixel;
++    u32 indices;
++  };
++  constexpr DrawShape kPair[] = {
++      {0x0098C512876ECECD, 0x9C0E10E9D9B88F8B, 6768},
++      {0x0098C512876ECECD, 0x9C0E10E9D9B88F8B, 11712},
++  };
++  const u64 vertex = vertex_shader.GetUcodeDataHash();
++  const u64 pixel = pixel_shader.GetUcodeDataHash();
++  const bool dominant_family = (vertex == kPair[0].vertex && pixel == kPair[0].pixel) ||
++      (vertex == UINT64_C(0x5A0221CF9CEC23AF) && pixel == UINT64_C(0x4B4FB2519FB3D058));
++  const u32 count = board_layer_wide_replay_ ? kMaxBoardLayerDraws : std::size(kPair);
++  const u32 ordinal = board_layer_draw_ordinal_ + 1;
++  const u32 next = board_layer_replay_progress_;
++  const bool following = next && next < count &&
++      board_layer_replay_first_submission_ == GetCurrentSubmission() &&
++      board_layer_replay_first_pass_ == board_layer_pass_ &&
++      board_layer_replay_first_ordinal_ + next == ordinal;
++  const auto matches = [&](u32 index) {
++    if (board_layer_wide_replay_) {
++      return dominant_family && index_count;
++    }
++    return kPair[index].indices == index_count && kPair[index].vertex == vertex &&
++           kPair[index].pixel == pixel;
++  };
++  const u32 slot = following && matches(next) ? next : 0;
++  if (!slot && !matches(0)) {
++    return;
++  }
++  const bool first = slot == 0;
++  const bool last = slot + 1 == count;
++  if (first) {
++    board_layer_selected_entry_ = -1;
++    board_layer_replay_first_submission_ = 0;
++    board_layer_replay_progress_ = 0;
++  }
+   if (!board_layer_replay_reported_state_) {
+     board_layer_replay_reported_state_ = true;
+     __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-REPLAY",
+@@ -6572,6 +6613,8 @@
+         dynamic_stencil_reference_front_, dynamic_stencil_reference_back_);
+   }
+   if (!in_render_pass_ || current_render_pass_ == VK_NULL_HANDLE ||
++      render_target_cache_->GetDrawResolutionScaleX() != 1 ||
++      render_target_cache_->GetDrawResolutionScaleY() != 1 ||
+       !device->GetProperties().sampleRateShading ||
+       !render_target_cache_->IsMSAA2xSupported(true) ||
+       render_target_cache_->GetDepthVulkanFormat(xenos::DepthRenderTargetFormat::kD24FS8) !=
+@@ -6580,7 +6623,7 @@
+           VK_FORMAT_R8G8B8A8_UNORM ||
+       !((regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL] == 0 &&
+          regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR] == UINT32_C(0x01700500)) ||
+-        (board_layer_cache_live_ &&
++        ((board_layer_cache_live_ || board_layer_wide_replay_) &&
+          regs[xenos::Register::PA_SC_WINDOW_SCISSOR_TL] == UINT32_C(0x01700000) &&
+          regs[xenos::Register::PA_SC_WINDOW_SCISSOR_BR] == UINT32_C(0x02D00500))) ||
+       (regs[xenos::Register::RB_BLENDCONTROL0] & UINT32_C(0x1FFF1FFF)) != UINT32_C(0x00010001) ||
+@@ -6588,26 +6631,35 @@
+       dynamic_stencil_reference_front_ || dynamic_stencil_reference_back_) {
+     return;
+   }
+-  const u32 ordinal = board_layer_draw_ordinal_ + 1;
+-  const bool first = index_count == 6768;
+-  if (!first && (board_layer_replay_first_submission_ != GetCurrentSubmission() ||
+-                 board_layer_replay_first_pass_ != board_layer_pass_ ||
+-                 board_layer_replay_first_ordinal_ + 1 != ordinal)) {
+-    return;
+-  }
+   const auto started = std::chrono::steady_clock::now();
+   const auto finish_check = [&] {
+     board_layer_cache_stats_.key_us += std::chrono::duration_cast<std::chrono::microseconds>(
+         std::chrono::steady_clock::now() - started).count();
+   };
+-  if (first) {
+-    board_layer_selected_entry_ = -1;
+-    board_layer_replay_first_submission_ = 0;
+-  }
++  board_layer_replay_offsets_[slot] = draw_offset;
++  const auto offsets = std::span(board_layer_replay_offsets_).first(count);
++  const auto advance = [&] {
++    if (first) {
++      board_layer_replay_first_submission_ = GetCurrentSubmission();
++      board_layer_replay_first_pass_ = board_layer_pass_;
++      board_layer_replay_first_ordinal_ = ordinal;
++    }
++    board_layer_replay_progress_ = slot + 1;
++  };
+   const bool can_build = !board_layer_replay_context_ &&
+       ((!board_layer_cache_live_ && !board_layer_replay_attempted_) ||
+        (board_layer_cache_force_miss_ && board_layer_cache_entries_.size() < kMaxBoardLayers &&
+-        board_layer_rejected_prefixes_.size() < kMaxBoardLayers));
++        board_layer_rejected_prefixes_.size() < 32));
++  const auto same_first_draw = [&](const BoardLayerCacheEntry& entry) {
++    return entry.draw_count == count && entry.first_pipeline == current_guest_graphics_pipeline_ &&
++           entry.first_index_count == index_count;
++  };
++  if (board_layer_wide_replay_ && first && !can_build &&
++      std::none_of(board_layer_cache_entries_.begin(), board_layer_cache_entries_.end(),
++                   same_first_draw)) {
++    finish_check();
++    return;
++  }
+   BoardLayerInputRanges ranges{};
+   if (board_layer_cache_live_) {
+     if (!GatherBoardLayerStateKey(vertex_shader, pixel_shader, geometry, texture_mask,
+@@ -6618,13 +6670,11 @@
+     }
+     if (first) {
+       for (size_t i = 0; i < board_layer_cache_entries_.size(); ++i) {
+-        if (CheckBoardLayerGeometry(ranges, board_layer_candidate_key_,
++        if (same_first_draw(board_layer_cache_entries_[i]) &&
++            CheckBoardLayerGeometry(ranges, board_layer_candidate_key_,
+                                     &board_layer_cache_entries_[i].keys[0])) {
+           board_layer_selected_entry_ = i32(i);
+-          board_layer_replay_first_submission_ = GetCurrentSubmission();
+-          board_layer_replay_first_pass_ = board_layer_pass_;
+-          board_layer_replay_first_ordinal_ = ordinal;
+-          board_layer_replay_first_offset_ = draw_offset;
++          advance();
+           finish_check();
+           return;
+         }
+@@ -6636,15 +6686,21 @@
+       }
+     } else if (board_layer_selected_entry_ >= 0) {
+       auto& entry = board_layer_cache_entries_[board_layer_selected_entry_];
+-      if (!CheckBoardLayerGeometry(ranges, board_layer_candidate_key_, &entry.keys[1])) {
++      if (!CheckBoardLayerGeometry(ranges, board_layer_candidate_key_, &entry.keys[slot])) {
+         ++board_layer_cache_stats_.key_misses;
++      } else if (!last) {
++        advance();
+       } else if (board_layer_cache_force_miss_) {
+-        ++board_layer_cache_stats_.forced_misses;
+-      } else if (deferred_command_buffer_.TrySuppressBoardPair(board_layer_replay_first_offset_,
+-                                                               draw_offset)) {
++        if (deferred_command_buffer_.BoardDrawSpanIsContiguous(offsets)) {
++          ++board_layer_cache_stats_.forced_misses;
++        } else {
++          ++board_layer_cache_stats_.unsafe_stream;
++        }
++      } else if (deferred_command_buffer_.TrySuppressBoardDraws(offsets)) {
+         deferred_command_buffer_.CmdBoardLayerProbe(board_layer_replay_api_->merge, entry.context);
+         InvalidateReplayCommandState();
+         ++board_layer_cache_stats_.hits;
++        board_layer_cache_stats_.draws_replaced += count;
+       } else {
+         ++board_layer_cache_stats_.unsafe_stream;
+       }
+@@ -6661,15 +6717,21 @@
+   }
+ 
+   VkRect2D bounds{};
+-  if (!TryCullBoardScissorDraw(vertex_shader, viewport, geometry, nullptr, &bounds) ||
+-      !bounds.extent.width || !bounds.extent.height ||
++  if (!TryCullBoardScissorDraw(vertex_shader, viewport, geometry, nullptr, &bounds)) {
++    if (!board_layer_wide_replay_) {
++      return;
++    }
++    bounds = dynamic_scissor_;
++  }
++  const bool nonempty = bounds.extent.width && bounds.extent.height;
++  if ((!nonempty && !board_layer_wide_replay_) ||
+       bounds.offset.x < 0 || bounds.offset.y < 0 ||
+       bounds.offset.x + i32(bounds.extent.width) > 1280 ||
+       bounds.offset.y + i32(bounds.extent.height) > 368) {
+     return;
+   }
+   if (board_layer_cache_live_) {
+-    auto& key = board_layer_cache_keys_[first ? 0 : 1];
++    auto& key = board_layer_cache_keys_[slot];
+     key = board_layer_candidate_key_;
+     if (first) {
+       board_layer_replay_first_prefix_size_ = key.size();
+@@ -6678,7 +6740,7 @@
+       return;
+     }
+   }
+-  auto& draw = board_layer_replay_draws_[first ? 0 : 1];
++  auto& draw = board_layer_replay_draws_[slot];
+   draw.pipeline = current_guest_graphics_pipeline_;
+   draw.layout = current_guest_graphics_pipeline_layout_->GetPipelineLayout();
+   static_assert(SPIRVShaderTranslator::kDescriptorSetCount <= 32);
+@@ -6706,24 +6768,32 @@
+   draw.stencil_compare = {dynamic_stencil_compare_mask_front_, dynamic_stencil_compare_mask_back_};
+   draw.stencil_write = {dynamic_stencil_write_mask_front_, dynamic_stencil_write_mask_back_};
+   draw.stencil_reference = {dynamic_stencil_reference_front_, dynamic_stencil_reference_back_};
+-  if (first) {
+-    board_layer_replay_first_submission_ = GetCurrentSubmission();
+-    board_layer_replay_first_pass_ = board_layer_pass_;
+-    board_layer_replay_first_ordinal_ = ordinal;
++  if (first || !board_layer_replay_first_bounds_.extent.width ||
++      !board_layer_replay_first_bounds_.extent.height) {
+     board_layer_replay_first_bounds_ = bounds;
++  } else if (nonempty) {
++    const auto& old = board_layer_replay_first_bounds_;
++    const i32 left = std::min(old.offset.x, bounds.offset.x);
++    const i32 top = std::min(old.offset.y, bounds.offset.y);
++    const i32 right = std::max(old.offset.x + i32(old.extent.width),
++                               bounds.offset.x + i32(bounds.extent.width));
++    const i32 bottom = std::max(old.offset.y + i32(old.extent.height),
++                                bounds.offset.y + i32(bounds.extent.height));
++    board_layer_replay_first_bounds_ = {{left, top}, {u32(right - left), u32(bottom - top)}};
++  }
++  const VkRect2D scope = board_layer_replay_first_bounds_;
++  advance();
++  if (!last || !scope.extent.width || !scope.extent.height) {
+     return;
+   }
+-  const auto& old = board_layer_replay_first_bounds_;
+-  const i32 left = std::min(old.offset.x, bounds.offset.x);
+-  const i32 top = std::min(old.offset.y, bounds.offset.y);
+-  const i32 right = std::max(old.offset.x + i32(old.extent.width),
+-                             bounds.offset.x + i32(bounds.extent.width));
+-  const i32 bottom = std::max(old.offset.y + i32(old.extent.height),
+-                              bounds.offset.y + i32(bounds.extent.height));
+-  const VkRect2D scope{{left, top}, {u32(right - left), u32(bottom - top)}};
++  if (!deferred_command_buffer_.BoardDrawSpanIsContiguous(offsets)) {
++    ++board_layer_cache_stats_.unsafe_stream;
++    return;
++  }
+   board_layer_replay_attempted_ = true;
+   board_layer_replay_enabled_ = false;
+   board_layer_cache_build_ = board_layer_cache_live_;
++  board_layer_replay_draw_count_ = count;
+   board_layer_replay_first_submission_ = 0;
+   if (!board_layer_replay_library_) {
+     board_layer_replay_library_ = dlopen("libhleig_board_layer_probe.so", RTLD_NOW | RTLD_LOCAL);
+@@ -6735,7 +6805,7 @@
+     const auto get_api = reinterpret_cast<const BoardLayerReplayApi* (*)()>(
+         dlsym(board_layer_replay_library_, "hleigGetBoardLayerReplayApi"));
+     board_layer_replay_api_ = get_api ? get_api() : nullptr;
+-    if (!board_layer_replay_api_ || board_layer_replay_api_->version != 3) {
++    if (!board_layer_replay_api_ || board_layer_replay_api_->version != 4) {
+       board_layer_replay_failed_ = true;
+       __android_log_print(ANDROID_LOG_ERROR, "HLEIG-LAYER-REPLAY", "probe ABI unavailable");
+       return;
+@@ -6743,7 +6813,7 @@
+   }
+   board_layer_replay_context_ = board_layer_replay_api_->create(
+       device->GetPhysicalDevice(), device->GetDevice(), device->GetQueueFamilyGraphicsCompute(),
+-      scope, board_layer_replay_draws_.data(), board_layer_cache_build_);
++      scope, board_layer_replay_draws_.data(), count, board_layer_cache_build_);
+   if (!board_layer_replay_context_) {
+     board_layer_replay_failed_ = true;
+     return;
+@@ -6753,10 +6823,15 @@
+   deferred_command_buffer_.CmdBoardLayerProbe(board_layer_replay_api_->record,
+                                              board_layer_replay_context_);
+   InvalidateReplayCommandState();
++  u32 total_indices = 0;
++  for (u32 i = 0; i < count; ++i) {
++    total_indices += board_layer_replay_draws_[i].index_count;
++  }
+   __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-REPLAY",
+-      "recorded frame=%llu submission=%llu pass=%u ordinal=%u indices=18480 rect=%d,%d,%u,%u",
++      "recorded frame=%llu submission=%llu pass=%u ordinal=%u draws=%u indices=%u rect=%d,%d,%u,%u",
+       static_cast<unsigned long long>(GetCurrentFrame()),
+-      static_cast<unsigned long long>(GetCurrentSubmission()), board_layer_pass_, ordinal,
++      static_cast<unsigned long long>(GetCurrentSubmission()), board_layer_pass_, ordinal, count,
++      total_indices,
+       scope.offset.x, scope.offset.y, scope.extent.width, scope.extent.height);
+ }
+ 
+@@ -6935,14 +7010,17 @@
+     if (board_layer_cache_build_ && !result.counters[0] && !result.counters[1] &&
+         !result.counters[2] && result.counters[3] && result.counters[3] + result.counters[4] == 942080) {
+       board_layer_cache_entries_.push_back(
+-          {board_layer_replay_context_, std::move(board_layer_cache_keys_)});
++          {board_layer_replay_context_, board_layer_replay_draw_count_,
++           board_layer_replay_draws_[0].pipeline, board_layer_replay_draws_[0].index_count,
++           std::move(board_layer_cache_keys_)});
+       board_layer_replay_context_ = nullptr;
+       board_layer_replay_submission_ = 0;
+       __android_log_print(ANDROID_LOG_INFO, "HLEIG-LAYER-CACHE",
+-                         "validated frame=%llu ready=%zu layer_bytes=%llu",
++                         "validated frame=%llu ready=%zu layer_bytes=%llu draws=%u",
+                          static_cast<unsigned long long>(GetCurrentFrame()),
+                          board_layer_cache_entries_.size(),
+-                         static_cast<unsigned long long>(result.layer_bytes));
++                         static_cast<unsigned long long>(result.layer_bytes),
++                         board_layer_replay_draw_count_);
+       return;
+     }
+   }
+diff --git a/src/gpu/xenos/vulkan/command_processor.h b/src/gpu/xenos/vulkan/command_processor.h
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -497,9 +497,13 @@
+   void InvalidateReplayCommandState();
+ 
+   static constexpr size_t kMaxBoardLayers = 6;
++  static constexpr u32 kMaxBoardLayerDraws = 8;
+   struct BoardLayerCacheEntry {
+     void* context;
+-    std::array<std::vector<u8>, 2> keys;
++    u32 draw_count;
++    VkPipeline first_pipeline;
++    u32 first_index_count;
++    std::array<std::vector<u8>, kMaxBoardLayerDraws> keys;
+   };
+   std::vector<BoardLayerCacheEntry> board_layer_cache_entries_;
+   std::vector<std::vector<u8>> board_layer_rejected_prefixes_;
+@@ -508,13 +512,15 @@
+   bool board_layer_cache_live_ = false;
+   bool board_layer_cache_build_ = false;
+   bool board_layer_cache_force_miss_ = false;
++  bool board_layer_wide_replay_ = false;
+   bool board_layer_replay_failed_ = false;
+   i32 board_layer_selected_entry_ = -1;
+-  size_t board_layer_replay_first_offset_ = 0;
+-  std::array<std::vector<u8>, 2> board_layer_cache_keys_;
++  std::array<size_t, kMaxBoardLayerDraws> board_layer_replay_offsets_{};
++  std::array<std::vector<u8>, kMaxBoardLayerDraws> board_layer_cache_keys_;
+   std::vector<u8> board_layer_candidate_key_;
+   struct BoardLayerCacheStats {
+     u32 hits = 0;
++    u32 draws_replaced = 0;
+     u32 key_misses = 0;
+     u32 forced_misses = 0;
+     u32 unsafe_stream = 0;
+@@ -531,7 +537,9 @@
+   u32 board_layer_replay_first_pass_ = 0;
+   u32 board_layer_replay_first_ordinal_ = 0;
+   VkRect2D board_layer_replay_first_bounds_{};
+-  std::array<BoardLayerReplayDraw, 2> board_layer_replay_draws_{};
++  u32 board_layer_replay_progress_ = 0;
++  u32 board_layer_replay_draw_count_ = 0;
++  std::array<BoardLayerReplayDraw, kMaxBoardLayerDraws> board_layer_replay_draws_{};
+   u32 board_layer_replay_descriptor_mask_ = 0;
+   bool board_layer_bounds_enabled_ = false;
+   u32 board_layer_pass_ = 0;
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.cpp
+@@ -35,20 +35,21 @@
+ }
+ 
+ #if REX_PLATFORM_ANDROID
+-bool DeferredCommandBuffer::TrySuppressBoardPair(size_t first, size_t second) {
+-  if (first >= second || second >= command_stream_.Size() ||
+-      (!suppressed_board_draws_.empty() && first <= suppressed_board_draws_.back())) {
++bool DeferredCommandBuffer::BoardDrawSpanIsContiguous(std::span<const size_t> draws) const {
++  if (draws.size() < 2 || draws.front() >= draws.back() || draws.back() >= command_stream_.Size()) {
+     return false;
+   }
+-  for (size_t offset = first; offset <= second;) {
++  size_t next_draw = 0;
++  for (size_t offset = draws.front(); offset <= draws.back();) {
++    if (offset > draws[next_draw]) {
++      return false;
++    }
+     const auto& entry = *reinterpret_cast<const CommandHeader*>(command_stream_.Data() + offset);
+-    if (offset == first || offset == second) {
++    if (offset == draws[next_draw]) {
+       if (entry.command != Command::kVkDrawIndexed) {
+         return false;
+       }
+-      if (offset == second) {
+-        suppressed_board_draws_.push_back(first);
+-        suppressed_board_draws_.push_back(second);
++      if (++next_draw == draws.size()) {
+         return true;
+       }
+     } else {
+@@ -74,6 +75,16 @@
+   return false;
+ }
+ 
++bool DeferredCommandBuffer::TrySuppressBoardDraws(std::span<const size_t> draws) {
++  if (draws.empty() || (!suppressed_board_draws_.empty() &&
++                        draws.front() <= suppressed_board_draws_.back()) ||
++      !BoardDrawSpanIsContiguous(draws)) {
++    return false;
++  }
++  suppressed_board_draws_.insert(suppressed_board_draws_.end(), draws.begin(), draws.end());
++  return true;
++}
++
+ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer, const TimestampReplay* timing) {
+ #else
+ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+diff --git a/src/gpu/xenos/vulkan/deferred_command_buffer.h b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+--- a/src/gpu/xenos/vulkan/deferred_command_buffer.h
++++ b/src/gpu/xenos/vulkan/deferred_command_buffer.h
+@@ -14,6 +14,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <span>
+ #include <vector>
+ 
+ #include <rex/assert.h>
+@@ -40,7 +41,8 @@
+   };
+   void Execute(VkCommandBuffer command_buffer, const TimestampReplay* timing = nullptr);
+   using NativeBoardProbe = void (*)(void*, VkCommandBuffer);
+-  bool TrySuppressBoardPair(size_t first, size_t second);
++  bool BoardDrawSpanIsContiguous(std::span<const size_t> draws) const;
++  bool TrySuppressBoardDraws(std::span<const size_t> draws);
+   void CmdBoardLayerProbe(NativeBoardProbe record, void* context) {
+     auto* args = static_cast<BoardLayerProbeArgs*>(
+         WriteCommand(Command::kBoardLayerProbe, sizeof(BoardLayerProbeArgs)));

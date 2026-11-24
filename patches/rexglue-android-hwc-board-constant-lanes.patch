@@ -1,0 +1,51 @@
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -214,6 +214,27 @@
+     words[count++] = registers[address];
+   }
+   return XXH3_64bits(words.data(), count * sizeof(u32));
++}
++
++void AppendBoardShaderConstantValues(std::string& record, const char* label,
++                                     const xenos::RegisterFile& registers, const Shader& shader,
++                                     xenos::Register constant_base) {
++  const auto& map = shader.GetConstantRegisterMap();
++  record += label;
++  const u32 base = std::to_underlying(constant_base);
++  bool first = true;
++  for (u32 index = 0; index < 256; ++index) {
++    if (!(map.float_bitmap[index >> 6] & (u64(1) << (index & 63)))) {
++      continue;
++    }
++    const u32 word = base + index * 4;
++    if (!first) {
++      record += '/';
++    }
++    first = false;
++    record += std::format("{}:{:08X}.{:08X}.{:08X}.{:08X}", index, registers[word],
++                          registers[word + 1], registers[word + 2], registers[word + 3]);
++  }
+ }
+ 
+ void AppendBoardDrawDependencies(std::string& message, u64 frame,
+@@ -2061,6 +2082,19 @@
+         command_processor_.GetDrawPacketOrigin().physical_address,
+         XXH3_64bits(state.data(), sizeof(state)));
+     texture_cache.AppendDrawTextureGenerations(identity, used_texture_mask);
++    if ((vertex_shader_hash == UINT64_C(0x0098C512876ECECD) &&
++         pixel_shader_hash == UINT64_C(0x9C0E10E9D9B88F8B)) ||
++        (vertex_shader_hash == UINT64_C(0x5A0221CF9CEC23AF) &&
++         pixel_shader_hash == UINT64_C(0x4B4FB2519FB3D058))) {
++      char constants_mode[PROP_VALUE_MAX] = {};
++      __system_property_get("debug.hleig.draw_constants", constants_mode);
++      if (constants_mode[0] == '1' && temporal_draw_capture.file) {
++        AppendBoardShaderConstantValues(identity, " vs_c=", registers, vertex_shader,
++                                       Register::SHADER_CONSTANT_000_X);
++        AppendBoardShaderConstantValues(identity, " ps_c=", registers, *pixel_shader,
++                                       Register::SHADER_CONSTANT_256_X);
++      }
++    }
+     DrawIdentityProbeLog(frame, "texture_generation", identity);
+   }
+   DrawIdentityProbeLog(frame, "draw", message);

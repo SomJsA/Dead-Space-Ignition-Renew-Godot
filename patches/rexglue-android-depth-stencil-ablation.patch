@@ -1,0 +1,52 @@
+--- a/src/gpu/xenos/vulkan/command_processor.h
++++ b/src/gpu/xenos/vulkan/command_processor.h
+@@ -543,6 +543,7 @@
+   std::array<BoardLayerReplayDraw, kMaxBoardLayerDraws> board_layer_replay_draws_{};
+   u32 board_layer_replay_descriptor_mask_ = 0;
+   bool board_layer_bounds_enabled_ = false;
++  u8 depth_stencil_ablation_mode_ = 0;
+   u32 board_layer_pass_ = 0;
+   u32 board_layer_draw_ordinal_ = 0;
+   std::vector<u32> board_kept_indices_;
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3723,6 +3723,19 @@
+     if (!BeginSubmission(true)) {
+       return draw_fail("begin_submission");
+     }
++#if REX_PLATFORM_ANDROID
++    // Diagnostics only. Keep clears and resolves on the ordinary path, and
++    // preserve draw state when the guest can observe query or export results.
++    if (!i && depth_stencil_ablation_mode_ && is_rasterization_done &&
++        !active_occlusion_query_.valid && !memexport_writes_possible) {
++      normalized_depth_control.z_enable = 0;
++      normalized_depth_control.z_write_enable = 0;
++      if (depth_stencil_ablation_mode_ == 2) {
++        normalized_depth_control.stencil_enable = 0;
++        normalized_depth_control.backface_enable = 0;
++      }
++    }
++#endif
+ 
+     if (!primitive_processor_->Process(primitive_processing_result)) {
+       return draw_fail("primitive_processing");
+@@ -5968,6 +5981,19 @@
+   }
+ 
+   if (is_opening_frame) {
++#if REX_PLATFORM_ANDROID
++    char depth_mode[PROP_VALUE_MAX] = {};
++    __system_property_get("debug.hleig.depth_stencil_ablation", depth_mode);
++    const u8 mode = depth_mode[1] == '\0' && (depth_mode[0] == '1' || depth_mode[0] == '2')
++                        ? static_cast<u8>(depth_mode[0] - '0')
++                        : 0;
++    if (mode != depth_stencil_ablation_mode_) {
++      depth_stencil_ablation_mode_ = mode;
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-DS-ABLATION", "mode=%u frame=%llu",
++                          static_cast<unsigned>(mode),
++                          static_cast<unsigned long long>(frame_current_));
++    }
++#endif
+     // The completed frame index updates first because the CPU may be under 3 frames behind.
+     frame_completed_ =
+         std::max(frame_current_, static_cast<u64>(kMaxFramesInFlight)) - kMaxFramesInFlight;

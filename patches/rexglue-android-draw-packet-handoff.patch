@@ -1,0 +1,84 @@
+--- a/src/gpu/xenos/command_processor.h
++++ b/src/gpu/xenos/command_processor.h
+@@ -158,6 +158,9 @@
+     u32 physical_address = 0;
+     u32 buffer_address = 0;
+     u32 header = 0;
++    u32 parent_packet = UINT32_MAX;
++    u32 root_buffer = 0;
++    u32 root_words = 0;
+   };
+   const DrawPacketOrigin& GetDrawPacketOrigin() const { return draw_packet_origin_; }
+ #endif
+@@ -398,6 +401,9 @@
+   u32 primary_buffer_size_ = 0;
+ #if REX_PLATFORM_ANDROID
+   u32 packet_buffer_address_ = 0;
++  u32 indirect_parent_packet_ = UINT32_MAX;
++  u32 indirect_root_buffer_ = 0;
++  u32 indirect_root_words_ = 0;
+   DrawPacketOrigin draw_packet_origin_{};
+ #endif
+ 
+--- a/src/gpu/xenos/command_processor.cpp
++++ b/src/gpu/xenos/command_processor.cpp
+@@ -944,11 +944,33 @@
+ bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
+                                                           [[maybe_unused]] u32 packet,
+                                                           [[maybe_unused]] u32 count) {
++#if REX_PLATFORM_ANDROID
++  u32 offset = reader->GetReadOffset();
++  if (offset < sizeof(u32)) {
++    offset += reader->GetCapacity();
++  }
++  const u32 parent_packet = (packet_buffer_address_ + offset - sizeof(u32)) & kPhysicalAddressMask;
++#endif
+   u32 list_ptr = CPUToGPU(reader->ReadAndSwap<u32>());
+   u32 list_length = reader->ReadAndSwap<u32>();
+   REX_ASSERT((list_length & ~0xFFFFF) == 0);
+   list_length &= 0xFFFFF;
++#if REX_PLATFORM_ANDROID
++  const u32 previous_parent = std::exchange(indirect_parent_packet_, parent_packet);
++  const bool is_root = !indirect_root_words_;
++  if (is_root) {
++    indirect_root_buffer_ = list_ptr;
++    indirect_root_words_ = list_length;
++  }
++#endif
+   ExecuteIndirectBuffer(GPUToCPU(list_ptr), list_length);
++#if REX_PLATFORM_ANDROID
++  indirect_parent_packet_ = previous_parent;
++  if (is_root) {
++    indirect_root_buffer_ = 0;
++    indirect_root_words_ = 0;
++  }
++#endif
+   return true;
+ }
+ 
+@@ -1272,7 +1294,8 @@
+   }
+   draw_packet_origin_ = {
+       (packet_buffer_address_ + offset - bytes_back) & kPhysicalAddressMask,
+-      packet_buffer_address_ & kPhysicalAddressMask, packet};
++      packet_buffer_address_ & kPhysicalAddressMask, packet,
++      indirect_parent_packet_, indirect_root_buffer_, indirect_root_words_};
+ #endif
+   const diagnostics::AndroidPresentPhaseTraceConfig& trace_config =
+       diagnostics::GetAndroidPresentPhaseTraceConfig();
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -1731,9 +1731,11 @@
+   }
+   if (probe_mode == DrawIdentityProbeMode::kPacketOrigin) {
+     const auto& origin = command_processor_.GetDrawPacketOrigin();
+-    message += std::format(" pm4_addr={:08X} pm4_buffer={:08X} pm4_header={:08X} pm4_draw={:08X}",
++    message += std::format(" pm4_addr={:08X} pm4_buffer={:08X} pm4_header={:08X} pm4_draw={:08X}"
++                            " pm4_parent={:08X} pm4_root={:08X} pm4_root_words={}",
+                           origin.physical_address, origin.buffer_address, origin.header,
+-                          GetRegisterFile().Get<xenos::reg::VGT_DRAW_INITIATOR>().value);
++                          GetRegisterFile().Get<xenos::reg::VGT_DRAW_INITIATOR>().value,
++                          origin.parent_packet, origin.root_buffer, origin.root_words);
+   }
+   DrawIdentityProbeLog(frame, "draw", message);
+ #else

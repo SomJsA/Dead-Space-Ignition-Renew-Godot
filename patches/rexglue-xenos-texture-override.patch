@@ -1,0 +1,34 @@
+diff --git a/src/gpu/xenos/d3d12/texture_cache.cpp b/src/gpu/xenos/d3d12/texture_cache.cpp
+--- a/src/gpu/xenos/d3d12/texture_cache.cpp
++++ b/src/gpu/xenos/d3d12/texture_cache.cpp
+@@
++#include <filesystem>
++#include <format>
++#include <fstream>
++#include <vector>
+@@
+   u32 depth = is_3d ? depth_or_array_size : 1;
+   u32 array_size = is_3d ? 1 : depth_or_array_size;
+   xenos::TextureFormat guest_format = texture_key.format;
++  if (load_base && texture_key.base_page != 0) {
++    const u32 guest_base_size = d3d12_texture.GetGuestBaseSize();
++    const std::filesystem::path override_path =
++        std::filesystem::path("xenos_texture_overrides") /
++        std::format("xenos_{:08X}_{}.bin", texture_key.base_page << 12, guest_base_size);
++    if (guest_base_size != 0 && std::filesystem::exists(override_path)) {
++      std::vector<std::byte> override_bytes(guest_base_size);
++      std::ifstream override_file(override_path, std::ios::binary);
++      override_file.read(reinterpret_cast<char*>(override_bytes.data()),
++                         static_cast<std::streamsize>(override_bytes.size()));
++      if (override_file.gcount() == static_cast<std::streamsize>(override_bytes.size())) {
++        auto copy_result = GetSharedMemory().GetPhysicalMemory().CopyToPhysical(
++            texture_key.base_page << 12, override_bytes);
++        if (!copy_result) {
++          REXGPU_WARN("Texture override {} could not be copied: {}", override_path.string(),
++                      copy_result.error().GetDescription());
++        } else {
++          REXGPU_INFO("Applied Xenos texture override {}", override_path.string());
++        }
++      }
++    }
++  }

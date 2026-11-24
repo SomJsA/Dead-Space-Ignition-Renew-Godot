@@ -1,0 +1,211 @@
+diff --git a/src/gpu/xenos/vulkan/command_processor.cpp b/src/gpu/xenos/vulkan/command_processor.cpp
+index 44175cb..f829312 100644
+--- a/src/gpu/xenos/vulkan/command_processor.cpp
++++ b/src/gpu/xenos/vulkan/command_processor.cpp
+@@ -3629,6 +3629,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
+                                     normalized_color_mask, *vertex_shader)) {
+     return draw_fail("render_target_update");
+   }
++  render_target_cache_->LogDrawIdentity(vertex_shader->GetUcodeDataHash(),
++                                        pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
++                                        pixel_shader != nullptr, prim_type, index_count,
++                                        normalized_color_mask, normalized_depth_control);
+
+   // The pipeline needs the render target cache render pass and translates the shaders.
+   VkPipeline pipeline;
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.cpp b/src/gpu/xenos/vulkan/render_target_cache.cpp
+index eea0c11..3f05c32 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.cpp
++++ b/src/gpu/xenos/vulkan/render_target_cache.cpp
+@@ -18,10 +18,18 @@
+ #include <format>
+ #include <iterator>
+ #include <memory>
++#include <string>
+ #include <tuple>
+ #include <utility>
+ #include <vector>
+
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/log.h>
++#include <sys/system_properties.h>
++#endif
++
+ #include <SPIRV/GLSL.std.450.h>
+
+ #include <rex/assert.h>
+@@ -43,6 +51,28 @@
+
+ namespace rex::gpu::vulkan {
+
++namespace {
++
++bool DrawIdentityProbeEnabled() {
++#if REX_PLATFORM_ANDROID
++  char enabled[PROP_VALUE_MAX] = {};
++  return __system_property_get("debug.hleig.draw_identity", enabled) > 0 && enabled[0] == '1';
++#else
++  return false;
++#endif
++}
++
++void DrawIdentityProbeLog(const char* kind, const std::string& message) {
++#if REX_PLATFORM_ANDROID
++  __android_log_print(ANDROID_LOG_INFO, "HLEIG-DRAWID", "kind=%s %s", kind, message.c_str());
++#else
++  (void)kind;
++  (void)message;
++#endif
++}
++
++}  // namespace
++
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/host_depth_store_1xmsaa_cs.h"
+ #include "../shaders/vulkan_spirv/host_depth_store_2xmsaa_cs.h"
+@@ -1076,6 +1106,20 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
+         resolve_info.GetCopyShader(GetDrawResolutionScaleX(), GetDrawResolutionScaleY(),
+                                    copy_shader_constants, copy_group_count_x, copy_group_count_y);
+     REX_ASSERT(copy_group_count_x && copy_group_count_y);
++    if (DrawIdentityProbeEnabled()) {
++      u32 base_tiles;
++      u32 row_length_tiles;
++      u32 rows;
++      u32 pitch_tiles;
++      resolve_info.GetCopyEDRAMTileSpan(base_tiles, row_length_tiles, rows, pitch_tiles);
++      DrawIdentityProbeLog(
++          "resolve",
++          std::format("mode=copy shader={} src=edram dst=guest:{:08X} extent={:08X}/{:08X} "
++                      "tiles={} row={} rows={} pitch={} rects=1",
++                      static_cast<u32>(copy_shader), resolve_info.copy_dest_base,
++                      resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
++                      base_tiles, row_length_tiles, rows, pitch_tiles));
++    }
+     if (copy_shader != draw_state::ResolveCopyShaderIndex::kUnknown) {
+       const draw_state::ResolveCopyShaderTraits& copy_shader_info =
+           draw_state::kResolveCopyShaderInfo[static_cast<size_t>(copy_shader)];
+@@ -1414,6 +1458,57 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
+   return true;
+ }
+
++void VulkanRenderTargetCache::LogDrawIdentity(
++    u64 vertex_shader_hash, u64 pixel_shader_hash, bool has_pixel_shader,
++    xenos::PrimitiveType primitive_type, u32 index_count, u32 normalized_color_mask,
++    xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const {
++#if REX_PLATFORM_ANDROID
++  if (!DrawIdentityProbeEnabled()) {
++    return;
++  }
++
++  auto format_render_target = [](const RenderTarget* render_target) -> std::string {
++    if (!render_target) {
++      return "none";
++    }
++    RenderTargetKey key = render_target->GetKey();
++    return std::format("{:08X},{},{},{},{},{}", key.key, static_cast<u32>(key.base_tiles),
++                       static_cast<u32>(key.pitch_tiles_at_32bpp),
++                       static_cast<u32>(key.msaa_samples), static_cast<u32>(key.is_depth),
++                       static_cast<u32>(key.resource_format));
++  };
++
++  auto rb_surface_info = GetRegisterFile().Get<xenos::reg::RB_SURFACE_INFO>();
++  std::string pixel_shader_identity =
++      has_pixel_shader ? std::format("{:016X}", pixel_shader_hash) : "NULL";
++  std::string message = std::format(
++      "vs={:016X} ps={} prim={} idx={} cm={:08X} ds={:08X} zen={} zw={} st={} "
++      "rp={:08X} pitch_px={} pitch_tiles32={} path={} rt0={} rt1={} rt2={} rt3={} rt4={}",
++      vertex_shader_hash, pixel_shader_identity, static_cast<u32>(primitive_type), index_count,
++      normalized_color_mask, normalized_depth_control.value,
++      static_cast<u32>(normalized_depth_control.z_enable),
++      static_cast<u32>(normalized_depth_control.z_write_enable),
++      static_cast<u32>(normalized_depth_control.stencil_enable), last_update_render_pass_key_.key,
++      static_cast<u32>(rb_surface_info.surface_pitch),
++      last_update_framebuffer_pitch_tiles_at_32bpp_,
++      GetPath() == Path::kHostRenderTargets ? 'H' : 'I',
++      format_render_target(last_update_framebuffer_attachments_[0]),
++      format_render_target(last_update_framebuffer_attachments_[1]),
++      format_render_target(last_update_framebuffer_attachments_[2]),
++      format_render_target(last_update_framebuffer_attachments_[3]),
++      format_render_target(last_update_framebuffer_attachments_[4]));
++  DrawIdentityProbeLog("draw", message);
++#else
++  (void)vertex_shader_hash;
++  (void)pixel_shader_hash;
++  (void)has_pixel_shader;
++  (void)primitive_type;
++  (void)index_count;
++  (void)normalized_color_mask;
++  (void)normalized_depth_control;
++#endif
++}
++
+ void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
+     VkRenderingAttachmentInfo* color_attachments, u32* color_attachment_count_out,
+     VkRenderingAttachmentInfo* depth_attachment,
+@@ -4193,6 +4288,29 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+     resolve_clear_rect.baseArrayLayer = 0;
+     resolve_clear_rect.layerCount = 1;
+   }
++  auto format_probe_render_target = [](const RenderTarget* render_target) -> std::string {
++    if (!render_target) {
++      return "none";
++    }
++    RenderTargetKey key = render_target->GetKey();
++    return std::format("{:08X},{},{},{},{},{}", key.key, static_cast<u32>(key.base_tiles),
++                       static_cast<u32>(key.pitch_tiles_at_32bpp),
++                       static_cast<u32>(key.msaa_samples), static_cast<u32>(key.is_depth),
++                       static_cast<u32>(key.resource_format));
++  };
++  if (resolve_clear_needed && DrawIdentityProbeEnabled()) {
++    std::string destinations;
++    for (u32 i = 0; i < render_target_count; ++i) {
++      destinations += std::format(" rt{}={}", i, format_probe_render_target(render_targets[i]));
++    }
++    DrawIdentityProbeLog(
++        "resolve",
++        std::format("mode=clear rects=1 area={},{} {}x{} depth={:08X} color={:016X}{}",
++                    resolve_clear_rectangle->x_pixels, resolve_clear_rectangle->y_pixels,
++                    resolve_clear_rectangle->width_pixels, resolve_clear_rectangle->height_pixels,
++                    render_target_resolve_clear_values[0], render_target_resolve_clear_values[1],
++                    destinations));
++  }
+
+   // Stores host depth when the only depth destination is also its own host depth source.
+   bool host_depth_store_set_up = false;
+@@ -4617,6 +4735,19 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+           it_merged_last = it_merge;
+         }
+         REX_ASSERT(transfer_rectangle_count != 0);
++        if (DrawIdentityProbeEnabled()) {
++          DrawIdentityProbeLog(
++              "transfer",
++              std::format("mode={} src={} dst={} host={} tiles={}-{} rects={} rp={:08X} "
++                          "pitch_tiles32={}",
++                          static_cast<u32>(it->shader_key.mode),
++                          format_probe_render_target(it->transfer.source),
++                          format_probe_render_target(dest_rt),
++                          format_probe_render_target(it_merged_first->transfer.host_depth_source),
++                          it_merged_first->transfer.start_tiles, it_merged_last->transfer.end_tiles,
++                          transfer_rectangle_count, transfer_render_pass_key.key,
++                          static_cast<u32>(dest_rt_key.pitch_tiles_at_32bpp)));
++        }
+         it = it_merged_last;
+
+         REX_ASSERT(it->transfer.source != nullptr);
+diff --git a/src/gpu/xenos/vulkan/render_target_cache.h b/src/gpu/xenos/vulkan/render_target_cache.h
+index 161982b..896dcbe 100644
+--- a/src/gpu/xenos/vulkan/render_target_cache.h
++++ b/src/gpu/xenos/vulkan/render_target_cache.h
+@@ -110,6 +110,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+               u32 normalized_color_mask, const Shader& vertex_shader) override;
+   RenderPassKey GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
++  void LogDrawIdentity(u64 vertex_shader_hash, u64 pixel_shader_hash, bool has_pixel_shader,
++                       xenos::PrimitiveType primitive_type, u32 index_count,
++                       u32 normalized_color_mask,
++                       xenos::reg::RB_DEPTHCONTROL normalized_depth_control) const;
+   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
+   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
+   void GetLastUpdateRenderingAttachments(VkRenderingAttachmentInfo* color_attachments,

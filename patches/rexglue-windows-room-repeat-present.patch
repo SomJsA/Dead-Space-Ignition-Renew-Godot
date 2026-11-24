@@ -1,0 +1,70 @@
+--- a/src/gpu/present_thread.cpp
++++ b/src/gpu/present_thread.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <iterator>
+ #include <thread>
+ 
+ #if defined(_WIN32)
+@@ -25,6 +26,21 @@
+ namespace {
+ 
+ constexpr u32 kFrameWaitMs = 100;
++bool RepeatRoomOutput() {
++#if defined(_WIN32)
++  wchar_t enabled[2]{};
++  if (GetEnvironmentVariableW(L"HLEIG_ROOM_REPEAT_PRESENT", enabled, std::size(enabled)) != 1 ||
++      enabled[0] != L'1') {
++    return false;
++  }
++  wchar_t mode[24]{};
++  const auto size = GetEnvironmentVariableW(L"HLEIG_ROOM_MODE", mode, std::size(mode));
++  return size > 0 && size < std::size(mode);
++#else
++  return false;
++#endif
++}
++
+ constexpr auto kSkipDelay = std::chrono::milliseconds(5);
+ constexpr auto kSleepStep = std::chrono::milliseconds(20);
+ 
+@@ -60,9 +76,15 @@
+ 
+ void GraphicsSystem::State::PresentLoop(const std::stop_token& stop) {
+   const bool use_precise_sleep = UsePrecisePresentSleep();
++  const bool repeat_room_output = RepeatRoomOutput();
++  bool has_presented_guest_frame = false;
+   auto next_present = std::chrono::steady_clock::now();
+   while (!stop.stop_requested()) {
+-    const rex::gpu::FrameStatus status = driver->WaitForFrame(kFrameWaitMs);
++    // The frame limiter already paces this thread. Poll for a new mailbox frame
++    // when the room can safely redraw the last one, and leave guest steps alone.
++    const bool repeat = repeat_room_output && has_presented_guest_frame &&
++                        owner.GetSettings().frame_limit.Get() > 0.0;
++    const rex::gpu::FrameStatus status = driver->WaitForFrame(repeat ? 0 : kFrameWaitMs);
+     if (status.new_frame) {
+       CountFrame();
+     }
+@@ -78,10 +100,12 @@
+       resize_pending = false;
+     }
+     if (resize) {
++      has_presented_guest_frame = false;
+       driver->ResizeSurface(new_width, new_height);
+     }
+ 
+     if (!driver->BeginPresent()) {
++      has_presented_guest_frame = false;
+       SleepUntil(std::chrono::steady_clock::now() + kSkipDelay, stop);
+       continue;
+     }
+@@ -92,6 +116,7 @@
+       }
+     }
+     driver->EndPresent();
++    has_presented_guest_frame |= status.new_frame;
+ 
+     const f64 limit = owner.GetSettings().frame_limit.Get();
+     const auto now = std::chrono::steady_clock::now();

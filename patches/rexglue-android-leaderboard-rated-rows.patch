@@ -1,0 +1,606 @@
+diff --git a/src/xam/leaderboard_stats_core.cpp b/src/xam/leaderboard_stats_core.cpp
+--- a/src/xam/leaderboard_stats_core.cpp
++++ b/src/xam/leaderboard_stats_core.cpp
+@@ -17,9 +17,12 @@
+ using u16 = std::uint16_t;
+ using u32 = std::uint32_t;
+ using u64 = std::uint64_t;
+-
+-constexpr std::array<u8, 8> kStoreMagic = {'H', 'L', 'B', 'M', '0', '0', '0', '1'};
+-constexpr u32 kStoreVersion = 1;
++using i64 = std::int64_t;
++
++constexpr std::array<u8, 8> kLegacyStoreMagic = {'H', 'L', 'B', 'M', '0', '0', '0', '1'};
++constexpr std::array<u8, 8> kRatedStoreMagic = {'H', 'L', 'B', 'M', '0', '0', '0', '2'};
++constexpr u32 kLegacyStoreVersion = 1;
++constexpr u32 kRatedStoreVersion = 2;
+ constexpr u32 kStoreHeaderSize = 32;
+ constexpr u32 kStoreRecordSize = 64;
+ constexpr u32 kMaxWriteViews = 10;
+@@ -28,7 +31,11 @@
+ constexpr u32 kTitleCapacityColumnSize = 28;
+ constexpr u32 kMaxGamertagChars = kLeaderboardGamertagStorageSize - 1;
+ constexpr u32 kStatsValueInteger = 1;
++constexpr u32 kStatsValueRating = 2;
+ constexpr u32 kStatsValueDouble = 3;
++constexpr u8 kStatsValueUnavailable = 0xFF;
++// V2 stores one rating marker ahead of its native view's logical columns.
++constexpr u32 kRatingColumn = 0;
+ constexpr double kSyntheticTraceRouteMilliseconds = 39550.0;
+ 
+ u16 ReadBe16(const u8* bytes) {
+@@ -96,6 +103,16 @@
+     return std::isfinite(std::bit_cast<double>(value_bits));
+   }
+   return value_type == kStatsValueInteger && value_bits <= std::numeric_limits<u32>::max();
++}
++
++bool IsRatedTitleView(u32 title_id, u32 view_id) {
++  return title_id == kDeadSpaceIgnitionTitleId && view_id >= 13 && view_id <= 64;
++}
++
++bool IsRatedColumn(const LeaderboardValue& value) {
++  return ((value.column_id == 1 && value.value_type == kStatsValueInteger) ||
++          (value.column_id == 2 && value.value_type == kStatsValueDouble)) &&
++         IsSupportedValue(value.value_type, value.value_bits);
+ }
+ 
+ std::array<u8, kLeaderboardGamertagStorageSize> EncodeInlineGamertag(std::u16string_view input) {
+@@ -210,13 +227,64 @@
+                      found->second.submitted_filetime, found->second.xuid);
+ }
+ 
++bool LeaderboardStatsCore::HasRatedRows(u32 view_id) const {
++  const auto first = entries_.lower_bound({view_id, kRatingColumn, 0});
++  return first != entries_.end() && first->first.view_id == view_id &&
++         first->first.column_id == kRatingColumn;
++}
++
+ bool LeaderboardStatsCore::WriteViews(u64 xuid, std::span<const LeaderboardViewInput> views,
+                                       u64 submitted_filetime) {
+   if (!xuid || views.empty()) {
+     return false;
+   }
++  std::set<u32> rated_views;
++  for (const LeaderboardViewInput& view : views) {
++    if (!view.rating) {
++      continue;
++    }
++    if (!IsRatedTitleView(title_id_, view.view_id) || !rated_views.insert(view.view_id).second ||
++        view.values.size() > kLeaderboardStatsMaxColumns) {
++      return false;
++    }
++    std::set<u32> columns;
++    for (const LeaderboardValue& value : view.values) {
++      if (!IsRatedColumn(value) || !columns.insert(value.column_id).second) {
++        return false;
++      }
++    }
++  }
++
+   bool saw_valid_value = false;
+   for (const LeaderboardViewInput& view : views) {
++    const EntryKey rating_key{view.view_id, kRatingColumn, xuid};
++    if (view.rating) {
++      saw_valid_value = true;
++      const auto previous = entries_.find(rating_key);
++      if (previous != entries_.end() &&
++          *view.rating <= std::bit_cast<i64>(previous->second.value_bits)) {
++        continue;
++      }
++      auto entry = entries_.lower_bound({view.view_id, kRatingColumn, 0});
++      while (entry != entries_.end() && entry->first.view_id == view.view_id) {
++        if (entry->first.xuid == xuid) {
++          entry = entries_.erase(entry);
++        } else {
++          ++entry;
++        }
++      }
++      const auto insert = [&](const LeaderboardValue& value) {
++        entries_.emplace(
++            EntryKey{view.view_id, value.column_id, xuid},
++            Entry{xuid, view.view_id, value.column_id, value.value_type, value.value_bits,
++                  submitted_filetime, local_gamertag_});
++      };
++      insert({kRatingColumn, kStatsValueRating, std::bit_cast<u64>(*view.rating)});
++      for (const LeaderboardValue& value : view.values) {
++        insert(value);
++      }
++      continue;
++    }
+     if (!view.view_id || view.values.empty() || view.values.size() > kLeaderboardStatsMaxColumns) {
+       continue;
+     }
+@@ -225,6 +293,9 @@
+         continue;
+       }
+       saw_valid_value = true;
++      if (rated_views.contains(view.view_id) || entries_.contains(rating_key)) {
++        continue;
++      }
+       Entry candidate;
+       candidate.xuid = xuid;
+       candidate.view_id = view.view_id;
+@@ -262,34 +333,41 @@
+     if (!spec.view_id) {
+       continue;
+     }
++    const bool rated = HasRatedRows(spec.view_id);
+     std::vector<u16> column_ids = spec.column_ids;
+-    if (column_ids.empty() && derive_missing_columns) {
++    const auto view_begin = entries_.lower_bound({spec.view_id, kRatingColumn, 0});
++    if (!rated && column_ids.empty() && derive_missing_columns) {
+       std::set<u16> derived;
+-      for (const auto& [key, entry] : entries_) {
+-        if (entry.view_id == spec.view_id && entry.column_id) {
+-          derived.insert(static_cast<u16>(entry.column_id));
+-        }
++      for (auto it = view_begin; it != entries_.end() && it->first.view_id == spec.view_id; ++it) {
++        derived.insert(static_cast<u16>(it->first.column_id));
+       }
+       column_ids.assign(derived.begin(), derived.end());
+     }
+-    if (column_ids.empty()) {
++    if (!rated && column_ids.empty()) {
+       continue;
+     }
+     SnapshotView snapshot;
+     snapshot.view_id = spec.view_id;
+     snapshot.column_ids.assign(column_ids.begin(), column_ids.end());
+-    u32 primary_column = column_ids.front();
++    u32 primary_column = column_ids.empty() ? 0 : column_ids.front();
+     if (spec.view_id == 64 &&
+         std::find(column_ids.begin(), column_ids.end(), 2) != column_ids.end()) {
+       primary_column = 2;
+     }
+ 
+     std::map<u64, SnapshotRow> grouped;
+-    for (const auto& [key, entry] : entries_) {
+-      if (entry.view_id != spec.view_id ||
+-          (!by_xuid && !allowed_xuids.empty() && !allowed_xuids.contains(entry.xuid)) ||
+-          std::find(column_ids.begin(), column_ids.end(),
+-                    static_cast<u16>(entry.column_id)) == column_ids.end()) {
++    for (auto it = view_begin; it != entries_.end() && it->first.view_id == spec.view_id; ++it) {
++      const Entry& entry = it->second;
++      const bool rating_entry = entry.column_id == kRatingColumn;
++      if (rated && !rating_entry && !grouped.contains(entry.xuid)) {
++        continue;
++      }
++      if (!rated && !by_xuid && !allowed_xuids.empty() && !allowed_xuids.contains(entry.xuid)) {
++        continue;
++      }
++      if (!rating_entry &&
++          std::find(column_ids.begin(), column_ids.end(), static_cast<u16>(entry.column_id)) ==
++              column_ids.end()) {
+         continue;
+       }
+       SnapshotRow& row = grouped[entry.xuid];
+@@ -297,12 +375,16 @@
+       row.view_id = entry.view_id;
+       row.submitted_filetime = entry.submitted_filetime;
+       row.gamertag = entry.gamertag;
+-      row.values.push_back({.column_id = entry.column_id,
+-                            .value_type = entry.value_type,
+-                            .value_bits = entry.value_bits});
+-    }
+-
+-    if (grouped.empty() && !allowed_xuids.empty() && !by_xuid) {
++      if (rating_entry) {
++        row.rating = std::bit_cast<i64>(entry.value_bits);
++      } else {
++        row.values.push_back({.column_id = entry.column_id,
++                              .value_type = entry.value_type,
++                              .value_bits = entry.value_bits});
++      }
++    }
++
++    if (!rated && grouped.empty() && !allowed_xuids.empty() && !by_xuid) {
+       SnapshotRow synthetic;
+       synthetic.xuid = *allowed_xuids.begin();
+       synthetic.view_id = spec.view_id;
+@@ -318,10 +400,10 @@
+     std::vector<SnapshotRow> rows;
+     rows.reserve(grouped.size());
+     for (auto& [xuid, row] : grouped) {
+-      if (std::none_of(row.values.begin(), row.values.end(),
+-                       [primary_column](const LeaderboardValue& value) {
+-                         return value.column_id == primary_column;
+-                       })) {
++      if (!rated && std::none_of(row.values.begin(), row.values.end(),
++                                 [primary_column](const LeaderboardValue& value) {
++                                   return value.column_id == primary_column;
++                                 })) {
+         continue;
+       }
+       std::sort(row.values.begin(), row.values.end(),
+@@ -331,21 +413,33 @@
+       rows.push_back(std::move(row));
+     }
+ 
+-    std::sort(rows.begin(), rows.end(),
+-              [primary_column](const SnapshotRow& lhs, const SnapshotRow& rhs) {
+-                const auto value_for =
+-                    [primary_column](const SnapshotRow& row) -> const LeaderboardValue& {
+-                  return *std::find_if(row.values.begin(), row.values.end(),
+-                                       [primary_column](const LeaderboardValue& value) {
+-                                         return value.column_id == primary_column;
+-                                       });
+-                };
+-                const LeaderboardValue& lhs_value = value_for(lhs);
+-                const LeaderboardValue& rhs_value = value_for(rhs);
+-                return BetterValue(lhs_value.value_type, lhs_value.value_bits,
+-                                   lhs.submitted_filetime, lhs.xuid, rhs_value.value_type,
+-                                   rhs_value.value_bits, rhs.submitted_filetime, rhs.xuid);
+-              });
++    if (rated) {
++      std::sort(rows.begin(), rows.end(), [](const SnapshotRow& lhs, const SnapshotRow& rhs) {
++        if (lhs.rating != rhs.rating) {
++          return lhs.rating > rhs.rating;
++        }
++        if (lhs.submitted_filetime != rhs.submitted_filetime) {
++          return lhs.submitted_filetime < rhs.submitted_filetime;
++        }
++        return lhs.xuid < rhs.xuid;
++      });
++    } else {
++      std::sort(rows.begin(), rows.end(),
++                [primary_column](const SnapshotRow& lhs, const SnapshotRow& rhs) {
++                  const auto value_for =
++                      [primary_column](const SnapshotRow& row) -> const LeaderboardValue& {
++                    return *std::find_if(row.values.begin(), row.values.end(),
++                                         [primary_column](const LeaderboardValue& value) {
++                                           return value.column_id == primary_column;
++                                         });
++                  };
++                  const LeaderboardValue& lhs_value = value_for(lhs);
++                  const LeaderboardValue& rhs_value = value_for(rhs);
++                  return BetterValue(lhs_value.value_type, lhs_value.value_bits,
++                                     lhs.submitted_filetime, lhs.xuid, rhs_value.value_type,
++                                     rhs_value.value_bits, rhs.submitted_filetime, rhs.xuid);
++                });
++    }
+ 
+     for (size_t i = 0; i < rows.size(); ++i) {
+       rows[i].rank = static_cast<u32>(i + 1);
+@@ -357,13 +451,14 @@
+                          [pivot](const SnapshotRow& row) { return row.xuid != pivot; }),
+           rows.end());
+     }
++    if (rated && !by_xuid && !allowed_xuids.empty()) {
++      std::erase_if(rows, [&](const SnapshotRow& row) { return !allowed_xuids.contains(row.xuid); });
++    }
+     if (by_rank) {
+-      pivot = pivot ? pivot : 1;
+-      if (pivot <= rows.size()) {
+-        rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(pivot - 1));
+-      } else {
+-        rows.clear();
+-      }
++      const u64 first_rank = pivot ? pivot : 1;
++      rows.erase(rows.begin(),
++                 std::lower_bound(rows.begin(), rows.end(), first_rank,
++                                  [](const SnapshotRow& row, u64 rank) { return row.rank < rank; }));
+     }
+     const u32 row_limit = std::min(max_rows, kMaxResultRows);
+     if (rows.size() > row_limit) {
+@@ -398,10 +493,12 @@
+                            static_cast<u64>(specs.size()) * kLeaderboardResultsViewSize;
+     u64 largest_capacity_row = 0;
+     for (const LeaderboardColumnSpec& spec : specs) {
++      const bool rated = HasRatedRows(spec.view_id);
+       largest_capacity_row =
+           std::max(largest_capacity_row,
+-                   static_cast<u64>(kTitleCapacityRowSize) +
+-                       static_cast<u64>(spec.column_ids.size()) * kTitleCapacityColumnSize);
++                   static_cast<u64>(rated ? kLeaderboardResultsRowSize : kTitleCapacityRowSize) +
++                       static_cast<u64>(spec.column_ids.size()) *
++                           (rated ? kLeaderboardResultsColumnSize : kTitleCapacityColumnSize));
+     }
+     if (fixed_size >= buffer_size || largest_capacity_row == 0) {
+       safe_rows = 0;
+@@ -448,7 +545,7 @@
+       WriteBe64(row_bytes, row.xuid);
+       WriteBe32(row_bytes + 8, row.rank);
+       WriteBe32(row_bytes + 12, 0);
+-      WriteBe64(row_bytes + 16, 0);
++      WriteBe64(row_bytes + 16, std::bit_cast<u64>(row.rating.value_or(0)));
+       const auto gamertag = EncodeInlineGamertag(row.gamertag);
+       std::memcpy(row_bytes + 24, gamertag.data(), gamertag.size());
+       WriteBe32(row_bytes + 40, static_cast<u32>(view.column_ids.size()));
+@@ -471,7 +568,13 @@
+             [column_id](const LeaderboardValue& item) { return item.column_id == column_id; });
+         if (value != row.values.end()) {
+           column_bytes[8] = static_cast<u8>(value->value_type);
+-          WriteBe64(column_bytes + 16, value->value_bits);
++          if (row.rating && value->value_type == kStatsValueInteger) {
++            WriteBe32(column_bytes + 16, static_cast<u32>(value->value_bits));
++          } else {
++            WriteBe64(column_bytes + 16, value->value_bits);
++          }
++        } else if (row.rating) {
++          column_bytes[8] = kStatsValueUnavailable;
+         }
+       }
+     }
+@@ -484,16 +587,16 @@
+ 
+ std::vector<u8> LeaderboardStatsCore::Serialize(u64 xuid) const {
+   std::vector<u8> bytes(kStoreHeaderSize, 0);
+-  std::memcpy(bytes.data(), kStoreMagic.data(), kStoreMagic.size());
+-  WriteLe32(bytes.data() + 8, kStoreVersion);
+   WriteLe32(bytes.data() + 12, kStoreHeaderSize);
+   WriteLe32(bytes.data() + 16, title_id_);
+   u32 count = 0;
++  bool rated = false;
+ 
+   for (const auto& [key, entry] : entries_) {
+     if (key.xuid != xuid) {
+       continue;
+     }
++    rated = rated || key.column_id == kRatingColumn;
+     const u32 gamertag_chars = static_cast<u32>(entry.gamertag.size());
+     const u32 record_size = kStoreRecordSize + static_cast<u32>(gamertag_chars * sizeof(u16));
+     const size_t offset = bytes.size();
+@@ -512,32 +615,44 @@
+     }
+     ++count;
+   }
++  const auto& magic = rated ? kRatedStoreMagic : kLegacyStoreMagic;
++  std::memcpy(bytes.data(), magic.data(), magic.size());
++  WriteLe32(bytes.data() + 8, rated ? kRatedStoreVersion : kLegacyStoreVersion);
+   WriteLe32(bytes.data() + 20, count);
+   return bytes;
+ }
+ 
+ bool LeaderboardStatsCore::Deserialize(u64 xuid, std::span<const u8> bytes) {
+-  if (bytes.size() < kStoreHeaderSize ||
+-      std::memcmp(bytes.data(), kStoreMagic.data(), kStoreMagic.size()) != 0) {
++  if (bytes.size() < kStoreHeaderSize) {
+     return false;
+   }
+   const u32 version = ReadLe32(bytes.data() + 8);
+   const u32 header_size = ReadLe32(bytes.data() + 12);
+   const u32 title_id = ReadLe32(bytes.data() + 16);
+   const u32 record_count = ReadLe32(bytes.data() + 20);
+-  if (version != kStoreVersion || header_size != kStoreHeaderSize || title_id != title_id_) {
++  const bool rated = version == kRatedStoreVersion;
++  const auto& expected_magic = rated ? kRatedStoreMagic : kLegacyStoreMagic;
++  if ((!rated && version != kLegacyStoreVersion) ||
++      std::memcmp(bytes.data(), expected_magic.data(), expected_magic.size()) != 0 ||
++      header_size != kStoreHeaderSize || title_id != title_id_) {
++    return false;
++  }
++  if (rated && (title_id != kDeadSpaceIgnitionTitleId || !xuid ||
++                ReadLe64(bytes.data() + 24) != 0 ||
++                record_count > (bytes.size() - header_size) / kStoreRecordSize)) {
+     return false;
+   }
+ 
+   std::map<EntryKey, Entry> loaded_entries;
+   size_t offset = header_size;
++  bool saw_rating = false;
+   for (u32 i = 0; i < record_count; ++i) {
+-    if (offset + kStoreRecordSize > bytes.size()) {
++    if (kStoreRecordSize > bytes.size() - offset) {
+       return false;
+     }
+     const u8* record = bytes.data() + offset;
+     const u32 record_size = ReadLe32(record);
+-    if (record_size < kStoreRecordSize || offset + record_size > bytes.size()) {
++    if (record_size < kStoreRecordSize || record_size > bytes.size() - offset) {
+       return false;
+     }
+     Entry entry;
+@@ -548,10 +663,14 @@
+     entry.value_bits = ReadLe64(record + 24);
+     entry.submitted_filetime = ReadLe64(record + 32);
+     const u32 gamertag_chars = ReadLe32(record + 44);
+-    if (entry.xuid != xuid || !entry.view_id || !entry.column_id ||
+-        !IsSupportedValue(entry.value_type, entry.value_bits) ||
+-        gamertag_chars > kMaxGamertagChars ||
+-        kStoreRecordSize + static_cast<size_t>(gamertag_chars) * sizeof(u16) > record_size) {
++    const bool rating_entry = rated && entry.column_id == kRatingColumn &&
++                              entry.value_type == kStatsValueRating &&
++                              IsRatedTitleView(title_id, entry.view_id);
++    const size_t expected_size = kStoreRecordSize + static_cast<size_t>(gamertag_chars) * sizeof(u16);
++    if (entry.xuid != xuid || !entry.view_id || gamertag_chars > kMaxGamertagChars ||
++        expected_size > record_size ||
++        (!rating_entry &&
++         (!entry.column_id || !IsSupportedValue(entry.value_type, entry.value_bits)))) {
+       return false;
+     }
+     entry.gamertag.resize(gamertag_chars);
+@@ -559,11 +678,37 @@
+       entry.gamertag[c] =
+           static_cast<char16_t>(ReadLe16(record + kStoreRecordSize + c * sizeof(u16)));
+     }
+-    loaded_entries.insert_or_assign({entry.view_id, entry.column_id, entry.xuid}, std::move(entry));
++    const EntryKey key{entry.view_id, entry.column_id, entry.xuid};
++    if (rated) {
++      if (record_size != expected_size || ReadLe32(record + 40) != 0 ||
++          ReadLe64(record + 48) != 0 || ReadLe64(record + 56) != 0 ||
++          (!loaded_entries.empty() && key <= loaded_entries.rbegin()->first)) {
++        return false;
++      }
++      if (rating_entry) {
++        saw_rating = true;
++      } else if (const auto rating = loaded_entries.find({entry.view_id, kRatingColumn, xuid});
++                 rating != loaded_entries.end()) {
++        const Entry& row = rating->second;
++        if (entry.submitted_filetime != row.submitted_filetime || entry.gamertag != row.gamertag ||
++            !IsRatedColumn({entry.column_id, entry.value_type, entry.value_bits})) {
++          return false;
++        }
++      }
++    }
++    loaded_entries.insert_or_assign(key, std::move(entry));
+     offset += record_size;
+   }
++  if (rated) {
++    if (!saw_rating || offset != bytes.size()) {
++      return false;
++    }
++    std::erase_if(entries_, [xuid](const auto& item) { return item.first.xuid == xuid; });
++  }
+   for (auto& [key, entry] : loaded_entries) {
+-    entries_.insert_or_assign(key, std::move(entry));
++    if (rated || !entries_.contains({key.view_id, kRatingColumn, xuid})) {
++      entries_.insert_or_assign(key, std::move(entry));
++    }
+   }
+   return true;
+ }
+diff --git a/src/xam/leaderboard_stats_core.h b/src/xam/leaderboard_stats_core.h
+--- a/src/xam/leaderboard_stats_core.h
++++ b/src/xam/leaderboard_stats_core.h
+@@ -4,6 +4,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <map>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -50,6 +51,8 @@
+ struct LeaderboardViewInput {
+   std::uint32_t view_id = 0;
+   std::vector<LeaderboardValue> values;
++  // The title's signed rating identifies a native score for this entire view.
++  std::optional<std::int64_t> rating;
+ };
+ 
+ [[nodiscard]] bool ParseLeaderboardWritePayload(std::span<const std::uint8_t> bytes,
+@@ -105,6 +108,7 @@
+     std::u16string gamertag;
+     std::vector<LeaderboardValue> values;
+     std::uint32_t rank = 0;
++    std::optional<std::int64_t> rating;
+   };
+ 
+   struct SnapshotView {
+@@ -115,6 +119,7 @@
+   };
+ 
+   [[nodiscard]] bool IsBetter(const Entry& candidate) const;
++  [[nodiscard]] bool HasRatedRows(std::uint32_t view_id) const;
+   [[nodiscard]] std::vector<SnapshotView> BuildSnapshots(
+       std::span<const LeaderboardColumnSpec> specs, std::span<const std::uint64_t> requested_xuids,
+       bool by_rank, std::uint64_t pivot, std::uint32_t max_rows,
+diff --git a/tests/standalone/leaderboard_core_test.cpp b/tests/standalone/leaderboard_core_test.cpp
+--- a/tests/standalone/leaderboard_core_test.cpp
++++ b/tests/standalone/leaderboard_core_test.cpp
+@@ -78,9 +78,114 @@
+   return view;
+ }
+ 
++void CheckRatedRows() {
++  using rex::xam::LeaderboardColumnSpec;
++  using rex::xam::LeaderboardStatsCore;
++  using rex::xam::LeaderboardViewInput;
++
++  constexpr u32 guest_base = 0x40000000;
++  constexpr u64 legacy_xuid = 0xF000000000000007;
++  constexpr u64 positive_xuid = 0xF000000000000009;
++  LeaderboardStatsCore store(rex::xam::kDeadSpaceIgnitionTitleId, u"Runner");
++  auto legacy = MakeView(1111.0, 4);
++  Check(store.WriteViews(legacy_xuid, std::array{legacy}, 1), "legacy peer score");
++  const auto legacy_v1 = store.Serialize(legacy_xuid);
++  legacy.view_id = 16;
++  Check(store.WriteViews(kLocalXuid, std::array{legacy}, 1), "legacy file mixed with rated views");
++
++  const LeaderboardViewInput first{.view_id = 13, .rating = -7680};
++  const LeaderboardViewInput second{.view_id = 13, .rating = -0x100000010LL};
++  const LeaderboardViewInput positive{.view_id = 13, .rating = 5};
++  Check(store.WriteViews(kLocalXuid, std::array{first}, 2), "native rating without columns");
++  Check(store.WriteViews(kSecondXuid, std::array{second}, 3), "native signed 64-bit rating");
++  Check(store.WriteViews(positive_xuid, std::array{positive}, 4), "native positive rating");
++  Check(store.Serialize(legacy_xuid) == legacy_v1, "unrelated legacy owner stays byte-identical");
++
++  const std::array zero_specs{LeaderboardColumnSpec{.view_id = 13}};
++  std::array<u8, 72> rank{};
++  u32 required = 0;
++  (void)store.EncodeResults(guest_base, nullptr, 0, zero_specs, {}, true, 3, 10, &required);
++  Check(required == rank.size(), "rated zero-column size query");
++  Check(store.EncodeResults(guest_base, rank.data(), rank.size(), zero_specs, {}, true, 3, 10,
++                            &required),
++        "rated zero-column exact capacity");
++  Check(ReadBe32(rank.data() + 12) == 3 && ReadBe32(rank.data() + 16) == 1,
++        "rated board contains all native ranks and excludes legacy rows");
++  Check(ReadBe64(rank.data() + 24) == kSecondXuid && ReadBe32(rank.data() + 32) == 3 &&
++            ReadBe64(rank.data() + 40) == std::bit_cast<u64>(*second.rating) &&
++            ReadBe32(rank.data() + 64) == 0 && ReadBe32(rank.data() + 68) == guest_base + 72,
++        "rated rank row retains full signed bits and zero columns");
++
++  std::array<u8, 72> pivot{};
++  Check(store.EncodeResults(guest_base, pivot.data(), pivot.size(), zero_specs, {}, false,
++                            kSecondXuid, 10, &required),
++        "rated ByXuid query");
++  Check(pivot == rank, "rated ByRank and ByXuid return the same global-rank row");
++  Check(store.EncodeResults(guest_base, pivot.data(), pivot.size(), zero_specs,
++                            std::array{kSecondXuid}, true, 3, 10, &required) && pivot == rank,
++        "rated explicit owner filter preserves absolute rank");
++  Check(store.EncodeResults(guest_base, pivot.data(), pivot.size(), zero_specs, {}, false,
++                            legacy_xuid, 10, &required) &&
++            required == 24 && ReadBe32(pivot.data() + 12) == 3 &&
++            ReadBe32(pivot.data() + 16) == 0,
++        "missing rated pivot returns empty view with native total");
++
++  auto first_lap = MakeView(2.0, 9);
++  first_lap.view_id = 64;
++  first_lap.rating = -9600;
++  Check(store.WriteViews(kLocalXuid, std::array{first_lap}, 5), "initial native lap columns");
++  const auto first_lap_file = store.Serialize(kLocalXuid);
++  auto worse_lap = MakeView(1.0, 2);
++  worse_lap.view_id = 64;
++  worse_lap.rating = -12800;
++  Check(store.WriteViews(kLocalXuid, std::array{worse_lap}, 6) &&
++            store.Serialize(kLocalXuid) == first_lap_file,
++        "losing lap cannot improve an individual column");
++  auto tied_lap = worse_lap;
++  tied_lap.rating = first_lap.rating;
++  Check(store.WriteViews(kLocalXuid, std::array{tied_lap}, 7) &&
++            store.Serialize(kLocalXuid) == first_lap_file,
++        "equal native rating preserves the first complete lap");
++  const LeaderboardViewInput better_lap{
++      .view_id = 64, .values = {{.column_id = 1, .value_type = 1, .value_bits = 7}}, .rating = -4800};
++  auto invalid_lap = better_lap;
++  invalid_lap.view_id = 13;
++  invalid_lap.values.push_back(invalid_lap.values.front());
++  Check(!store.WriteViews(kLocalXuid, std::array{better_lap, invalid_lap}, 8) &&
++            store.Serialize(kLocalXuid) == first_lap_file,
++        "malformed native batch leaves all prior scores intact");
++  Check(store.WriteViews(kLocalXuid, std::array{better_lap}, 8), "better native lap replaces row");
++  const auto native_v2 = store.Serialize(kLocalXuid);
++  Check(std::memcmp(native_v2.data(), "HLBM0002", 8) == 0 && native_v2[8] == 2,
++        "native owner is explicitly version 2");
++
++  LeaderboardStatsCore restored(rex::xam::kDeadSpaceIgnitionTitleId, u"Reloaded Runner");
++  Check(restored.Deserialize(legacy_xuid, legacy_v1), "V1 reload in mixed store");
++  Check(restored.Deserialize(kLocalXuid, native_v2) && restored.Serialize(kLocalXuid) == native_v2,
++        "V2 reload is byte stable");
++  auto damaged = native_v2;
++  damaged.push_back(0);
++  Check(!restored.Deserialize(kLocalXuid, damaged) &&
++            restored.Serialize(kLocalXuid) == native_v2,
++        "invalid V2 does not mutate the live row");
++  Check(restored.Deserialize(kSecondXuid, store.Serialize(kSecondXuid)),
++        "independent V2 owner reloads");
++  const std::array requested{LeaderboardColumnSpec{.view_id = 64, .column_ids = {1, 2}}};
++  std::array<u8, 120> output{};
++  Check(restored.EncodeResults(guest_base, output.data(), output.size(), requested, {}, true, 1,
++                               10, &required) &&
++            required == output.size(),
++        "native columns encode at exact wire capacity");
++  Check(ReadBe64(output.data() + 40) == std::bit_cast<u64>(*better_lap.rating) &&
++            ReadBe32(output.data() + 88) == 7 && ReadBe32(output.data() + 92) == 0 &&
++            output[104] == 0xff,
++        "native INT32 is BE32 at union start and missing old Double is unavailable");
++}
++
+ }  // namespace
+ 
+ int main() {
++  CheckRatedRows();
+   int factory_calls = 0;
+   rex::xam::DeferredResource<int> deferred;
+   Check(!deferred.HasValueForTest(), "deferred resource starts unconstructed");
