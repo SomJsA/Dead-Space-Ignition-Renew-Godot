@@ -553,7 +553,7 @@ Adreno 610 原厂驱动的隔离包在没有程序 shader 缓存时，从原版�
 
 Adreno 610 原厂驱动的离屏 RGBA8 色块测试覆盖单层、四层交叠及交错加法混合。在透明底上，单层 0.5 Alpha 从 128 改为 64。其余用例的 Alpha 与逐次混合参考值最多相差 1 个 8 位色阶，修正前后的 RGB 完全一致。变更只替换一次混合状态的源 Alpha 因子，无额外绘制。Windows 官方 Godot 的色块基线和现有粒子回归通过。
 
-受影响的八个引擎编译单元已在 Windows x64 和 Android ARM64 分别编译通过。引擎改动和测试位于项目的 `patches/godot-4.7.2-spatial-rgba-blend.patch` 和 `verify_spatial_rgba_blend.gd`。用定制 Godot 运行色块测试时追加 `-- --require-rgba`，以验证确实启用了该能力。色块实验、编译日志和测试输出位于 `E:/CodexBuilds/HLEIG-Godot-20261124/rgba-source-over`。定制引擎的整包联调以及接入后的整屏像素和实显复测仍待完成。
+受影响的八个引擎编译单元已在 Windows x64 和 Android ARM64 分别编译通过。引擎改动和测试位于项目的 `patches/godot-4.7.2-spatial-rgba-blend.patch` 和 `verify_spatial_rgba_blend.gd`。用定制 Godot 运行色块测试时追加 `-- --require-rgba`，以验证确实启用了该能力。色块实验、编译日志和测试输出位于 `E:/CodexBuilds/HLEIG-Godot-20261124/rgba-source-over`。定制引擎的真机整包联调和实显复测见下文。整屏像素仍待核对。
 
 同版本的 Windows 定制模板已经完成链接，从相邻的测试 PCK 运行色块读回。关闭 MSAA 和启用 2× MSAA 时，OpenGL Compatibility 和 Vulkan Forward+ 共通过 16 组新旧混合对照，新旧模式的 RGB 逐字节相同。采用对应后端的色彩转换后，修正模式与参考读回的最大误差分别为 2 和 0 个色阶。用现有 `Particles.configure` 与 `Particles.present` 输入合成白色 DDS 和一个粒子，材料选中 `blend_mix_rgba`，中心 RGBA 读回为 `(64, 32, 0, 63)`。
 
@@ -570,3 +570,21 @@ python tools/verify_act13_particle_alpha.py $LegacyReplay $RgbaReplay $SoftwareR
 Windows 的比较结果为 `rgba-source-over/windows-particle-alpha-receipt.json`。官方模板 PNG 与定制模板 RGBA8 的混合格式复跑也通过，主动替换输入摘要的回执被拒绝。
 
 平板重新接入后，用官方 Godot 引擎的现有 `prepare.apk` 重跑原厂 Adreno 610 基线。Act 13 从棋盘就绪开始的 34.22 秒内，SurfaceFlinger 平均实显 48.08 FPS，滚动一秒最低 45 FPS，p95 为 22.30 ms，p99 为 33.41 ms，原版逻辑 60.00 步/秒。37 步均获原版确认，通关后写入 2,048 字节并成功关闭内容事务。独立冷启动读回相同存档和头文件，继续至 `HardwareCrack/Hack_1_5.crack`，两次原版运行时均正常退出。测试包已卸载，原有应用列表匹配，平板已熄屏。该实显区间对应官方引擎基线。回执、SurfaceFlinger 时间戳及存档校验归档在 `rgba-source-over/stock-baseline-recheck`。
+
+
+### 定制 ARM64 模板的 Android 真机对照
+
+Godot 4.7.2 定制 ARM64 模板完成链接。四份测试 APK 均验证了原 APK 的 71 个 JNI 导出、原生库依赖、签名和 16 KB ZIP 对齐。粒子回放和实玩各有一组对照，两组使用同一份 `libgodot_android.so`，每组的应用内容只在 `act13_particles.gd` 中选择混合模式的一行有差异。引擎 SHA-256 为 `65362d94c623dcf60341cd8f0bcdb08b80015494973a7acc80687147cbdb8232`。
+
+原厂 Adreno 610 的 OpenGL ES 3.2 Compatibility 后端分别用 `blend_mix` 和 `blend_mix_rgba` 绘制相同的 167 帧粒子输入。两次均通过遮挡、退役清空和恢复检查。五张采样图的 RGB 逐像素一致。相对逐笔软件混合参考，覆盖区 Alpha 的平均绝对误差由 41.80–65.38 降至 0.09–0.13 个色阶，修正后的误差 p95 均为 1。与 Windows 同帧的粒子层对照中，五张图的 RGB 最大通道差 p95 均为 1，Alpha 差 p95 均为 0。两端的回放流和纹理文件哈希一致，Windows 清单另外含离线回放用不到的实时纹理键。
+
+两份实玩包读取相同的初始存档和头文件，均确认 37 步输入、通关、写入 2,048 字节以及成功关闭内容事务。修正包独立冷启动读回相同的存档和头文件，进入 `HardwareCrack/Hack_1_5.crack`，两次原版运行时均正常退出。实显范围为棋盘就绪至最后一步输入。
+
+| 混合模式 | 实显采样 | 平均 FPS | 滚动一秒最低 FPS | 帧间隔 p95 | 原版逻辑步/秒 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `blend_mix` | 33.31 秒 | 46.05 | 43 | 26.26 ms | 60.00 |
+| `blend_mix_rgba` | 33.26 秒 | 47.78 | 44 | 22.32 ms | 60.00 |
+
+两次实显采样均无时间戳环断点、读取错误或超过 40 ms 的帧间隔。修正包的采样窗口内，1,920 个粒子批次中有 1,919 个带原版逻辑步，活动路线内无粒子清空。像素对照覆盖透明粒子层，整屏同状态校准继续进行。
+
+取证目录为 `E:/CodexBuilds/HLEIG-Godot-20261124/rgba-source-over`。证据包括 `android-test-package-pairs.json`、`android-particle-alpha-receipt.json`、`cross-platform-particle-alpha-receipt.json`、`android-hosted-alpha-comparison.json` 及实玩目录 `android-hosted-rgba-ab`、`android-hosted-legacy-ab` 下的 SurfaceFlinger 原始记录和存档回执。临时测试包均已卸载，原有应用列表已核对，平板已熄屏。
