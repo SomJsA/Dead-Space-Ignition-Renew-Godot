@@ -8,19 +8,23 @@ func _initialize() -> void:
 
 func _run() -> void:
 	var args := OS.get_cmdline_user_args()
-	if args.size() != 2:
-		_fail("Expected the absolute particle bundle and report directories")
+	if args.size() < 2 or args.size() > 3 or (args.size() == 3 and args[2] != "--raw-rgba"):
+		_fail("Expected the absolute particle bundle and report directories, optionally followed by --raw-rgba")
 		return
 	var bundle := args[0]
 	var output := args[1]
-	var manifest = JSON.parse_string(FileAccess.get_file_as_string(bundle.path_join("particle-textures.json")))
+	var raw_rgba := args.size() == 3
+	var extension := "rgba" if raw_rgba else "png"
+	var manifest_path := bundle.path_join("particle-textures.json")
+	var manifest = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
 	if not manifest is Dictionary or not manifest.get("replay") is Dictionary:
 		_fail("Missing particle replay manifest")
 		return
 	var replay: Dictionary = manifest.replay
 	var path := bundle.path_join("particle-replay.bin")
 	var stream := FileAccess.get_file_as_bytes(path)
-	if (FileAccess.get_sha256(path) != replay.get("sha256") or stream.size() < 8
+	var replay_sha256 := FileAccess.get_sha256(path)
+	if (replay_sha256 != replay.get("sha256") or stream.size() < 8
 			or stream.decode_u32(0) != REPLAY_MAGIC or stream.decode_u32(4) != int(replay.frames)):
 		_fail("Invalid particle replay stream")
 		return
@@ -63,12 +67,13 @@ func _run() -> void:
 		if index in sample_indices:
 			var image := target.get_texture().get_image()
 			var bounds := image.get_used_rect()
-			if bounds.size.x == 0 or image.save_png(output.path_join("frame-%d.png" % frame)) != OK:
+			var sample_path := output.path_join("frame-%d.%s" % [frame, extension])
+			if not bounds.has_area() or not _save_sample(image, sample_path, raw_rgba):
 				_fail("No particles rendered for frame %d" % frame)
 				return
 			samples.append({"frame": frame, "native_draws": last_packet.decode_u32(0),
 				"bounds": [bounds.position.x, bounds.position.y, bounds.size.x, bounds.size.y],
-				"pixel_sha256": FileAccess.get_sha256(output.path_join("frame-%d.png" % frame))})
+				"pixel_sha256": FileAccess.get_sha256(sample_path)})
 	if offset != stream.size() or samples.size() < 2 or samples[0].pixel_sha256 == samples[1].pixel_sha256:
 		_fail("Expected separate particle images from adjacent retained frames")
 		return
@@ -108,10 +113,21 @@ func _run() -> void:
 	if report == null:
 		_fail("Could not write the particle replay report")
 		return
-	report.store_string(JSON.stringify({"frames": count, "samples": samples,
-		"cleared": true, "occluded_by_nearer_depth": true, "rejected_and_recovered": true}, "\t") + "\n")
+	if not report.store_string(JSON.stringify({"frames": count, "samples": samples, "sample_format": extension,
+		"manifest_sha256": FileAccess.get_sha256(manifest_path), "replay_sha256": replay_sha256,
+		"cleared": true, "occluded_by_nearer_depth": true, "rejected_and_recovered": true}, "\t") + "\n"):
+		_fail("Could not finish the particle replay report")
+		return
+	report.close()
 	print("Rendered %d native particle frames and verified occlusion, clear and recovery" % count)
 	quit()
+
+func _save_sample(image: Image, path: String, raw_rgba: bool) -> bool:
+	if not raw_rgba:
+		return image.save_png(path) == OK
+	image.convert(Image.FORMAT_RGBA8)
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	return file != null and file.store_buffer(image.get_data())
 
 func _depth_cover(target: SubViewport) -> MeshInstance3D:
 	var shader := Shader.new()

@@ -561,6 +561,12 @@ Forward Mobile 的默认场景附件只有 2 位 Alpha。单层 Alpha 0.6 的 8 
 
 Windows OpenGL Compatibility 用同一份定制模板和相同的 167 帧历史粒子采集回放两种混合模式。两次回放均验证遮挡、清空和下一代恢复。第 2752、2760、3416、4072 和 4080 帧的每个 1280×720 RGB 像素一致。相对逐笔软件混合参考，粒子覆盖区的 Alpha 平均绝对误差从 41.739–65.114 降至 0.086–0.139 个 8 位色阶，95 分位从 112–148 降至 1。这项比较覆盖透明粒子层。整屏合成仍待逐像素比较。
 
-帧回执、原始 RGBA8 读回、比较脚本和结果分别归档在 `rgba-source-over` 下的 `windows-captured-replay-legacy`、`windows-captured-replay-rgba`、`compare-paired-replay.py` 和 `windows-captured-replay-comparison.json`。
+回放回执保存粒子清单与输入流的 SHA-256，并保存五张采样图的文件哈希。Windows 两种模式的回执和原始 RGBA8 读回位于 `rgba-source-over` 下的 `windows-receipt-legacy` 与 `windows-receipt-rgba`。通过 `tools/verify_act13_particle_alpha.py` 比较时，校验输入、帧号、绘制次数和采样文件，并将参考图的哈希写入比较报告。该脚本同时读取默认 PNG 和定制瘦模板的 `--raw-rgba` 读回。
+
+```powershell
+python tools/verify_act13_particle_alpha.py $LegacyReplay $RgbaReplay $SoftwareReference $OutputReport
+```
+
+Windows 的比较结果为 `rgba-source-over/windows-particle-alpha-receipt.json`。官方模板 PNG 与定制模板 RGBA8 的混合格式复跑也通过，主动替换输入摘要的回执被拒绝。
 
 平板重新接入后，用官方 Godot 引擎的现有 `prepare.apk` 重跑原厂 Adreno 610 基线。Act 13 从棋盘就绪开始的 34.22 秒内，SurfaceFlinger 平均实显 48.08 FPS，滚动一秒最低 45 FPS，p95 为 22.30 ms，p99 为 33.41 ms，原版逻辑 60.00 步/秒。37 步均获原版确认，通关后写入 2,048 字节并成功关闭内容事务。独立冷启动读回相同存档和头文件，继续至 `HardwareCrack/Hack_1_5.crack`，两次原版运行时均正常退出。测试包已卸载，原有应用列表匹配，平板已熄屏。该实显区间对应官方引擎基线。回执、SurfaceFlinger 时间戳及存档校验归档在 `rgba-source-over/stock-baseline-recheck`。
