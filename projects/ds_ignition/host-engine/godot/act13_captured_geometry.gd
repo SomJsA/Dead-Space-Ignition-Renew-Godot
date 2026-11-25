@@ -268,7 +268,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 			var source: Dictionary = component_lighting.instances.get(str(id.y), {})
 			if source.get("mesh") == record.mesh:
 				instance.mesh = component_lighting.meshes[record.mesh]
-				_set_component_lighting(material, component_lighting, source)
+				set_component_lighting(material, component_lighting, source)
 				lit_instances += 1
 		var columns: Array = record.clip_columns
 		material.set_shader_parameter("original_clip", Projection(
@@ -366,7 +366,7 @@ static func _load_component_lighting(root: String, board: Dictionary) -> Diction
 	return {"instances": material.instances, "lighting": material.lighting, "reflection": reflection,
 		"meshes": meshes, "shader": shader}
 
-static func _set_component_lighting(material: ShaderMaterial, profile: Dictionary, source: Dictionary) -> void:
+static func set_component_lighting(material: ShaderMaterial, profile: Dictionary, source: Dictionary) -> void:
 	material.shader = profile.shader
 	var world: Array = source.world
 	var basis: Array = source.normal_basis

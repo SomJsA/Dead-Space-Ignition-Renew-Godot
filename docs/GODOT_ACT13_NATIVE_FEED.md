@@ -376,3 +376,21 @@ python -B tools/export_act13_beam_flares.py $TitleRoot $SceneCapture $OriginalOp
 同一次原版抓取中，红光和绿光命中后仍使用同一青色环与镜身贴图。中性金色扫描网格只出现在部分镜片，接下来的目标是从完整原版绘制流水确认红绿发光层及其显示条件。动态粒子和 Windows 原版宿主的实时星芒接口仍需验证。
 
 原版采样在棋盘光效诊断之后应用 `patches/rexglue-android-act13-active-optics-capture.patch`。Android Null 后端在镜片扫描相位补丁之后应用 `patches/rexglue-android-act13-beam-flares.patch`。原版转向回执、桌面对照、发光层调查、真机截图和帧时间存于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-material-effects`。
+
+## 从原版绘制转换元器件
+
+Act 13 冷启后的固定元器件会换型号。原版第 545、553、574 帧中，第 553 和 574 帧各有 29 格的元器件网格组合与第 545 帧不同。支持的元器件绘制都绑定同一张 FORE 图集。网格选择与网格 UV 决定这一格用图集的哪一块。原先宿主的静态表保留了第 545 帧的全部选择。
+
+`tools/export_hardware_crack_components.py` 以着色器对和经过验证的绘制输入选择转换方式。网格、索引和图集必须在本地原版资源包中核对。网格和图集按内容在各帧之间复用。每笔绘制单独保留材质、世界及裁切变换、法线基、有效裁切区和原始反射绑定。绘制序号保留供追查，资源选择来自原版输入。在同帧原版像素回执验证通过后再导出。下面的用法可加入多组 `--capture`。
+
+```powershell
+python -B tools/export_hardware_crack_components.py $LocalHardwareCrackPack $FreshOutput `
+  --capture $PairedDrawCapture $WideParityReport
+& $Godot --path projects/ds_ignition/host-engine/godot `
+  --script (Join-Path (Get-Location) 'tools/replay_hardware_crack_components.gd') `
+  -- $FreshOutput $ComponentReflectionRgba 0 1 $ExistingImageOutputDirectory
+```
+
+Windows Godot 用同一个网格库和图集重放三次原版捕获，分别画出 93、89 和 83 笔元器件绘制。重放共用一份独立采集的原版元器件环境反射。将第 545 帧和第 574 帧的元器件层对照第 574 帧原版 GPU 像素，同样有不透明元器件覆盖且画面变化至少 8 个通道级的区域共 50,398 像素。平均 RGB 通道绝对误差从 44.19 降到 4.36，通道范围为 0–255。两帧的相机矩阵最大差为 0.00000021。转换包、对照图、比对脚本和回执保存在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-material-effects/portable-components` 及其父目录。
+
+此路径已完成原版抓取到宿主回放的验证。客户端需要从原版每次交换时接收对应的数据，才能替换当前固定元器件实例。后续运行时接口应随绘制帧携带场景和生命周期标记，依据原版资源身份复用本地网格和纹理。兼容同一着色器和输入布局的关卡走现有转换方式，新增着色器或顶点布局时扩展对应转换。新的真机全程、其他关卡、动态反射和粒子仍待验收。

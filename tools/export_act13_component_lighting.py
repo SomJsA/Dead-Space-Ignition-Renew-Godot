@@ -17,6 +17,30 @@ SHADERS = (0x0098C512876ECECD, 0x9C0E10E9D9B88F8B)
 PIXEL_REGISTERS = (4, 5, 9, 10, 22, 56, 57, 58, 64, 65, 66, 72, 73, 80, 81, 88, 89, 204, 205, 255)
 
 
+def decode_component_mesh(draw, vertices, elements, name):
+    xyz, indices = decode_asset_mesh(vertices, elements, 24)
+    uv = decode_base_uv(draw, vertices)
+    color = np.ndarray((len(xyz), 4), dtype='u1', buffer=vertices, offset=16, strides=(24, 1))
+    require(uv is not None and (color[:, 0] == 255).all(), 'Expected an opaque component mesh')
+    return ({
+        'mesh': name, 'bounds_xyz': [xyz.min(0).tolist(), xyz.max(0).tolist()],
+        'normals': decode_xenos_basis(vertices, 24, 12),
+        'colors': (color[:, [1, 2, 3, 0]].astype(np.float32) / 255).astype('<f4'),
+    }, xyz, indices, uv)
+
+
+def decode_component_lighting(constants):
+    regs = dict(zip(PIXEL_REGISTERS, np.frombuffer(constants, dtype='<f4').reshape(-1, 4)))
+    require(not np.any(regs[4][2:]), 'Expected original components with fog disabled')
+    return {
+        'eye': regs[9][:3].tolist(), 'diffuse_gain': float(regs[22][0]),
+        'directional': [regs[k][:3].tolist() for k in (56, 57, 58)],
+        'directional_colors': [regs[k][:3].tolist() for k in (64, 65, 66)],
+        'reflection_tint': regs[205][:3].tolist(), 'specular_exponent': float(regs[205][3]),
+        **point_lights(regs),
+    }
+
+
 def export(paired, parity, bundle):
     capture, raw = read_capture(paired)
     verify_parity(capture, json.loads(parity.read_text(encoding='utf8')))
@@ -28,7 +52,6 @@ def export(paired, parity, bundle):
     instances = {}
     common_pixel_constants = None
     environment = None
-    regs = None
     for record in geometry['instances']:
         ordinal = record['draw_ordinal']
         upper, lower = (draws[ordinal] for draws in by_band)
@@ -67,32 +90,17 @@ def export(paired, parity, bundle):
                 'Component lighting differs between strips')
         if common_pixel_constants is None:
             common_pixel_constants = constants
-            regs = dict(zip(PIXEL_REGISTERS, np.frombuffer(constants, dtype='<f4').reshape(-1, 4)))
         require(constants == common_pixel_constants, 'Component lighting differs per instance')
         if mesh_name not in meshes:
-            xyz, indices = decode_asset_mesh(vertices, elements, 24)
-            uv = decode_base_uv(upper, vertices)
-            color = np.ndarray((len(xyz), 4), dtype='u1', buffer=vertices, offset=16, strides=(24, 1))
-            require(uv is not None and (color[:, 0] == 255).all(), 'Expected an opaque component mesh')
-            meshes[mesh_name] = ({
-                'mesh': mesh_name, 'bounds_xyz': [xyz.min(0).tolist(), xyz.max(0).tolist()],
-                'normals': decode_xenos_basis(vertices, 24, 12),
-                'colors': (color[:, [1, 2, 3, 0]].astype(np.float32) / 255).astype('<f4'),
-            }, xyz, indices, uv)
+            meshes[mesh_name] = decode_component_mesh(upper, vertices, elements, mesh_name)
         matrix = np.frombuffer(upper.payload, dtype='<f4', count=28, offset=start + 64).reshape(7, 4)
         instances[ordinal] = {'mesh': mesh_name, 'world': matrix[:4].tolist(), 'normal_basis': matrix[4:, :3].tolist()}
-    require(instances and not np.any(regs[4][2:]), 'Expected original components with fog disabled')
+    require(instances, 'No original opaque component draws')
     model = glb_bytes(list(meshes.values()))
     receipt = {
         'schema': 1, 'board_capture_sha256': geometry['capture_sha256'], 'model_sha256': digest(model),
         'source_frame': capture.frame, 'reflection_fetch': list(environment), 'instances': instances,
-        'lighting': {
-            'eye': regs[9][:3].tolist(), 'diffuse_gain': float(regs[22][0]),
-            'directional': [regs[k][:3].tolist() for k in (56, 57, 58)],
-            'directional_colors': [regs[k][:3].tolist() for k in (64, 65, 66)],
-            'reflection_tint': regs[205][:3].tolist(), 'specular_exponent': float(regs[205][3]),
-            **point_lights(regs),
-        },
+        'lighting': decode_component_lighting(common_pixel_constants),
     }
     (bundle / 'component-lighting.glb').write_bytes(model)
     (bundle / 'component-lighting.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf8')
