@@ -117,8 +117,7 @@ void StoreDescriptor(std::unordered_map<uint32_t, Descriptor>& table,
 }
 
 bool IsAct13ShadowTicket(const HostHardwareCrackFrameTicket& ticket) {
-  static const uint64_t path_hash = HardwareCrackPathHash("HardwareCrack\\Hack_1_3.crack");
-  return ticket.phase == HostHardwareCrackPhase::kShadow && ticket.path_hash == path_hash &&
+  return ticket.phase == HostHardwareCrackPhase::kShadow && ticket.path_hash == kAct13PathHash &&
          ticket.width == 10 && ticket.height == 8;
 }
 

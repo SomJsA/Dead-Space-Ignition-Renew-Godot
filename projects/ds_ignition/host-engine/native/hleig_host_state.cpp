@@ -27,6 +27,7 @@ static_assert(sizeof(HleigAct13SceneState) == 2720);
 namespace {
 std::mutex state_mutex;
 std::atomic<uint64_t> active_session{0};
+std::atomic<uint64_t> board_preparation_session{0};
 HleigAct13SceneState latest{};
 constexpr size_t kCameraHistorySize = 8;
 std::array<HleigAct13SceneState, kCameraHistorySize> camera_history{};
@@ -213,8 +214,20 @@ void hleig_act13_detach(uint64_t session) {
   if (session && session == active_session.load(std::memory_order_relaxed)) {
     SetStatus(HLEIG_ACT13_CLOSED, 0);
     pending_completions.clear();
+    board_preparation_session.store(0, std::memory_order_release);
     active_session.store(0, std::memory_order_release);
   }
+}
+
+void hleig_act13_note_board_loaded(uint64_t session) {
+  std::lock_guard lock(state_mutex);
+  if (session && session == active_session.load(std::memory_order_relaxed)) {
+    board_preparation_session.store(session, std::memory_order_release);
+  }
+}
+
+int hleig_act13_board_preparation_requested(uint64_t session) {
+  return session && session == board_preparation_session.load(std::memory_order_acquire);
 }
 
 int hleig_act13_publish(const HleigAct13State* source) {

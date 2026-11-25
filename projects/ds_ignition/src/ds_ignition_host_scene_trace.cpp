@@ -729,6 +729,11 @@ REX_HOOK_RAW(sub_82483470) {
       accepted = CommitHardwareCrackBoardLoad(reader, g_hardware_crack_state,
                                              path, owner, resource_header);
     }
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+    if (accepted && HardwareCrackPathHash(path) == kAct13PathHash) {
+      hleig_act13_note_board_loaded(Act13HostSession());
+    }
+#endif
     __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
                         "event=board_load_commit owner=%08X accepted=%d header=%08X",
                         owner, accepted ? 1 : 0, resource_header);

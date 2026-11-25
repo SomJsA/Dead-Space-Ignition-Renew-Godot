@@ -31,6 +31,11 @@ def verify_library(path):
     match_camera.argtypes = [ctypes.c_uint64, *([ctypes.c_uint32] * 3), ctypes.c_void_p, ctypes.c_void_p]
     read_update = library.hleig_act13_read_update
     read_update.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    note_board_loaded = library.hleig_act13_note_board_loaded
+    note_board_loaded.argtypes = [ctypes.c_uint64]
+    note_board_loaded.restype = None
+    prepare_requested = library.hleig_act13_board_preparation_requested
+    prepare_requested.argtypes = [ctypes.c_uint64]
     read = [getattr(library, 'hleig_act13_read' + suffix) for suffix in ('', '_board', '_scene')]
     for function in read:
         function.argtypes = [ctypes.c_uint64, ctypes.c_void_p]
@@ -48,6 +53,11 @@ def verify_library(path):
 
     session = attach()
     try:
+        assert not prepare_requested(session)
+        note_board_loaded(session + 1)
+        assert not prepare_requested(session)
+        note_board_loaded(session)
+        assert prepare_requested(session) and not prepare_requested(session + 1)
         packet = camera_board(session, 3, 6, 1.25)
         invalid = camera_board(session, 3, 6, float('nan'))
         assert not publish(invalid) and publish(packet) and not publish(packet)
@@ -93,6 +103,7 @@ def verify_library(path):
         assert not read_update(session + 1, 4, 2, destination)
     finally:
         detach(session)
+    assert not prepare_requested(session)
     print('Camera bytes, exact update lookup, legacy readers and final-frame retirement verified')
 
 

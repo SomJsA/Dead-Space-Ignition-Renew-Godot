@@ -77,6 +77,7 @@ var _receiver_draw: Dictionary
 var _hud_draw: Dictionary
 var _completion_draw: Dictionary
 var _diagnostic_cells := PackedByteArray()
+var _board_preparation_started := false
 @onready var _pad_home_y: float = $Pad.position.y
 
 func _ready() -> void:
@@ -128,6 +129,7 @@ func _process(delta: float) -> void:
 		return
 	var event := _feed.poll()
 	if event.is_empty():
+		_prepare_loaded_board()
 		_feed_silence += delta
 		if _feed_silence >= 0.25:
 			if _pointer.buttons != 0 or _pointer.cursor != PointerInput.INVALID:
@@ -398,6 +400,25 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	_capture_layer.texture = _bloom.output.get_texture()
 	_rays.hide()
 	return true
+
+func _prepare_loaded_board() -> void:
+	if (_board_preparation_started or _capture_rendered or _capture_layer == null
+			or not _feed.board_preparation_requested()):
+		return
+	_board_preparation_started = true
+	# Warm the real render targets while the original supplies its first playable state.
+	_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	if _hud_tools != null:
+		_hud_tools.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	if _bloom != null:
+		var paths: Array[PackedVector2Array] = []
+		_bloom.update(paths, true)
+	var started := Time.get_ticks_usec()
+	print("HLEIG_ACT13_BOARD_PREPARATION_STARTED")
+	RenderingServer.frame_post_draw.connect(_board_preparation_drawn.bind(started), CONNECT_ONE_SHOT)
+
+func _board_preparation_drawn(started: int) -> void:
+	print("HLEIG_ACT13_BOARD_PREPARATION_DRAWN ms=%.2f" % ((Time.get_ticks_usec() - started) / 1000.0))
 
 func _update_live_components(event: Dictionary) -> bool:
 	if _components == null:

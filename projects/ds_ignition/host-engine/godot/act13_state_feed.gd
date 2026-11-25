@@ -73,6 +73,10 @@ func read_update(generation: int, update: int) -> Dictionary:
 		return decode(_native.read_update(generation, update))
 	return {}
 
+func board_preparation_requested() -> bool:
+	return (_native != null and _native.has_method("board_preparation_requested")
+		and _native.board_preparation_requested())
+
 static func decode(packet: PackedByteArray) -> Dictionary:
 	var has_camera := packet.size() == CAMERA_PACKET_SIZE and packet.decode_u32(0) == 3
 	var has_board := has_camera or (packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2)

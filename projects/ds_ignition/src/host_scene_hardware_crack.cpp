@@ -1133,7 +1133,6 @@ bool CalibrateHardwareCrackBeamProjection(
 }
 
 namespace {
-constexpr uint64_t kAct13PathHash = UINT64_C(0x75923D56665FA004);
 constexpr std::array<std::array<uint32_t, 2>, kHardwareCrackBeams> kAct13Sources{{{6, 4}, {9, 7}}};
 }  // namespace
 

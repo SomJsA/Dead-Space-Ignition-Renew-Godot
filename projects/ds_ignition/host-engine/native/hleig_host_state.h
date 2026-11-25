@@ -107,6 +107,9 @@ HLEIG_HOST_API uint64_t hleig_act13_attach(void);
 HLEIG_HOST_API uint64_t hleig_act13_active_session(void);
 HLEIG_HOST_API void hleig_act13_detach(uint64_t session);
 HLEIG_HOST_API int hleig_act13_publish(const HleigAct13State* source);
+// A successfully loaded board can prepare graphics before its first playable update.
+HLEIG_HOST_API void hleig_act13_note_board_loaded(uint64_t session);
+HLEIG_HOST_API int hleig_act13_board_preparation_requested(uint64_t session);
 HLEIG_HOST_API void hleig_act13_invalidate(uint64_t session, uint32_t reason, int retire);
 HLEIG_HOST_API int hleig_act13_read(uint64_t after_revision, HleigAct13State* destination);
 HLEIG_HOST_API int hleig_act13_publish_board(const HleigAct13BoardState* source);

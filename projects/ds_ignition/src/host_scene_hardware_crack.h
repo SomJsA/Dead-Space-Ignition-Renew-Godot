@@ -26,6 +26,7 @@ inline constexpr uint32_t kHardwareCrackIdentityDirectBoardLoaded = 1u << 3;
 inline constexpr uint32_t kHardwareCrackTicketAbiVersion = 2;
 inline constexpr uint32_t kHardwareCrackTicketSchemaVersion = 2;
 inline constexpr uint32_t kHardwareCrackMinimumActiveTicketStreak = 3;
+inline constexpr uint64_t kAct13PathHash = UINT64_C(0x75923D56665FA004);
 
 enum class HostHardwareCrackPhase : uint8_t {
   kOff,
