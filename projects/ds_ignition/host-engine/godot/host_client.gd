@@ -16,6 +16,8 @@ const PointerInput = preload("res://act13_pointer_input.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
 const CLIENT_CONFIG := "user://client.cfg"
+const WINDOWS_LIVE_ARG := "--windows-live"
+const WINDOWS_TITLE_STATUS := ["starting", "starting", "running", "stopped", "failed"]
 const CAPTURE_PAD_Y := 620.0
 const BOARD_PIXEL_CENTER := Vector2(0.5, 0.5)
 const HALF_PIXEL := Projection(Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0),
@@ -31,6 +33,7 @@ const JOYPAD_BUTTONS := {JOY_BUTTON_DPAD_UP: 0x01, JOY_BUTTON_DPAD_DOWN: 0x02,
 
 var _feed := StateFeed.new()
 var _original: Object
+var _windows_hosted := false
 var _original_status := ""
 var _status_elapsed := 0.0
 var _buttons := 0
@@ -105,6 +108,9 @@ func _ready() -> void:
 		_load_captured_geometry()
 	if Engine.has_singleton("HleigHostedTitle"):
 		_original = Engine.get_singleton("HleigHostedTitle")
+	elif OS.get_name() == "Windows":
+		_start_windows_title()
+	if _original != null or _windows_hosted:
 		Input.joy_connection_changed.connect(_controller_connection_changed)
 		for name: String in PAD_BUTTONS:
 			var button := Button.new()
@@ -114,7 +120,23 @@ func _ready() -> void:
 			button.button_down.connect(_set_button.bind(PAD_BUTTONS[name], true))
 			button.button_up.connect(_set_button.bind(PAD_BUTTONS[name], false))
 			$Pad.add_child(button)
-		_show_original_status(_original.startOriginal())
+		if _original != null:
+			_show_original_status(_original.startOriginal())
+
+func _start_windows_title() -> void:
+	var args := OS.get_cmdline_user_args()
+	if args.is_empty() or args[0] != WINDOWS_LIVE_ARG:
+		return
+	if args.size() != 4:
+		printerr("Usage: -- --windows-live <game directory> <user directory> <cache directory>")
+		_show_original_status("failed")
+		return
+	for directory in args.slice(1):
+		if not directory.is_absolute_path() or not DirAccess.dir_exists_absolute(directory):
+			_show_original_status("data_missing")
+			return
+	_windows_hosted = _feed.start_windows_title(args[1], args[2], args[3])
+	_show_original_status("starting" if _windows_hosted else "failed")
 
 func _process(delta: float) -> void:
 	if _original != null:
@@ -125,6 +147,11 @@ func _process(delta: float) -> void:
 		if _status_elapsed >= 0.25:
 			_status_elapsed = 0.0
 			_show_original_status(_original.originalStatus())
+	elif _windows_hosted:
+		_status_elapsed += delta
+		if _status_elapsed >= 0.25:
+			_status_elapsed = 0.0
+			_show_original_status(WINDOWS_TITLE_STATUS[_feed.windows_title_phase()])
 	if not _completion_draw.is_empty():
 		return
 	var event := _feed.poll()
@@ -163,7 +190,7 @@ func _process(delta: float) -> void:
 	_send_buttons()
 	match event.phase:
 		StateFeed.WAITING:
-			if _original == null:
+			if _original == null and _original_status.is_empty():
 				$State.text = "Waiting for the original runtime"
 		StateFeed.FRAME:
 			if _visible_generation != event.generation:
@@ -612,12 +639,16 @@ func _show_original_status(status: String) -> void:
 	print("HLEIG_HOSTED_STATE " + status)
 
 func _stop_original() -> void:
+	if _original == null and not _windows_hosted:
+		return
+	_reset_buttons()
 	if _original != null:
-		_reset_buttons()
 		_original.stopOriginal()
-		$Stop.hide()
-		$Pad.hide()
-		$State.text = "Stopping the original runtime"
+	else:
+		_feed.stop_windows_title()
+	$Stop.hide()
+	$Pad.hide()
+	$State.text = "Stopping the original runtime"
 
 func _set_button(mask: int, down: bool) -> void:
 	_buttons = _buttons | mask if down else _buttons & ~mask
@@ -641,9 +672,13 @@ func _manual_buttons() -> int:
 
 func _send_buttons() -> void:
 	var next := _manual_buttons() | _pointer.buttons
-	if _original != null and next != _sent_buttons:
-		_sent_buttons = next
+	if next == _sent_buttons or (_original == null and not _windows_hosted):
+		return
+	_sent_buttons = next
+	if _original != null:
 		_original.setOriginalButtons(next)
+	elif _windows_hosted:
+		_feed.set_windows_title_buttons(next)
 
 func _controller_connection_changed(device: int, connected: bool) -> void:
 	if not connected and _controller_buttons.erase(device):
@@ -679,7 +714,7 @@ func _queue_board_shortcut(remove: bool) -> void:
 	_selected_tool = -1
 
 func _unhandled_input(event: InputEvent) -> void:
-	if _original == null:
+	if _original == null and not _windows_hosted:
 		return
 	var handled := false
 	if event is InputEventJoypadButton:

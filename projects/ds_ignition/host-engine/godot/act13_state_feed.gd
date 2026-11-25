@@ -32,6 +32,20 @@ func detach() -> void:
 		_native.detach()
 		_native = null
 
+func start_windows_title(game: String, user: String, cache: String) -> bool:
+	return (_native != null and _native.has_method("start_hosted_title")
+		and _native.start_hosted_title(ProjectSettings.globalize_path("res://bin/ds_ignition.dll"),
+			game, user, cache, true))
+
+func windows_title_phase() -> int:
+	return int(_native.hosted_title_phase())
+
+func set_windows_title_buttons(buttons: int) -> void:
+	_native.set_hosted_title_buttons(buttons)
+
+func stop_windows_title() -> void:
+	_native.stop_hosted_title()
+
 func poll() -> Dictionary:
 	if _native == null:
 		return {}

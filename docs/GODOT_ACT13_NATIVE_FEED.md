@@ -32,7 +32,19 @@ Windows 通过 `-DHLEIG_GODOT_STATE_BRIDGE=ON` 构建宿主用 `ds_ignition.dll`
 
 Godot 4.7.2 的本机实验运行加载了 Null GPU，原版输入驱动按序读取了 Start、A、右方向和三次松开。运行时退出状态为 0，存档副本与原检查点的两份文件 SHA-256 一致。原版发送退出通知后，Null GPU 记录了一条间接缓冲执行错误，后续需要检查退出阶段剩余的命令。三个现有 Windows 场景测试通过，Android ARM64 重新编译了本轮改动的两个原版源文件。回执位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/windows-hosted-bootstrap/verification.json`。
 
-Windows 实时棋盘还需要原版场景状态和绘制数据的发布链路。完成发布后以同一次本机运行的逻辑步、画面、通关和存档核对实时接管。
+### Windows 实时棋盘
+
+Windows 宿主构建复用现有原版场景观察器，使用同一 ABI 发布棋盘、相机、双路光束、光标和工具槽。Android 的队列与绘制命令探针继续单独编译。Windows 保留手柄、键盘和鼠标经过 Godot 转交原版输入的入口。用含现有场景资源和上述 DLL 的项目运行以下命令，`$ClonedUserRoot` 指向独立的检查点副本。
+
+```powershell
+& $Godot --path $StagedProject -- --windows-live $GameRoot $ClonedUserRoot $CacheRoot
+```
+
+同进程无窗口实测采到 300 份带相机的原版快照。逻辑步从 260 走到 560，耗时 5.001 秒，采样中有一次跳过单个逻辑步。45 份快照的双路光束与同世代、同场景、同逻辑步的原版观察器日志逐字节一致。
+
+Windows OpenGL Compatibility 可见窗口实测通过。通过 Godot 手柄事件移动光标，测到从 `(5,4)` 到 `(7,3)` 的变化，坐标从零计数。Godot 同时绘出了棋盘几何、光束和工具栏。Windows 实时绘制数据仍需覆盖动态粒子、星芒和扫描相位。本轮状态包、窗口截图、日志和复验脚本保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/windows-live-state`。三个 Windows 场景测试通过，三个改动的 C++ 编译单元通过 Android ARM64 编译。
+
+另一轮可见窗口运行确认了全部 37 步操作。原版在第 1128 步确认两个接收器都已激活，Godot 先呈现保留的第 1127 步最终帧，再处理退场。退出后两份存档文件仍与初始副本逐字节相同。PresentMon 采集报告 ETW 事件丢失，且没有产出帧时间 CSV。Windows 的存档提交、冷启动读回和实显帧率继续验收。复验回执为同目录的 `windows-live-verification.json`。
 
 ## Android 客户端和真机复验
 

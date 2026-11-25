@@ -823,7 +823,8 @@ REX_HOOK_RAW(sub_824505F0) {
   session->AfterStep(*memory, winner ? std::optional(winner) : std::nullopt);
 }
 
-#if !REX_PLATFORM_ANDROID
+// Hosted builds share these entry points with the scene observer.
+#if !REX_PLATFORM_ANDROID && !(REX_PLATFORM_WIN32 && defined(HLEIG_GODOT_STATE_BRIDGE))
 REX_HOOK_RAW(sub_82481618) {
   if (BeforeHardwareRoomInput(ctx.r3.u32, ctx.lr)) __imp__sub_82481618(ctx, base);
 }

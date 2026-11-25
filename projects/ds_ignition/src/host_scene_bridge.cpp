@@ -629,7 +629,13 @@ void HostScenePublishPacketShadow(
 
 #else
 
-bool HostSceneHardwareCrackProbeEnabled() { return false; }
+bool HostSceneHardwareCrackProbeEnabled() {
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+  return hleig_act13_active_session() != 0;
+#else
+  return false;
+#endif
+}
 bool HostScenePacketShadowEnabled() { return false; }
 bool HostScenePacketDrawLeaseEnabled() { return false; }
 bool HostScenePacketDrawLeaseUnknownPathEnabled() { return false; }

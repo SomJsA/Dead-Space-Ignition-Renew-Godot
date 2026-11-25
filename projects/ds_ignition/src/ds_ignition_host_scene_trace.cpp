@@ -30,15 +30,36 @@
 void SaveTraceObserveGuestOpen(u8* base, const PPCContext& ctx);
 void SaveTraceObserveCampaignRequest(u8* base, const PPCContext& ctx);
 
-#if REX_PLATFORM_ANDROID
+#if REX_PLATFORM_ANDROID || (REX_PLATFORM_WIN32 && defined(HLEIG_GODOT_STATE_BRIDGE))
 
+#if REX_PLATFORM_ANDROID
 #include <android/log.h>
 #include <sys/system_properties.h>
 
 #include "host_scene_hardware_crack_draw_shadow.h"
+#define HLEIG_SCENE_LOG __android_log_print
+#else
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include "room_trace_session.h"
 
 namespace {
+
+#if REX_PLATFORM_ANDROID
+constexpr int kSceneInfo = ANDROID_LOG_INFO;
+constexpr int kSceneWarn = ANDROID_LOG_WARN;
+#else
+constexpr int kSceneInfo = 0;
+constexpr int kSceneWarn = 1;
+
+template <typename... Args>
+void HLEIG_SCENE_LOG(int severity, const char* tag, const char* format, Args... args) {
+  char message[4096];
+  std::snprintf(message, sizeof(message), format, args...);
+  std::fprintf(stderr, "%s%s %s\n", tag, severity == kSceneWarn ? " warning" : "", message);
+}
+#endif
 
 constexpr auto kHardwareCrackDiagnosticInterval = std::chrono::milliseconds(100);
 constexpr auto kHardwareCrackOverlayPublishInterval = std::chrono::milliseconds(16);
@@ -51,8 +72,13 @@ thread_local HostHardwareCrackAct13Capture g_act13_scene_capture;
 
 bool HardwareCrackHostEngineEnabled() {
   static const bool enabled = [] {
+#if REX_PLATFORM_ANDROID
     char value[PROP_VALUE_MAX]{};
     return __system_property_get("debug.hleig.hwc_host_engine", value) == 1 && value[0] == '1';
+#else
+    const char* value = std::getenv("HLEIG_ACT13_TRACE");
+    return value && std::string_view(value) == "1";
+#endif
   }();
   return enabled;
 }
@@ -144,7 +170,7 @@ void TraceAct13WorldRays(const HostHardwareCrackSnapshot& snapshot,
       }
     }
   }
-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-RAYS",
+  HLEIG_SCENE_LOG(kSceneInfo, "HLEIG-HWC-RAYS",
                       "v=1 generation=%u epoch=%u scene=%08X owner=%08X green=%zu red=%zu words=%s",
                       frame.generation, frame.guest_update_epoch, snapshot.scene, snapshot.owner,
                       frame.world_beams[0].count, frame.world_beams[1].count, encoded.data());
@@ -240,6 +266,7 @@ u8 ReadGuestByte(const HostSceneMemoryReader& reader, u32 object, u32 offset) {
              : 0;
 }
 
+#if REX_PLATFORM_ANDROID
 bool HardwareCrackPm4ProbeOn() {
   if (!HostSceneHardwareCrackProbeEnabled()) {
     return false;
@@ -266,7 +293,7 @@ class HardwareCrackPm4SceneScope {
       static thread_local u32 logged = 0;
       if (logged < 64) {
         ++logged;
-        __android_log_print(ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
+        HLEIG_SCENE_LOG(kSceneInfo, kHardwareCrackPm4LogTag,
                             "kind=scene scope=%08X owner=%08X caller=%08X",
                             callback, owner, caller);
       }
@@ -329,8 +356,8 @@ class HardwareCrackPm4WriterProbe {
         u32 initiator = 0;
         if (ReadGuestU32(reader_, address + initiator_word * 4, initiator)) {
           ++records;
-          __android_log_print(
-              ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
+          HLEIG_SCENE_LOG(
+              kSceneInfo, kHardwareCrackPm4LogTag,
               "kind=writer writer=%08X caller=%08X scope=%08X owner=%08X "
               "pm4_addr=%08X pm4_header=%08X pm4_draw=%08X",
               writer_, caller_, g_pm4_scene_callback, g_pm4_scene_owner,
@@ -346,8 +373,8 @@ class HardwareCrackPm4WriterProbe {
         if (ReadGuestU32(reader_, address + 4, target) &&
             ReadGuestU32(reader_, address + 8, length)) {
           ++indirect_records;
-          __android_log_print(
-              ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
+          HLEIG_SCENE_LOG(
+              kSceneInfo, kHardwareCrackPm4LogTag,
               "kind=ib_writer writer=%08X caller=%08X scope=%08X "
               "pm4_addr=%08X target=%08X words=%u",
               writer_, caller_, g_pm4_scene_callback, PhysicalPm4Address(address),
@@ -368,11 +395,12 @@ class HardwareCrackPm4WriterProbe {
   u32 caller_;
   u32 before_;
 };
+#endif
 
 void LogHardwareCrackOwner(const char* event, u8* base, u32 owner, u32 caller) {
   RuntimeReader reader(base);
-  __android_log_print(
-      ANDROID_LOG_INFO, kHardwareCrackLogTag,
+  HLEIG_SCENE_LOG(
+      kSceneInfo, kHardwareCrackLogTag,
       "event=%s owner=%08X caller=%08X class=%08X grid=%ux%u "
       "first_cell=%08X update=%u",
       event, owner, caller, ReadGuestWord(reader, owner, 0),
@@ -392,6 +420,7 @@ u64 g_hardware_crack_last_view_offer = 0;
 u64 g_hardware_crack_last_view_commit = 0;
 thread_local u32* g_board_resource_header = nullptr;
 
+#if REX_PLATFORM_ANDROID
 struct HardwareCrackRecordingScope {
   u64 id = 0;
   u64 session = 0;
@@ -403,6 +432,7 @@ struct HardwareCrackRecordingScope {
 };
 thread_local HardwareCrackRecordingScope* g_hardware_crack_recording = nullptr;
 std::atomic<u64> g_hardware_crack_recording_ids{1};
+#endif
 
 void RevokeHardwareCrackTicketLocked(HostHardwareCrackRevokeReason reason) {
 #if defined(HLEIG_GODOT_STATE_BRIDGE)
@@ -414,14 +444,17 @@ void RevokeHardwareCrackTicketLocked(HostHardwareCrackRevokeReason reason) {
 #endif
   g_hardware_crack_ticket_publisher.Revoke(
       reason, g_hardware_crack_state.lifecycle.completion_epoch);
+#if REX_PLATFORM_ANDROID
   ResetHardwareCrackDrawShadow();
   if (const u64 view_ticket = std::exchange(g_hardware_crack_last_view_offer, 0)) {
     g_hardware_crack_view_offers.fill({});
     g_hardware_crack_view_offer_next = 0;
     HostSceneRevokeHardwareCrack(view_ticket, reason);
   }
+#endif
 }
 
+#if REX_PLATFORM_ANDROID
 void ObserveHardwareCrackRecordedBuffer(
     u32 device, u32 target, u32 words, u32 producer, u32 caller) {
   static thread_local u32 records = 0;
@@ -450,8 +483,8 @@ void ObserveHardwareCrackRecordedBuffer(
     return;
   }
   ++records;
-  __android_log_print(
-      ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
+  HLEIG_SCENE_LOG(
+      kSceneInfo, kHardwareCrackPm4LogTag,
       "kind=record target=%08X words=%u device=%08X producer=%08X caller=%08X scope=%08X "
       "scope_owner=%08X generation=%u scene_epoch=%u board_owner=%08X ticket=%llu recording=%llu",
       target, words, device, producer, caller, g_pm4_scene_callback,
@@ -482,8 +515,8 @@ void AnchorHardwareCrackRecording(u32 owner, u8* base) {
   if (!HardwareCrackPm4ProbeOn()) {
     return;
   }
-  __android_log_print(
-      ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
+  HLEIG_SCENE_LOG(
+      kSceneInfo, kHardwareCrackPm4LogTag,
       "kind=recording_anchor recording=%llu entry=%08X generation=%u scene_epoch=%u board_owner=%08X",
       static_cast<unsigned long long>(recording->id), recording->entry, recording->generation,
       recording->scene_epoch, owner);
@@ -502,6 +535,7 @@ void ObserveHardwareCrackRecordingScope(
   original(ctx, base);
   g_hardware_crack_recording = nullptr;
 }
+#endif
 
 void HandleHardwareCrackStateEvent(const PPCContext& ctx, u8* base) {
   const bool trace = HostSceneHardwareCrackProbeEnabled();
@@ -513,7 +547,7 @@ void HandleHardwareCrackStateEvent(const PPCContext& ctx, u8* base) {
     return;
   }
   if (trace) {
-    __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
+    HLEIG_SCENE_LOG(kSceneInfo, kHardwareCrackLogTag,
                         "event=state owner=%08X event=%u name=%s caller=%08X",
                         ctx.r30.u32, ctx.r4.u32,
                         HardwareCrackStateName(ctx.r4.u32),
@@ -548,7 +582,7 @@ void HandleHardwareCrackStateEvent(const PPCContext& ctx, u8* base) {
         red.type == 5 && red.active_89 &&
         hleig_act13_complete(session, snapshot.generation, snapshot.owner, snapshot.scene,
                              snapshot.guest_update_epoch);
-    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-ENGINE",
+    HLEIG_SCENE_LOG(kSceneInfo, "HLEIG-HWC-ENGINE",
                         "completion_capture generation=%u epoch=%u board=%d rays=%d retained=%d receivers=%u,%u read_failure=%s",
                         snapshot.generation, snapshot.guest_update_epoch, read, captured, retained,
                         unsigned(green.active_89), unsigned(red.active_89),
@@ -561,7 +595,7 @@ void HandleHardwareCrackStateEvent(const PPCContext& ctx, u8* base) {
   InvalidateHardwareCrackLease(g_hardware_crack_state, reason);
   InvalidateHardwareCrackLevel(g_hardware_crack_state);
   RevokeHardwareCrackTicketLocked(reason);
-  __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
+  HLEIG_SCENE_LOG(kSceneInfo, kHardwareCrackLogTag,
                       "event=completion_revoke owner=%08X caller=%08X",
                       ctx.r30.u32, static_cast<u32>(ctx.lr));
 }
@@ -601,6 +635,7 @@ std::string SafeGuestStringCopy(u8* base, u32 address) {
 
 }  // namespace
 
+#if REX_PLATFORM_ANDROID
 void HostSceneHardwareCrackFrameCommitted(uint64_t ticket_sequence, uint64_t lease_instance) {
   std::lock_guard lock(g_hardware_crack_mutex);
   if (ticket_sequence <= g_hardware_crack_last_view_commit) {
@@ -634,7 +669,7 @@ void HostSceneHardwareCrackFrameCommitted(uint64_t ticket_sequence, uint64_t lea
     return;
   }
   g_hardware_crack_last_view_commit = ticket_sequence;
-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-VIEW",
+  HLEIG_SCENE_LOG(kSceneInfo, "HLEIG-HWC-VIEW",
                       "committed ticket=%llu lease=%llu generation=%u update_epoch=%u guest_ticket=%llu",
                       static_cast<unsigned long long>(ticket_sequence),
                       static_cast<unsigned long long>(lease_instance),
@@ -650,6 +685,7 @@ void HostSceneHardwareCrackWindowPaused() {
     RevokeHardwareCrackTicketLocked(reason);
   }
 }
+#endif
 
 REX_EXTERN(__imp__sub_8245FF18);
 REX_EXTERN(__imp__sub_824589B8);
@@ -712,7 +748,7 @@ REX_HOOK_RAW(sub_82483470) {
     RevokeHardwareCrackTicketLocked(HostHardwareCrackRevokeReason::kLevelChanged);
   }
   if (campaign) {
-    __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
+    HLEIG_SCENE_LOG(kSceneInfo, kHardwareCrackLogTag,
                         "event=board_load_begin owner=%08X caller=%08X path=%s",
                         owner, caller, path.c_str());
   }
@@ -734,7 +770,7 @@ REX_HOOK_RAW(sub_82483470) {
       hleig_act13_note_board_loaded(Act13HostSession());
     }
 #endif
-    __android_log_print(ANDROID_LOG_INFO, kHardwareCrackLogTag,
+    HLEIG_SCENE_LOG(kSceneInfo, kHardwareCrackLogTag,
                         "event=board_load_commit owner=%08X accepted=%d header=%08X",
                         owner, accepted ? 1 : 0, resource_header);
     LogHardwareCrackOwner("board_load_end", base, owner, caller);
@@ -751,8 +787,8 @@ REX_HOOK_RAW(sub_824A39F0) {
     RuntimeReader reader(base);
     const u32 resource = ReadGuestWord(reader, output, 0);
     *header = ReadGuestWord(reader, resource, 0);
-    __android_log_print(
-        ANDROID_LOG_INFO, kHardwareCrackLogTag,
+    HLEIG_SCENE_LOG(
+        kSceneInfo, kHardwareCrackLogTag,
         "event=board_resource registry=%08X data=%08X header=%08X count=%u",
         registry, resource, *header,
         ReadGuestWord(reader, resource, 8));
@@ -769,11 +805,14 @@ REX_HOOK_RAW(sub_82481288) {
                             static_cast<u32>(ctx.lr));
     }
   }
+#if REX_PLATFORM_ANDROID
   const HardwareCrackPm4SceneScope scope(
       0x82481288, ctx.r3.u32, static_cast<u32>(ctx.lr));
+#endif
   __imp__sub_82481288(ctx, base);
 }
 
+#if REX_PLATFORM_ANDROID
 REX_HOOK_RAW(sub_82480E38) {
   AnchorHardwareCrackRecording(ctx.r3.u32, base);
   const HardwareCrackPm4SceneScope scope(
@@ -853,6 +892,7 @@ REX_HOOK_RAW(sub_821662A8) {
   const HardwareCrackPm4WriterProbe probe(base, ctx, 0x821662A8);
   __imp__sub_821662A8(ctx, base);
 }
+#endif
 
 
 REX_HOOK_RAW(sub_824CAC38) {
@@ -886,8 +926,8 @@ REX_HOOK_RAW(sub_824CAC38) {
           staged ? HostHardwareCrackRevokeReason::kPathChanged
                  : HostHardwareCrackRevokeReason::kPathInvalid);
     }
-    __android_log_print(
-        staged ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+    HLEIG_SCENE_LOG(
+        staged ? kSceneInfo : kSceneWarn,
         "HLEIG-HWC-SHADOW",
         "Script path staged=%d readable=%d path=%s",
         staged ? 1 : 0,
@@ -896,8 +936,8 @@ REX_HOOK_RAW(sub_824CAC38) {
   }
   if (level_identity) {
     if (arguments_read) {
-      __android_log_print(
-          ANDROID_LOG_INFO,
+      HLEIG_SCENE_LOG(
+          kSceneInfo,
           kLevelIdentityLogTag,
           "script path machine=%08X context=%08X arguments=%08X path_ptr=%08X "
           "campaign_packet=%d path=%s",
@@ -908,8 +948,8 @@ REX_HOOK_RAW(sub_824CAC38) {
           IsCampaignPacketAttackTurPath(path) ? 1 : 0,
           path.c_str());
     } else {
-      __android_log_print(
-          ANDROID_LOG_WARN,
+      HLEIG_SCENE_LOG(
+          kSceneWarn,
           kLevelIdentityLogTag,
           "script path unreadable machine=%08X context=%08X",
           ctx.r3.u32,
@@ -940,8 +980,8 @@ REX_HOOK_RAW(sub_82477D38) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= next_log) {
       next_log = now + std::chrono::seconds(1);
-      __android_log_print(
-          ANDROID_LOG_INFO,
+      HLEIG_SCENE_LOG(
+          kSceneInfo,
           "HLEIG-HWC-SHADOW",
           "Level identity accepted=%d reason=%s container=%08X "
           "manager=%08X object=%08X generation=%u path=%s",
@@ -986,8 +1026,8 @@ REX_HOOK_RAW(sub_82477D38) {
         relation_read && manager_backref == container &&
         level_object != 0 && PlausiblePointer(reader, level_object) &&
         IsCampaignPacketAttackTurPath(path);
-    __android_log_print(
-        verified ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+    HLEIG_SCENE_LOG(
+        verified ? kSceneInfo : kSceneWarn,
         kLevelIdentityLogTag,
         "level build verified=%d container=%08X manager=%08X backref=%08X "
         "level=%08X flag=%u a=%d b=%d path_ptr=%08X path=%s",
@@ -1036,8 +1076,8 @@ REX_HOOK_RAW(sub_82481618) {
             HostHardwareCrackRevokeReason::kSceneChanged);
       }
       if (log) {
-        __android_log_print(
-            accepted ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+        HLEIG_SCENE_LOG(
+            accepted ? kSceneInfo : kSceneWarn,
             kHardwareCrackLogTag,
             "Scene relation accepted=%d scene=%08X owner=%08X "
             "scene_level=%08X level_container=%08X linked=%d generation=%u",
@@ -1065,8 +1105,8 @@ REX_HOOK_RAW(sub_82481618) {
         static thread_local u32 last_buttons = 0;
         static thread_local u32 last_device = 0;
         if (log || raw_buttons != last_buttons || device != last_device) {
-          __android_log_print(
-              ANDROID_LOG_INFO, kHardwareCrackLogTag,
+          HLEIG_SCENE_LOG(
+              kSceneInfo, kHardwareCrackLogTag,
               "input_raw=%08X device=%08X slot=%u player=%u f2=%02X "
               "up=%02X down=%02X left=%02X right=%02X cursor=%u,%u "
               "mode12=%u active44=%u a19=%u/%u y21=%u/%u x27=%u/%u "
@@ -1099,8 +1139,8 @@ REX_HOOK_RAW(sub_82481618) {
         RevokeHardwareCrackTicketLocked(
             HostHardwareCrackRevokeReason::kSceneChanged);
         if (log) {
-          __android_log_print(
-              ANDROID_LOG_WARN,
+          HLEIG_SCENE_LOG(
+              kSceneWarn,
               kHardwareCrackLogTag,
               "Scene relation rejected reason=level-scene-link expected=%08X "
               "observed=%08X level_ready=%d path_generation=%u scene_generation=%u",
@@ -1123,8 +1163,8 @@ REX_HOOK_RAW(sub_82481618) {
         const u32 input_scene = ReadGuestWord(reader, input, 0x0C);
         const u32 input_owner = ReadGuestWord(reader, input_scene, 0x24);
         const u32 candidate = ReadGuestWord(reader, input_scene, 0x434);
-        __android_log_print(
-            ANDROID_LOG_WARN, kHardwareCrackLogTag,
+        HLEIG_SCENE_LOG(
+            kSceneWarn, kHardwareCrackLogTag,
             "Scene capture rejected reason=scene-read input=%08X caller=%08X "
             "scene=%08X class=%08X owner=%08X candidate_434=%08X readable_434=%d",
             input, static_cast<u32>(ctx.lr), input_scene,
@@ -1179,7 +1219,12 @@ REX_HOOK_RAW(sub_8247F4A8) {
     static thread_local auto next_diagnostic_log =
         std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
-    const bool overlay_enabled = !host_session && HostSceneHardwareCrackOverlayEnabled();
+    const bool overlay_enabled =
+#if REX_PLATFORM_ANDROID
+        !host_session && HostSceneHardwareCrackOverlayEnabled();
+#else
+        false;
+#endif
     const bool publish_overlay = now >= next_overlay_publish;
     if (publish_overlay) {
       next_overlay_publish = now + (overlay_enabled ? kHardwareCrackOverlayPublishInterval
@@ -1225,8 +1270,8 @@ REX_HOOK_RAW(sub_8247F4A8) {
           snapshot,
           &diagnostics);
       if (trace_update) {
-        __android_log_print(
-            ANDROID_LOG_INFO, kHardwareCrackLogTag,
+        HLEIG_SCENE_LOG(
+            kSceneInfo, kHardwareCrackLogTag,
             "state owner=%08X mode12=%u active44=%u a19=%u/%u "
             "y21=%u/%u x27=%u/%u latch=%u power=%.3f",
             owner,
@@ -1303,14 +1348,14 @@ REX_HOOK_RAW(sub_8247F4A8) {
         const auto& red = act13_frame.world_beams[1];
         const auto& green_end = green.legs[green.count - 1].end;
         const auto& red_end = red.legs[red.count - 1].end;
-        __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-ENGINE",
+        HLEIG_SCENE_LOG(kSceneInfo, "HLEIG-HWC-ENGINE",
                             "generation=%u epoch=%u green=%zu red=%zu green_end=%.3f,%.3f,%.3f red_end=%.3f,%.3f,%.3f",
                             act13_frame.generation, act13_frame.guest_update_epoch, green.count, red.count,
                             green_end[0], green_end[1], green_end[2], red_end[0], red_end[1], red_end[2]);
       }
       if (trace_update) {
-        __android_log_print(
-            ANDROID_LOG_INFO,
+        HLEIG_SCENE_LOG(
+            kSceneInfo,
             "HLEIG-HWC-SHADOW",
             "Ticket published sequence=%u track=%llu phase=%s streak=%u "
             "generation=%u path_epoch=%u level_epoch=%u scene_epoch=%u "
@@ -1330,8 +1375,8 @@ REX_HOOK_RAW(sub_8247F4A8) {
           std::chrono::steady_clock::time_point{};
       if (now >= next_failure_log) {
         next_failure_log = now + std::chrono::seconds(1);
-        __android_log_print(
-            ANDROID_LOG_INFO,
+        HLEIG_SCENE_LOG(
+            kSceneInfo,
             "HLEIG-HWC-SHADOW",
             "Ticket rejected read=%d reason=%s sequence=%u generation=%u "
             "path_generation=%u scene_generation=%u scene=%08X owner=%08X "
@@ -1362,14 +1407,15 @@ REX_HOOK_RAW(sub_8247F4A8) {
   }
 }
 
+#if REX_PLATFORM_ANDROID
 REX_HOOK_RAW(sub_8245FF18) {
   const u32 scene = ctx.r3.u32;
   __imp__sub_8245FF18(ctx, base);
   static thread_local u32 hook_hit_count = 0;
   ++hook_hit_count;
   if (hook_hit_count <= 3) {
-    __android_log_print(
-        ANDROID_LOG_INFO,
+    HLEIG_SCENE_LOG(
+        kSceneInfo,
         "HLEIG-HOSTSCENE",
         "Packet scene update hook hit=%u scene=%08X",
         hook_hit_count,
@@ -1405,8 +1451,8 @@ REX_HOOK_RAW(sub_8245FF18) {
               std::chrono::steady_clock::time_point{};
           if (now >= next_identity_log) {
             next_identity_log = now + std::chrono::seconds(1);
-            __android_log_print(
-                ANDROID_LOG_INFO,
+            HLEIG_SCENE_LOG(
+                kSceneInfo,
                 kLevelIdentityLogTag,
                 "scene identity verified=%d sequence=%u scene=%08X class=%08X "
                 "manager=%08X container=%08X reverse=%08X global_path=%08X "
@@ -1436,8 +1482,8 @@ REX_HOOK_RAW(sub_8245FF18) {
         if ((shadow_enabled || draw_lease_enabled || level_identity_enabled) &&
             now >= next_failure_log) {
           next_failure_log = now + std::chrono::seconds(1);
-          __android_log_print(
-              ANDROID_LOG_INFO,
+          HLEIG_SCENE_LOG(
+              kSceneInfo,
               "HLEIG-HOSTSCENE",
               "Packet shadow read rejected scene=%08X class=%08X sequence=%u "
               "reason=%s handle=%08X engine=%08X trail=%u/%u style=%u "
@@ -1473,8 +1519,8 @@ REX_HOOK_RAW(sub_824774E8) {
         ReadGuestU32(reader, cached_path_address, cached_path_pointer)) {
       cached_path = SafeGuestStringCopy(base, cached_path_pointer);
     }
-    __android_log_print(
-        ANDROID_LOG_INFO,
+    HLEIG_SCENE_LOG(
+        kSceneInfo,
         kLevelIdentityLogTag,
         "path cache container=%08X returned_ptr=%08X returned=%s "
         "cached_ptr=%08X cached=%s equivalent=%d",
@@ -1498,8 +1544,8 @@ REX_HOOK_RAW(sub_824589B8) {
     const bool read =
         AddGuestOffset(manager, 0x71C0, address) &&
         ReadGuestU32(reader, address, backref);
-    __android_log_print(
-        read && backref == container ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+    HLEIG_SCENE_LOG(
+        read && backref == container ? kSceneInfo : kSceneWarn,
         kLevelIdentityLogTag,
         "manager container link manager=%08X container=%08X backref=%08X "
         "verified=%d",
@@ -1516,8 +1562,8 @@ REX_HOOK_RAW(sub_821495F8) {
     const std::string_view path = SafeGuestString(base, ctx.r3.u32);
     static thread_local u32 open_hook_hit_count = 0;
     if (++open_hook_hit_count <= 5) {
-      __android_log_print(
-          ANDROID_LOG_INFO,
+      HLEIG_SCENE_LOG(
+          kSceneInfo,
           "HLEIG-DRAWLEASE",
           "File open hook hit=%u path=%.*s",
           open_hook_hit_count,
@@ -1533,8 +1579,8 @@ REX_HOOK_RAW(sub_824A3F08) {
     const std::string_view path = SafeGuestString(base, ctx.r4.u32);
     static thread_local u32 resource_hook_hit_count = 0;
     if (++resource_hook_hit_count <= 24) {
-      __android_log_print(
-          ANDROID_LOG_INFO,
+      HLEIG_SCENE_LOG(
+          kSceneInfo,
           "HLEIG-DRAWLEASE",
           "Resource hook hit=%u path=%.*s mode=%u flag=%u",
           resource_hook_hit_count,
@@ -1544,8 +1590,8 @@ REX_HOOK_RAW(sub_824A3F08) {
           ctx.r6.u32);
     }
     if (IsCampaignPacketAttackTurPath(path)) {
-      __android_log_print(
-          ANDROID_LOG_INFO,
+      HLEIG_SCENE_LOG(
+          kSceneInfo,
           "HLEIG-DRAWLEASE",
           "Resource path request path=%.*s mode=%u flag=%u",
           static_cast<int>(path.size()),
@@ -1562,8 +1608,8 @@ REX_HOOK_RAW(sub_824C0960) {
   if (HostScenePacketDrawLeaseEnabled()) {
     const std::string_view path = SafeGuestString(base, ctx.r4.u32);
     if (IsCampaignPacketAttackTurPath(path)) {
-      __android_log_print(
-          ANDROID_LOG_INFO,
+      HLEIG_SCENE_LOG(
+          kSceneInfo,
           "HLEIG-DRAWLEASE",
           "Storage resolver request path=%.*s",
           static_cast<int>(path.size()),
@@ -1573,6 +1619,7 @@ REX_HOOK_RAW(sub_824C0960) {
   }
   __imp__sub_824C0960(ctx, base);
 }
+#endif
 
 #endif
 
@@ -1626,8 +1673,8 @@ REX_MIDASM_HOOK(HardwareCrackPm4Submit, (PPCContext& ctx)) {
   }
   ++records;
   const u32 device = ctx.r24.u32;
-  __android_log_print(
-      ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
+  HLEIG_SCENE_LOG(
+      kSceneInfo, kHardwareCrackPm4LogTag,
       "kind=submit source=%08X source_words=%u target=%08X words=%u "
       "device=%08X callback=%08X scope=%08X",
       source, source_words, target, words, device, ReadGuestWord(reader, device, 0x5C18),
