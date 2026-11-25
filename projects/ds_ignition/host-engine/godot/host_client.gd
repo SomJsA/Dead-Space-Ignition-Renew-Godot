@@ -129,11 +129,16 @@ func _process(delta: float) -> void:
 	var event := _feed.poll()
 	if event.is_empty():
 		_feed_silence += delta
-		if _feed_silence >= 0.25 and (_pointer.buttons != 0 or _pointer.cursor != PointerInput.INVALID):
-			_pointer.update({"phase": StateFeed.WAITING})
-			_clear_pointer_gesture()
-			_sync_board_keyboard()
-			_send_buttons()
+		if _feed_silence >= 0.25:
+			if _pointer.buttons != 0 or _pointer.cursor != PointerInput.INVALID:
+				_pointer.update({"phase": StateFeed.WAITING})
+				_clear_pointer_gesture()
+				_sync_board_keyboard()
+				_send_buttons()
+			if _particles != null and _particles.suspend_live():
+				_capture.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+				if _bloom != null:
+					_bloom.output.render_target_update_mode = SubViewport.UPDATE_ONCE
 		return
 	_feed_silence = 0.0
 	if _rays != null:

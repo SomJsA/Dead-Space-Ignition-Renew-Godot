@@ -114,6 +114,15 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 			[event.generation, event.epoch, _live_revision, payload.decode_u32(0)])
 	return _live_visible or was_visible
 
+func suspend_live() -> bool:
+	if _live_identity.is_empty():
+		return false
+	# The original pause menu can stop the board feed without a phase packet.
+	# Re-enter through the same swap drain used when the board first appears.
+	_live_identity.clear()
+	print("HLEIG_ACT13_PARTICLES_SUSPENDED swap_revision=%d" % _live_revision)
+	return _clear_live()
+
 func _clear_live() -> bool:
 	var had_particles := _live_visible
 	_live_visible = false

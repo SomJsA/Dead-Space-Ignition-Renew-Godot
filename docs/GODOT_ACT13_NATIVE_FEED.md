@@ -494,3 +494,15 @@ Godot 在棋盘进入、退出或更换代次时丢弃已到达的交换帧。�
 实机包在已有原版元器件采集补丁之后应用 `patches/rexglue-android-act13-particle-feed.patch`。编译 Null GPU 时将 `projects/ds_ignition/host-engine/native` 加入头文件搜索路径，再构建 ARM64 GDExtension。将更新的 `particle-textures.json` 和 DDS 放在场景目录的 `particles` 下。旧场景包可以照常运行，Windows 当前支持原版捕获回放。
 
 编译、原生数据比较、GPU 生命周期检查和实机证据存于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-particle-feed`。
+
+### 实时粒子的 Android 通关、实显与冷启动
+
+完成首次棋盘绘制后，原厂 Adreno 610 上确认了触点定位、拖放、键盘删除和整条 37 步 Act 13 路线。原版通关后，Godot 输出逻辑步 2946 的结算前最终帧，并接收逻辑步 2947 的完成状态。原版写入 2,048 字节，写入句柄和存档内容事务均以 `00000000` 关闭。存档事务在提交前同步暂存文件和目录。原版正常退出后，独立冷启动读回同一存档和头文件，继续到 `HardwareCrack/Hack_1_5.crack`。
+
+演练期间，对同一 Godot SurfaceView 持续轮询 SurfaceFlinger 的实际呈现时间。74 次有效采样互相重叠，共得 33.37 秒和 1,611 个间隔。实显 48.28 FPS，滚动一秒最低 44 FPS，p95 为 22.31 ms，p99 为 33.41 ms，最大间隔为 33.47 ms。原版逻辑为每秒 60.01 步。采样范围从棋盘和触控就绪后至最后一步输入。范围内粒子层发生了 215 次清除和恢复，逐步配对和 Alpha 合成仍需解决。首屏、其他机型和整屏像素一致性需要各自验证。
+
+原版单机暂停时可能停发棋盘状态。断流持续 250 ms 后，Godot 清空实时粒子与其余辉，并在棋盘恢复时等待新的、相机匹配的交换批次。独立真机复测中，Start 暂停后原版逻辑步在连续两秒的观测中停在 592，Godot 清除第 327 批粒子。按 A 继续后，原版推进至逻辑步 756，Godot 从第 330 批开始恢复粒子。这次专项使用同一测试存档起点，未重新跑通关写档。
+
+独立测试包第一次使用了正式包的 XAM 进程名定义，导致已完成写入的句柄返回 `C0000022`。复跑时用 `REX_IGNITION_HOSTED_PROCESS` 编入该测试 APK 的完整进程名。正式构建的默认值仍是 `com.hleig.godot.client.hosted`，所有构建保持单一进程名精确匹配以及句柄、内容事务、标题和路径检查。
+
+复跑、SurfaceFlinger 原始时间戳、冷启动证据和两个已校验的测试存档文件保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-particle-route`。

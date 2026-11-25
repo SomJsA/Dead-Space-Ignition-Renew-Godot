@@ -298,7 +298,7 @@ diff --git a/src/xam/xam_content.cpp b/src/xam/xam_content.cpp
 index 7276db7..e7da15a 100644
 --- a/src/xam/xam_content.cpp
 +++ b/src/xam/xam_content.cpp
-@@ -32,11 +32,37 @@
+@@ -32,11 +32,45 @@
  #include "xam/xam_module.h"
  #include "xam/xam_bodies.h"
  
@@ -314,6 +314,10 @@ index 7276db7..e7da15a 100644
  using namespace rex::kernel;
  
 +#if REX_PLATFORM_ANDROID
++#ifndef REX_IGNITION_HOSTED_PROCESS
++#define REX_IGNITION_HOSTED_PROCESS "com.hleig.godot.client.hosted"
++#endif
++
 +static bool TraceIgnitionSaveResult() {
 +  char enabled[PROP_VALUE_MAX]{};
 +  __system_property_get("debug.hleig.save_trace", enabled);
@@ -324,7 +328,11 @@ index 7276db7..e7da15a 100644
 +  std::ifstream command_line("/proc/self/cmdline", std::ios::binary);
 +  char process[96]{};
 +  command_line.getline(process, sizeof(process), '\0');
-+  if (!command_line || std::string_view(process) != "com.hleig.godot.client.hosted") {
++  if (!command_line || std::string_view(process) != REX_IGNITION_HOSTED_PROCESS) {
++    if (TraceIgnitionSaveResult()) {
++      __android_log_print(ANDROID_LOG_WARN, "HLEIG-SAVE-TRACE",
++                          "event=saveio_completed_writer_process_mismatch");
++    }
 +    return X_STATUS_ACCESS_DENIED;
 +  }
 +  auto* xam = FindCurrentXAM();
@@ -336,7 +344,7 @@ index 7276db7..e7da15a 100644
  kernel::X_RESULT SavedGameHostErrorToXResult(save_bridge::HostError error) {
    using save_bridge::HostError;
    switch (error) {
-@@ -243,6 +269,13 @@ u32 CreateAndMountContent(u32 user_index, MappedString root_name, MappedVoid con
+@@ -243,6 +277,13 @@ u32 CreateAndMountContent(u32 user_index, MappedString root_name, MappedVoid con
          result = SavedGameHostErrorToXResult(validated.error());
          extended_error = kernel::XHRESULTFromWin32(result);
          length = 0;
