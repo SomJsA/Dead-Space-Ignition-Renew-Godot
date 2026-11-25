@@ -454,3 +454,17 @@ python -B tools/export_act13_beam_calibration.py $OriginalCompositions $NativeSu
 从第 552、677、704、788 帧红绿两色的原版星芒绘制分别恢复相机。每帧两组绘制得到同一相机。用相同棋盘布置的原版玩法光路检测对应帧的 640×360 细光缓冲，端点、转角与星芒排除在直线段比较外。棋盘实时相机的半像素校正会使该缓冲额外平移 0.25 个缓冲像素。Godot 在细光绘制时抵消该位移。留存相机的投影已经处于这套取样坐标，继续使用零偏移。
 
 按亮线覆盖比较四组 Windows GPU 回放，错误像素从 393 减至 27，交并比从 61.9% 升至 96.8%。第 704 帧的抽样直线段逐像素一致，其余残差主要集中在第 788 帧的红色反射段。反射端点及动态粒子未纳入这项验收。Windows 客户端入口用留存的第 352 步数据分别回放实时相机包和留存相机回退，验证光束偏移和棋盘、触点反投影所用相机。解出的原版发光层、回放脚本和 `coverage-proof.json` 存于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-beam-coverage`。
+
+### Windows 原版粒子采样与资源转换
+
+Windows 原版运行时从独立的检查点副本进入 `HardwareCrack/Hack_1_3.crack`，D3D12 诊断按粒子像素着色器 `E4188C6722825320` 采集两段绘制。记录保留帧号、提交号、原始顶点、相机、着色器常量、裁剪、混合和深度状态。两种顶点布局分别为 12 和 20 字节，每四个隐式顶点编号对应一个四边形。最终的独立采集有 168 帧、3,242 条完整绘制记录，其中 167 帧的两段粒子批次逐字节一致。最后一帧到达采集体积限制，只留有上半段。
+
+转换器从实测纹理地址回查本地 `HardwareCrackSet.zig`，要求每张原始纹理基准层字节有唯一匹配，并核对 `.zif` 的纹理描述符。三次原版运行独立导出的五张 BC3 纹理和完整 mip 链哈希一致。Godot 实测能读回两张 128×128 纹理的 8 级及三张 256×256 纹理的 9 级，五张均通过 Windows GPU 绘制检查。输出清单保留资源偏移、着色器布局和每张纹理的原版混合模式，使用相同布局的关卡可复用这套抓取和转换。
+
+对本地 SDK 用 `git apply --ignore-space-change` 应用 `patches/rexglue-windows-act13-particles.patch` 并重建 Windows D3D12 模块。用单独的运行目录和检查点副本，以 `--gpu.driver=d3d12` 启动，进程环境设为 `HLEIG_CAPTURE_PARTICLES=1`。诊断每 8 帧采样一次，绘制记录以 32 MiB 为限，并为每个首次出现的 BC3 绑定保存基础纹理缓冲。
+
+```powershell
+python -B tools/export_act13_particles.py $TitleRoot "$Run/hleig-particles-v1.bin" "$Run/hleig_particle_textures" $Output
+```
+
+原版捕获、独立启动和导出验收在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-particle-capture`。此次 Windows 验收覆盖原版采集与 Godot 纹理读回。粒子逐帧实例、深度、混合和生命周期的 Godot 渲染仍需接入和对照。安卓设备本轮未使用。

@@ -140,8 +140,9 @@ def export_square_bc_chain(source, metadata, base, fetch):
         tail_offset += pitch**2 * block_size
     layout.extend((tail_offset, x, y, 32) for x, y in ((4, 0), (2, 0), (1, 0), (0, 2), (0, 1)))
     end = mip_base + tail_offset + 32**2 * block_size
-    if len(layout) != max_level + 1 or struct.pack('>I', end) not in metadata:
-        raise ValueError(f'Packed mip tail does not end at the next FORE allocation at {base:#x}')
+    if (len(layout) != max_level + 1 or end > len(source)
+            or (end != len(source) and struct.pack('>I', end) not in metadata)):
+        raise ValueError(f'Packed mip tail does not end at a FORE allocation boundary at {base:#x}')
     return tiled_bc_dds(source, base, mip_base, end, width, height, fmt, layout)
 
 

@@ -1,0 +1,114 @@
+diff --git a/src/gpu/xenos/d3d12/command_processor.cpp b/src/gpu/xenos/d3d12/command_processor.cpp
+--- a/src/gpu/xenos/d3d12/command_processor.cpp
++++ b/src/gpu/xenos/d3d12/command_processor.cpp
+@@ -23,6 +23,7 @@
+ #include <sstream>
+ #include <string>
+ #include <utility>
++#include <vector>
+
+ #include <rex/bit.h>
+ #include <rex/math.h>
+@@ -2287,6 +2288,102 @@
+       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
+   texture_cache_->RequestTextures(used_texture_mask);
+   CaptureGlyphUvDraw(*vertex_shader, index_count, index_buffer_info);
++  if (pixel_shader && pixel_shader->GetUcodeDataHash() == UINT64_C(0xE4188C6722825320)) {
++    static const bool capture_particles = [] {
++      char* value = nullptr;
++      size_t length = 0;
++      _dupenv_s(&value, &length, "HLEIG_CAPTURE_PARTICLES");
++      const bool enabled = value && std::strcmp(value, "1") == 0;
++      std::free(value);
++      return enabled;
++    }();
++    const auto viewport_tl = regs[std::to_underlying(xenos::Register::PA_SC_WINDOW_SCISSOR_TL)];
++    const auto viewport_br = regs[std::to_underlying(xenos::Register::PA_SC_WINDOW_SCISSOR_BR)];
++    const bool board_strip = (viewport_tl == 0 && viewport_br == 0x01700500) ||
++                             (viewport_tl == 0x01700000 && viewport_br == 0x02D00500);
++    if (capture_particles && board_strip && frame_current_ % 8 == 0) {
++      static std::ofstream journal("hleig-particles-v1.bin", std::ios::binary);
++      static size_t captured = 0;
++      constexpr size_t kMaxBytes = 32 * 1024 * 1024;
++      for (const Shader::VertexBinding& binding : vertex_shader->GetVertexBindings()) {
++        if (binding.fetch_constant != 95 || !journal || captured >= kMaxBytes) {
++          continue;
++        }
++        const auto vf = regs.GetVertexFetch(binding.fetch_constant);
++        const auto tf = regs.GetTextureFetch(0);
++        const u32 vertex_bytes = static_cast<u32>(vf.size) << 2;
++        const u32 index_size = !index_buffer_info ? 0 :
++                               index_buffer_info->format == xenos::IndexFormat::kInt16 ? 2 : 4;
++        if (vf.type != xenos::FetchConstantType::kVertex ||
++            !vertex_bytes || vertex_bytes > 1024 * 1024 || index_count > 65536) {
++          continue;
++        }
++        const u32 index_bytes = index_size * index_count;
++        auto& memory = shared_memory_->GetPhysicalMemory();
++        std::vector<std::byte> vertices(vertex_bytes);
++        std::vector<std::byte> indices(index_bytes);
++        if (!memory.CopyFromPhysical(static_cast<u32>(vf.address) << 2, vertices) ||
++            (index_bytes && !memory.CopyFromPhysical(index_buffer_info->guest_base, indices))) {
++          continue;
++        }
++        const auto vs = vertex_shader->GetUcodeDataHash();
++        const auto ps = pixel_shader->GetUcodeDataHash();
++        const auto reg = [&](xenos::Register value) { return regs[std::to_underlying(value)]; };
++        const std::array<u32, 27> header = {
++            0x31545048, static_cast<u32>(frame_current_), static_cast<u32>(GetCurrentSubmission()),
++            static_cast<u32>(vs), static_cast<u32>(vs >> 32),
++            static_cast<u32>(ps), static_cast<u32>(ps >> 32),
++            static_cast<u32>(primitive_type), index_count, used_texture_mask,
++            static_cast<u32>(vf.address) << 2, vertex_bytes, static_cast<u32>(vf.endian), binding.fetch_constant,
++            index_buffer_info ? index_buffer_info->guest_base : 0, index_size, index_bytes,
++            index_buffer_info ? static_cast<u32>(index_buffer_info->endianness) : 0,
++            reg(xenos::Register::VGT_INDX_OFFSET), viewport_tl, viewport_br,
++            reg(xenos::Register::PA_SC_WINDOW_OFFSET), reg(xenos::Register::RB_BLENDCONTROL0),
++            reg(xenos::Register::RB_DEPTHCONTROL), reg(xenos::Register::RB_COLOR_MASK),
++            reg(xenos::Register::RB_SURFACE_INFO), reg(xenos::Register::RB_COLOR_INFO)};
++        // HPT1 stores little-endian draw state and the original guest buffers.
++        const size_t record_bytes = sizeof(header) + sizeof(tf) + (6 + 512 * 4) * sizeof(u32)
++                                    + vertex_bytes + index_bytes;
++        if (record_bytes > kMaxBytes - captured) {
++          break;
++        }
++        const auto append = [&](const void* data, size_t size) {
++          journal.write(static_cast<const char*>(data), size);
++          captured += size;
++        };
++        append(header.data(), sizeof(header));
++        append(&tf, sizeof(tf));
++        append(&regs[std::to_underlying(xenos::Register::PA_CL_VPORT_XSCALE)], 6 * sizeof(u32));
++        append(&regs[std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X)], 512 * 4 * sizeof(u32));
++        append(vertices.data(), vertices.size());
++        if (index_bytes) {
++          append(indices.data(), indices.size());
++        }
++        journal.flush();
++        const u32 width = tf.size_2d.width + 1;
++        const u32 height = tf.size_2d.height + 1;
++        const u32 texture_base = static_cast<u32>(tf.base_address) << 12;
++        static std::set<u32> saved_textures;
++        if (used_texture_mask == 1 && texture_base && tf.tiled && tf.format == xenos::TextureFormat::k_DXT4_5 &&
++            width == height && (width == 128 || width == 256 || width == 512) &&
++            static_cast<u32>(tf.pitch) * 32 == width && !saved_textures.contains(texture_base)) {
++          const std::filesystem::path directory = "hleig_particle_textures";
++          std::error_code error;
++          std::filesystem::create_directories(directory, error);
++          std::vector<std::byte> texture(width * height);
++          if (!error && memory.CopyFromPhysical(texture_base, texture)) {
++            std::ofstream dump(directory / std::format("xenos_{:08X}_{}x{}_fmt14_{}.bin",
++                                                       texture_base, width, height, texture.size()),
++                               std::ios::binary);
++            dump.write(reinterpret_cast<const char*>(texture.data()), texture.size());
++            dump.close();
++            if (dump) saved_textures.insert(texture_base);
++          }
++        }
++        break;
++      }
++    }
++  }
+   texture_cache_->LogDrawTextureBindings(
+       vertex_shader->GetUcodeDataHash(), pixel_shader ? pixel_shader->GetUcodeDataHash() : 0,
+       used_texture_mask, primitive_type, index_count,
