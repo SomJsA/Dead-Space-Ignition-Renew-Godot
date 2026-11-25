@@ -86,7 +86,8 @@ func configure(bundle: String, target: SubViewport, original_pack_sha256: String
 	_texture_offsets = texture_offsets
 	_viewport = target
 	_quad = _billboard()
-	for blend in ["blend_mix", "blend_add"]:
+	var mix_mode := "blend_mix_rgba" if OS.has_feature("spatial_blend_mix_rgba") else "blend_mix"
+	for blend in [mix_mode, "blend_add"]:
 		var shader := Shader.new()
 		shader.code = SHADER_SOURCE.replace("BLEND_MODE", blend)
 		_shaders.append(shader)

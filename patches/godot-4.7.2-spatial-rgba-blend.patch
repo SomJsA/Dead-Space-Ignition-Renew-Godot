@@ -1,0 +1,149 @@
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index bf41012..e1a438f 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -3409,10 +3409,12 @@ void RasterizerSceneGLES3::_render_list_template(RenderListParameters *p_params,
+ 
+ 				if (desired_blend_mode != scene_state.current_blend_mode) {
+ 					switch (desired_blend_mode) {
+-						case GLES3::SceneShaderData::BLEND_MODE_MIX: {
++						case GLES3::SceneShaderData::BLEND_MODE_MIX:
++						case GLES3::SceneShaderData::BLEND_MODE_MIX_RGBA: {
+ 							glBlendEquation(GL_FUNC_ADD);
+ 							if (p_render_data->transparent_bg) {
+-								glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++								const GLenum src_alpha = desired_blend_mode == GLES3::SceneShaderData::BLEND_MODE_MIX_RGBA ? GL_SRC_ALPHA : GL_ONE;
++								glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, src_alpha, GL_ONE_MINUS_SRC_ALPHA);
+ 							} else {
+ 								glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+ 							}
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index de059cc..806353a 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -3038,6 +3038,7 @@ void SceneShaderData::set_code(const String &p_code) {
+ 	actions.render_mode_values["blend_sub"] = Pair<int *, int>(&blend_modei, BLEND_MODE_SUB);
+ 	actions.render_mode_values["blend_mul"] = Pair<int *, int>(&blend_modei, BLEND_MODE_MUL);
+ 	actions.render_mode_values["blend_premul_alpha"] = Pair<int *, int>(&blend_modei, BLEND_MODE_PREMULT_ALPHA);
++	actions.render_mode_values["blend_mix_rgba"] = Pair<int *, int>(&blend_modei, BLEND_MODE_MIX_RGBA);
+ 
+ 	actions.render_mode_values["alpha_to_coverage"] = Pair<int *, int>(&alpha_antialiasing_modei, ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE);
+ 	actions.render_mode_values["alpha_to_coverage_and_one"] = Pair<int *, int>(&alpha_antialiasing_modei, ALPHA_ANTIALIASING_ALPHA_TO_COVERAGE_AND_TO_ONE);
+diff --git a/drivers/gles3/storage/material_storage.h b/drivers/gles3/storage/material_storage.h
+index 982e7b2..15455e3 100644
+--- a/drivers/gles3/storage/material_storage.h
++++ b/drivers/gles3/storage/material_storage.h
+@@ -244,6 +244,7 @@ MaterialData *_create_sky_material_func(ShaderData *p_shader);
+ struct SceneShaderData : public ShaderData {
+ 	enum BlendMode { // Used internally.
+ 		BLEND_MODE_MIX,
++		BLEND_MODE_MIX_RGBA,
+ 		BLEND_MODE_ADD,
+ 		BLEND_MODE_SUB,
+ 		BLEND_MODE_MUL,
+diff --git a/drivers/gles3/storage/utilities.cpp b/drivers/gles3/storage/utilities.cpp
+index 383d38c..8ea6779 100644
+--- a/drivers/gles3/storage/utilities.cpp
++++ b/drivers/gles3/storage/utilities.cpp
+@@ -411,6 +411,9 @@ bool Utilities::has_os_feature(const String &p_feature) const {
+ 		return false;
+ 	}
+ 
++	if (p_feature == "spatial_blend_mix_rgba") {
++		return true;
++	}
+ 	if (p_feature == "rgtc") {
+ 		return config->rgtc_supported;
+ 	}
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 44a97f3..cf5027a 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -99,6 +99,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 
+ 	actions.render_mode_values["blend_add"] = Pair<int *, int>(&blend_mode, BLEND_MODE_ADD);
+ 	actions.render_mode_values["blend_mix"] = Pair<int *, int>(&blend_mode, BLEND_MODE_MIX);
++	actions.render_mode_values["blend_mix_rgba"] = Pair<int *, int>(&blend_mode, BLEND_MODE_MIX_RGBA);
+ 	actions.render_mode_values["blend_sub"] = Pair<int *, int>(&blend_mode, BLEND_MODE_SUB);
+ 	actions.render_mode_values["blend_mul"] = Pair<int *, int>(&blend_mode, BLEND_MODE_MUL);
+ 	actions.render_mode_values["blend_premul_alpha"] = Pair<int *, int>(&blend_mode, BLEND_MODE_PREMULTIPLIED_ALPHA);
+diff --git a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+index 0d598bf..40fb3b5 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.cpp
+@@ -99,6 +99,7 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
+ 
+ 	actions.render_mode_values["blend_add"] = Pair<int *, int>(&blend_mode, BLEND_MODE_ADD);
+ 	actions.render_mode_values["blend_mix"] = Pair<int *, int>(&blend_mode, BLEND_MODE_MIX);
++	actions.render_mode_values["blend_mix_rgba"] = Pair<int *, int>(&blend_mode, BLEND_MODE_MIX_RGBA);
+ 	actions.render_mode_values["blend_sub"] = Pair<int *, int>(&blend_mode, BLEND_MODE_SUB);
+ 	actions.render_mode_values["blend_mul"] = Pair<int *, int>(&blend_mode, BLEND_MODE_MUL);
+ 	actions.render_mode_values["blend_premul_alpha"] = Pair<int *, int>(&blend_mode, BLEND_MODE_PREMULTIPLIED_ALPHA);
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+index d4906c9..0e3a2b8 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+@@ -652,13 +652,14 @@ RD::PipelineColorBlendState::Attachment MaterialStorage::ShaderData::blend_mode_
+ 	RD::PipelineColorBlendState::Attachment attachment;
+ 
+ 	switch (p_mode) {
+-		case BLEND_MODE_MIX: {
++		case BLEND_MODE_MIX:
++		case BLEND_MODE_MIX_RGBA: {
+ 			attachment.enable_blend = true;
+ 			attachment.alpha_blend_op = RD::BLEND_OP_ADD;
+ 			attachment.color_blend_op = RD::BLEND_OP_ADD;
+ 			attachment.src_color_blend_factor = RD::BLEND_FACTOR_SRC_ALPHA;
+ 			attachment.dst_color_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+-			attachment.src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
++			attachment.src_alpha_blend_factor = p_mode == BLEND_MODE_MIX_RGBA ? RD::BLEND_FACTOR_SRC_ALPHA : RD::BLEND_FACTOR_ONE;
+ 			attachment.dst_alpha_blend_factor = RD::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+ 		} break;
+ 		case BLEND_MODE_ADD: {
+@@ -718,6 +719,7 @@ RD::PipelineColorBlendState::Attachment MaterialStorage::ShaderData::blend_mode_
+ bool MaterialStorage::ShaderData::blend_mode_uses_blend_alpha(BlendMode p_mode) {
+ 	switch (p_mode) {
+ 		case BLEND_MODE_MIX:
++		case BLEND_MODE_MIX_RGBA:
+ 			return false;
+ 		case BLEND_MODE_ADD:
+ 			return true;
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.h b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+index 46c7352..7b7485e 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+@@ -59,6 +59,7 @@ public:
+ 	struct ShaderData {
+ 		enum BlendMode {
+ 			BLEND_MODE_MIX,
++			BLEND_MODE_MIX_RGBA,
+ 			BLEND_MODE_ADD,
+ 			BLEND_MODE_SUB,
+ 			BLEND_MODE_MUL,
+diff --git a/servers/rendering/renderer_rd/storage_rd/utilities.cpp b/servers/rendering/renderer_rd/storage_rd/utilities.cpp
+index d6e37fe..82061cb 100644
+--- a/servers/rendering/renderer_rd/storage_rd/utilities.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/utilities.cpp
+@@ -263,6 +263,9 @@ bool Utilities::has_os_feature(const String &p_feature) const {
+ 		return false;
+ 	}
+ 
++	if (p_feature == "spatial_blend_mix_rgba") {
++		return true;
++	}
+ 	if (p_feature == "rgtc" && RD::get_singleton()->texture_is_format_supported_for_usage(RD::DATA_FORMAT_BC5_UNORM_BLOCK, RD::TEXTURE_USAGE_SAMPLING_BIT)) {
+ 		return true;
+ 	}
+diff --git a/servers/rendering/shader_types.cpp b/servers/rendering/shader_types.cpp
+index b733b6b..3fc6c35 100644
+--- a/servers/rendering/shader_types.cpp
++++ b/servers/rendering/shader_types.cpp
+@@ -235,7 +235,7 @@ ShaderTypes::ShaderTypes() {
+ 
+ 	// spatial render modes
+ 	{
+-		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("blend"), "mix", "add", "sub", "mul", "premul_alpha" });
++		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("blend"), "mix", "add", "sub", "mul", "premul_alpha", "mix_rgba" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_draw"), "opaque", "always", "never" });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_prepass_alpha") });
+ 		shader_modes[RSE::SHADER_SPATIAL].modes.push_back({ PNAME("depth_test"), { "default", "disabled", "inverted" } });

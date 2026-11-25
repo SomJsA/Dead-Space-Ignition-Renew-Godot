@@ -544,3 +544,13 @@ Adreno 610 原厂驱动的隔离包在没有程序 shader 缓存时，从原版�
 全新缓存的候选包在棋盘载入 5 ms 后发起预热，离屏准备耗时 5.23 秒，之后首个渲染帧耗时 1.00 秒。棋盘载入到首帧渲染完成合计 6.26 秒，比冷基线缩短 4.38 秒，约 41%。这个口径使用 Godot 的渲染回调。首帧扫描输出时间单独留待验证。日志、计时对照和隔离 APK 在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-first-presentation`。
 
 候选包在板面就绪后完成点格、拖放、删除及相同的 37 步路线，活动阶段未清空粒子。33.75 秒的 SurfaceFlinger 采样平均实显 46.85 FPS，滚动一秒最低 43 FPS，原版逻辑每秒 60.01 步。通关完成 2,048 字节写入和内容事务提交，原版正常退出。冷启动读回同一存档及头文件后进入 `HardwareCrack/Hack_1_5.crack`，随后正常退出。副本已归档，临时包已卸载，平板已熄屏。
+
+### 透明视口的 RGBA 混合
+
+普通粒子的 RGB 混合已经使用源 Alpha 和其补值。Godot 的默认透明视口混合给源 Alpha 本身乘 1，使覆盖率接近标准 Source Over。这里的原始渲染状态给源 Alpha 再乘一次源 Alpha，目标 Alpha 仍乘其补值。
+
+`patches/godot-4.7.2-spatial-rgba-blend.patch` 以 Godot 4.7.2-stable 的 `ed1daf0bf001` 为基线，提供可选的空间材质模式 `blend_mix_rgba`。GLES3 在透明视口上使用该源 Alpha 因子，RenderingDevice 的 Mobile 和 Forward+ 使用等效的管线配置。粒子材质按实际渲染后端报告的 `spatial_blend_mix_rgba` 能力选择模式。官方 Godot 继续使用 `blend_mix`，加法材质继续使用 `blend_add`。
+
+Adreno 610 原厂驱动的离屏 RGBA8 色块测试覆盖单层、四层交叠及交错加法混合。在透明底上，单层 0.5 Alpha 从 128 改为 64。其余用例的 Alpha 与逐次混合参考值最多相差 1 个 8 位色阶，修正前后的 RGB 完全一致。变更只替换一次混合状态的源 Alpha 因子，无额外绘制。Windows 官方 Godot 的色块基线和现有粒子回归通过。
+
+受影响的八个引擎编译单元已在 Windows x64 和 Android ARM64 分别编译通过。引擎改动和测试位于项目的 `patches/godot-4.7.2-spatial-rgba-blend.patch` 和 `verify_spatial_rgba_blend.gd`。用定制 Godot 运行色块测试时追加 `-- --require-rgba`，以验证确实启用了该能力。色块实验、编译日志和测试输出位于 `E:/CodexBuilds/HLEIG-Godot-20261124/rgba-source-over`。定制引擎的整包联调以及接入后的整屏像素和实显复测仍待完成。
