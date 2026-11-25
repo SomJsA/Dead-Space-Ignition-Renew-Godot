@@ -70,7 +70,13 @@ def resolved_scissor(upper, lower, lower_offset):
     return [left, top, left + width, top + height + lh]
 
 
-def export(pack, inputs, output):
+def fetch_layout(fetch):
+    # Keep the mip layout and sampler state. The guest can relocate both pages.
+    first, second, size, channels, mip, sixth = fetch
+    return [first, second & 4095, size, channels, mip, sixth & 4095]
+
+
+def export(pack, inputs, output, *, catalogue_only=False):
     pack = pack.resolve(strict=True)
     output = output.resolve()
     require(not output.exists() and not output.is_relative_to(pack.parent),
@@ -78,7 +84,7 @@ def export(pack, inputs, output):
     source = decode_file(pack, 'xbox')
     metadata = decode_file(pack.with_suffix('.zif'), 'xbox')
     require(metadata.startswith(b'FORE'), 'Expected an original Xbox FORE manifest')
-    meshes, textures, files, materials = {}, {}, {}, {}
+    meshes, textures, files, materials, catalogue = {}, {}, {}, {}, {}
     frames = []
     for paired, parity in inputs:
         capture, raw = read_capture(paired)
@@ -115,6 +121,12 @@ def export(pack, inputs, output):
             if material not in materials:
                 materials[material] = decode_component_lighting(constants)
             texture = convert_base_texture(source, metadata, pack_base, fetches[0], textures, files)
+            identity = [offset - textures[texture]['pack_offset'], len(vertices), len(elements) // 2,
+                        *fetch_layout(fetches[0])]
+            asset = {'mesh': mesh, 'texture': texture}
+            key = ','.join(map(str, identity))
+            require(catalogue.setdefault(key, asset) == asset,
+                    f'Component draw {upper.ordinal} aliases another original asset')
             draws.append({
                 'ordinal': upper.ordinal, 'mesh': mesh, 'texture': texture, 'lighting': material,
                 'clip': first[0], 'world': transforms[:4], 'normal_basis': [row[:3] for row in transforms[4:]],
@@ -131,6 +143,7 @@ def export(pack, inputs, output):
         'schema': 1, 'pack_sha256': digest(pack.read_bytes()),
         'shader_pair': [f'{value:016X}' for value in SHADERS],
         'model_sha256': digest(model), 'textures': textures,
+        'live_catalogue': catalogue,
         'meshes': {name: {'pack_offset': offset} for name, (_, offset) in meshes.items()},
         'materials': materials, 'frames': frames,
     }
@@ -138,7 +151,8 @@ def export(pack, inputs, output):
     for name, payload in files.items():
         (output / name).write_bytes(payload)
     (output / 'component-draws.glb').write_bytes(model)
-    (output / 'component-draws.json').write_text(json.dumps(manifest, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+    stored = {**manifest, 'frames': [], 'materials': {}} if catalogue_only else manifest
+    (output / 'component-draws.json').write_text(json.dumps(stored, indent=2, allow_nan=False) + '\n', encoding='utf-8')
     return manifest
 
 
@@ -148,8 +162,10 @@ if __name__ == '__main__':
     parser.add_argument('output', type=Path)
     parser.add_argument('--capture', nargs=2, type=Path, action='append', required=True,
                         metavar=('PAIRED_DRAWS', 'PIXEL_PARITY'))
+    parser.add_argument('--catalogue-only', action='store_true',
+                        help='Omit recorded placements and lighting from the live client assets')
     args = parser.parse_args()
-    result = export(args.pack, args.capture, args.output)
+    result = export(args.pack, args.capture, args.output, catalogue_only=args.catalogue_only)
     print(json.dumps({
         'meshes': len(result['meshes']), 'textures': len(result['textures']),
         'draws': [len(frame['draws']) for frame in result['frames']],

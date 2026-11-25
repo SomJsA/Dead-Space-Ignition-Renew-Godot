@@ -10,6 +10,7 @@ const HudTools = preload("res://act13_hud_tools.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
 const Cabinet = preload("res://act13_cabinet_calibration.gd")
 const BoardBacking = preload("res://act13_board_backing.gd")
+const Components = preload("res://hardware_crack_components.gd")
 const PointerInput = preload("res://act13_pointer_input.gd")
 const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
@@ -53,6 +54,11 @@ var _capture: Dictionary
 var _capture_layer: TextureRect
 var _capture_rendered := false
 var _capture_dirty := false
+var _components: Components
+var _component_revision := 0
+var _component_generation := 0
+var _component_layout := ""
+var _component_draw := ""
 var _mirrors: MirrorLayer
 var _beam_flares: BeamFlares
 var _receivers: ReceiverLayer
@@ -313,6 +319,14 @@ func _load_captured_geometry() -> void:
 		add_child(viewport)
 	if _mirrors == null or _receivers == null or _hud_tools == null:
 		_camera_reference.clear()
+	var component_path := CAPTURE_ROOT.path_join("components")
+	if not _camera_reference.is_empty() and FileAccess.file_exists(component_path.path_join("component-draws.json")):
+		var components := Components.new()
+		if components.configure(component_path, viewport, _capture.component_reflection, _capture.component_reflection_fetch):
+			_components = components
+			print("HLEIG_HARDWARE_CRACK_COMPONENT_CATALOGUE_READY")
+		else:
+			printerr("Invalid Hardware Crack component catalogue")
 	if not _camera_reference.is_empty() and FileAccess.file_exists(CAPTURE_ROOT.path_join("beam-flares.json")):
 		var layer := BeamFlares.new()
 		var inverse: Projection = _camera_reference.inverse
@@ -359,8 +373,58 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	_rays.hide()
 	return true
 
+func _update_live_components(event: Dictionary) -> bool:
+	if _components == null:
+		return false
+	var changed := false
+	if event.generation != _component_generation or event.phase in [StateFeed.RETIRED, StateFeed.CLOSED]:
+		_component_generation = event.generation
+		if not _component_layout.is_empty():
+			_show_component_baseline()
+			changed = true
+	if event.phase != StateFeed.FRAME or not event.has("camera"):
+		return changed
+	var packet := _feed.component_draws(_component_revision)
+	if packet.is_empty():
+		return changed
+	if packet.size() < Components.PACKET_HEADER:
+		_show_component_baseline()
+		return true
+	_component_revision = packet.decode_u64(8)
+	var inverse: Projection = _camera_reference.inverse
+	if not _components.apply_live(packet, inverse.inverse()):
+		if not _component_layout.is_empty():
+			_show_component_baseline()
+		if packet.decode_u32(4) != 0:
+			printerr("HLEIG_ACT13_COMPONENTS_REJECTED revision=%d draws=%d" %
+				[_component_revision, packet.decode_u32(4)])
+		return true
+	if _component_layout.is_empty():
+		for instance: MeshInstance3D in _capture.component_nodes:
+			instance.hide()
+	if _component_layout != _components.layout_sha256:
+		_component_layout = _components.layout_sha256
+		_component_draw = "generation=%d update=%d swap_revision=%d draws=%d layout=%s" % [
+			event.generation, event.epoch, _component_revision, packet.decode_u32(4), _component_layout]
+		if not RenderingServer.frame_post_draw.is_connected(_component_frame_drawn):
+			RenderingServer.frame_post_draw.connect(_component_frame_drawn, CONNECT_ONE_SHOT)
+	return true
+
+func _component_frame_drawn() -> void:
+	if not _component_draw.is_empty() and _capture_layer.visible:
+		print("HLEIG_ACT13_COMPONENTS_DRAWN " + _component_draw)
+	_component_draw = ""
+
+func _show_component_baseline() -> void:
+	_components.clear()
+	for instance: MeshInstance3D in _capture.component_nodes:
+		instance.show()
+	_component_layout = ""
+	_component_draw = ""
+
 func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
+	var components_changed := _update_live_components(event)
 	var changed := _mirrors != null and _mirrors.update(event)
 	var flare_snapshot := _feed.beam_flares() if visible_frame and _beam_flares != null else PackedFloat32Array()
 	var flares_changed := _beam_flares != null and _beam_flares.update(flare_snapshot)
@@ -379,7 +443,8 @@ func _present_captured_geometry(event: Dictionary) -> void:
 		print("HLEIG_ACT13_TOOL_SCANLINES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	if hud_changed:
 		_bloom.show_hud(not _hud_tools.counts.is_empty())
-	_capture_dirty = _capture_dirty or changed or flares_changed or mirror_scan_changed or receivers_changed
+	_capture_dirty = (_capture_dirty or components_changed or changed or flares_changed
+		or mirror_scan_changed or receivers_changed)
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y

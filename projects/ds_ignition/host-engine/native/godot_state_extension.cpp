@@ -40,6 +40,7 @@ class HleigAct13Feed final : public godot::RefCounted {
       read_scan_phases_ = nullptr;
       read_mirror_phases_ = nullptr;
       read_beam_flares_ = nullptr;
+      read_components_ = nullptr;
     }
 #endif
   }
@@ -96,6 +97,25 @@ class HleigAct13Feed final : public godot::RefCounted {
     return {};
   }
 
+  godot::PackedByteArray component_draws(int64_t after) {
+#if defined(__ANDROID__)
+    resolve_null_hooks();
+    if (!session_ || !read_components_ || after < 0) return {};
+    const auto revision = static_cast<uint64_t>(after);
+    const uint32_t size = read_components_(revision, nullptr, 0);
+    // Fixed-size header and at most 256 rows. Graphics can publish between
+    // the size check and the read, so only return bytes the producer copied.
+    constexpr uint32_t kMaxComponentBytes = 16 + 256 * 412;
+    godot::PackedByteArray packet;
+    if (size < 16 || size > kMaxComponentBytes || packet.resize(size) != godot::OK) return {};
+    const uint32_t copied = read_components_(revision, packet.ptrw(), size);
+    if (copied >= 16 && copied <= size && packet.resize(copied) == godot::OK) return packet;
+#else
+    (void)after;
+#endif
+    return {};
+  }
+
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
   bool publish_calibration_frame(const godot::PackedByteArray& packet) const {
     if (session_ && packet.size() == sizeof(HleigAct13SceneState)) {
@@ -133,6 +153,7 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
     ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
     ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);
+    ClassDB::bind_method(D_METHOD("component_draws", "after"), &HleigAct13Feed::component_draws);
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
     ClassDB::bind_method(D_METHOD("publish_calibration_frame", "packet"),
                          &HleigAct13Feed::publish_calibration_frame);
@@ -154,12 +175,15 @@ class HleigAct13Feed final : public godot::RefCounted {
         dlsym(null_gpu_, "hleig_act13_read_mirror_scan_phases"));
     read_beam_flares_ = reinterpret_cast<bool (*)(float*, uint32_t)>(
         dlsym(null_gpu_, "hleig_act13_read_beam_flares"));
+    read_components_ = reinterpret_cast<uint32_t (*)(uint64_t, void*, uint32_t)>(
+        dlsym(null_gpu_, "hleig_read_hardware_crack_components"));
   }
 
   void* null_gpu_ = nullptr;
   uint64_t (*read_scan_phases_)() = nullptr;
   bool (*read_mirror_phases_)(float*, uint32_t) = nullptr;
   bool (*read_beam_flares_)(float*, uint32_t) = nullptr;
+  uint32_t (*read_components_)(uint64_t, void*, uint32_t) = nullptr;
 #endif
 };
 

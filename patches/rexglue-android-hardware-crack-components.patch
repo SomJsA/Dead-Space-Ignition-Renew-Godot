@@ -1,0 +1,194 @@
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -13,9 +13,12 @@
+ #include <atomic>
+ #include <bit>
+ #include <cmath>
++#include <cstring>
+ #include <limits>
+ #include <mutex>
+ #include <utility>
++#include <vector>
++#include "gpu/xenos/draw_state.h"
+ #include <rex/xenos/register.h>
+ 
+ namespace {
+@@ -103,6 +106,64 @@
+   conflicting_flares = false;
+ }
+ 
++
++// These two original strip draws describe one opaque full-surface pass. The
++// same component shader and asset input contract can be used by other boards.
++constexpr size_t kMaxComponentDraws = 256;
++constexpr uint32_t kComponentPacketVersion = 1;
++constexpr std::array<uint32_t, 15> kComponentLightRegisters = {
++    9, 22, 56, 57, 58, 64, 65, 66, 72, 73, 80, 81, 88, 89, 205};
++
++using ComponentFetchLayout = std::array<uint32_t, 6>;
++struct ComponentDraw {
++  int32_t vertex_delta;
++  uint32_t vertex_size;
++  uint32_t index_count;
++  ComponentFetchLayout base_layout;
++  ComponentFetchLayout reflection_layout;
++  std::array<uint32_t, 28> transforms;
++  std::array<uint32_t, 4 * kComponentLightRegisters.size()> lights;
++
++  bool operator==(const ComponentDraw&) const = default;
++};
++struct ComponentHeader {
++  uint32_t version;
++  uint32_t count;
++  uint64_t revision;
++};
++static_assert(sizeof(ComponentDraw) == 412);
++static_assert(sizeof(ComponentHeader) == 16);
++
++thread_local std::array<std::vector<ComponentDraw>, 2> staged_components;
++thread_local bool rejected_components = false;
++std::mutex component_mutex;
++std::vector<ComponentDraw> published_components;
++uint64_t component_revision = 0;
++
++ComponentFetchLayout ComponentLayout(const rex::xenos::TextureFetch& fetch) {
++  return {fetch.dword_0, fetch.dword_1 & 4095, fetch.dword_2,
++          fetch.dword_3, fetch.dword_4, fetch.dword_5 & 4095};
++}
++
++void PublishComponents() {
++  const auto& upper = staged_components[0];
++  const auto& lower = staged_components[1];
++  const bool verified = !rejected_components && !upper.empty() && upper == lower;
++  {
++    const std::lock_guard lock(component_mutex);
++    if (verified ? published_components != upper : !published_components.empty()) {
++      if (verified) {
++        published_components = upper;
++      } else {
++        published_components.clear();
++      }
++      ++component_revision;
++    }
++  }
++  for (auto& strip : staged_components) strip.clear();
++  rejected_components = false;
++}
++
+ void PublishMirrorPhases() {
+   const std::lock_guard lock(mirror_phase_mutex);
+   if (staged_mirrors) {
+@@ -138,6 +199,26 @@
+   }
+   return true;
+ }
++
++extern "C" __attribute__((visibility("default"))) uint32_t hleig_read_hardware_crack_components(
++    uint64_t after, void* output, uint32_t capacity) {
++  const std::lock_guard lock(component_mutex);
++  if (!component_revision || after == component_revision) return 0;
++  const ComponentHeader header{
++      kComponentPacketVersion, static_cast<uint32_t>(published_components.size()),
++      component_revision};
++  const uint32_t size = static_cast<uint32_t>(sizeof(header) +
++                                             header.count * sizeof(ComponentDraw));
++  if (output && capacity >= size) {
++    auto* bytes = static_cast<uint8_t*>(output);
++    std::memcpy(bytes, &header, sizeof(header));
++    if (header.count) {
++      std::memcpy(bytes + sizeof(header), published_components.data(),
++                  header.count * sizeof(ComponentDraw));
++    }
++  }
++  return size;
++}
+ #endif
+ 
+ namespace rex::gpu::null {
+@@ -152,6 +233,7 @@
+ void NullCommandProcessor::IssueSwap(u32, u32, u32) {
+ #if REX_PLATFORM_ANDROID
+   PublishMirrorPhases();
++  PublishComponents();
+ #endif
+ }
+ 
+@@ -166,7 +248,9 @@
+   staged_mirrors = false;
+   flare_count = 0;
+   conflicting_flares = false;
++  for (auto& strip : staged_components) strip.clear();
+   PublishMirrorPhases();
++  PublishComponents();
+ #endif
+   shaders_.clear();
+ }
+@@ -181,13 +265,67 @@
+   return it->second.get();
+ }
+ 
+-bool NullCommandProcessor::IssueDraw(xenos::PrimitiveType, u32 index_count, IndexBuffer*, bool) {
++bool NullCommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim_type, u32 index_count,
++                                     [[maybe_unused]] IndexBuffer* index_buffer, bool) {
+ #if REX_PLATFORM_ANDROID
+   const auto* vertex_shader = GetActiveVertexShader();
+   const auto* pixel_shader = GetActivePixelShader();
+   if (index_count && vertex_shader && pixel_shader) {
+     const auto vertex_hash = vertex_shader->GetUcodeDataHash();
+     const auto pixel_hash = pixel_shader->GetUcodeDataHash();
++
++
++    if (vertex_hash == 0x0098C512876ECECDull && pixel_hash == 0x9C0E10E9D9B88F8Bull) {
++      const auto& regs = *register_file_;
++      draw_state::Scissor scissor{};
++      draw_state::GetScissor(regs, scissor);
++      const auto top = scissor.offset[1];
++      if (!scissor.offset[0] && scissor.extent[0] == 1280 &&
++          (top == 0 || top == 16) && top + scissor.extent[1] == 368) {
++        auto& rows = staged_components[top != 0];
++        auto* component_shader = GetActiveVertexShader();
++        if (!component_shader->IsUcodeAnalyzed()) {
++          rex::string::StringBuffer disassembly;
++          component_shader->AnalyzeUcode(disassembly, {});
++        }
++        const auto& bindings = component_shader->GetVertexBindings();
++        if (bindings.size() != 1 || bindings.front().stride_words != 6) {
++          rejected_components = true;
++          return true;
++        }
++        const auto vertex = regs.GetVertexFetch(bindings.front().fetch_constant);
++        const auto texture = regs.GetTextureFetch(0);
++        const auto reflection = regs.GetTextureFetch(15);
++        const auto vs = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++        const auto ps = std::to_underlying(xenos::Register::SHADER_CONSTANT_256_X);
++        if (rows.size() >= kMaxComponentDraws ||
++            prim_type != xenos::PrimitiveType::kTriangleList || !index_buffer ||
++            index_buffer->format != xenos::IndexFormat::kInt16 ||
++            index_buffer->endianness != xenos::Endian::k8in16 ||
++            !vertex.size || (vertex.size % 6) ||
++            (vertex.dword_0 & 3) != 3 || (texture.dword_0 & 3) != 2 ||
++            (reflection.dword_0 & 3) != 2 || regs[ps + 4 * 4 + 2] ||
++            regs[ps + 4 * 4 + 3] || regs[ps + 4 * 204 + 3] != 0x3f800000) {
++          rejected_components = true;
++        } else {
++          ComponentDraw draw{};
++          draw.vertex_delta =
++              static_cast<int32_t>(uint32_t(vertex.address) << 2) -
++              static_cast<int32_t>(texture.dword_1 & ~4095u);
++          draw.vertex_size = uint32_t(vertex.size) << 2;
++          draw.index_count = index_count;
++          draw.base_layout = ComponentLayout(texture);
++          draw.reflection_layout = ComponentLayout(reflection);
++          for (size_t i = 0; i < draw.transforms.size(); ++i) {
++            draw.transforms[i] = regs[vs + 4 * 4 + i];
++          }
++          for (size_t i = 0; i < draw.lights.size(); ++i) {
++            draw.lights[i] = regs[ps + 4 * kComponentLightRegisters[i / 4] + i % 4];
++          }
++          rows.push_back(draw);
++        }
++      }
++    }
+ 
+     if (vertex_hash == 0xB88ED1E660FD32ECull && pixel_hash == 0xB213E64EA6AFCFB7ull &&
+         index_count == 18) {

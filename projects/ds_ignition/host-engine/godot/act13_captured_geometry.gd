@@ -231,7 +231,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 	var materials: Array[ShaderMaterial] = []
 	var textures := {}
 	var submitted_wide := {}
-	var lit_instances := 0
+	var component_nodes: Array[MeshInstance3D] = []
 	for record: Dictionary in manifest.instances:
 		var strip := int(record.get("strip", 0))
 		var id := Vector2i(strip, int(record.draw_ordinal))
@@ -269,7 +269,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 			if source.get("mesh") == record.mesh:
 				instance.mesh = component_lighting.meshes[record.mesh]
 				set_component_lighting(material, component_lighting, source)
-				lit_instances += 1
+				component_nodes.append(instance)
 		var columns: Array = record.clip_columns
 		material.set_shader_parameter("original_clip", Projection(
 			vector4(columns[0]), vector4(columns[1]), vector4(columns[2]), vector4(columns[3])))
@@ -291,13 +291,15 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 	var shared_meshes := 0
 	for name: String in strip_meshes[0]:
 		shared_meshes += int(strip_meshes[1].has(name))
-	if lit_instances > 0:
-		print("HLEIG_ACT13_COMPONENT_LIGHTING_READY draws=%d" % lit_instances)
+	if not component_nodes.is_empty():
+		print("HLEIG_ACT13_COMPONENT_LIGHTING_READY draws=%d" % component_nodes.size())
 	return {"viewport": viewport, "materials": materials, "bounds": bounds,
 		"region": Rect2i(Vector2i.ZERO, SIZE) if paired else STRIP_SCISSORS[0],
 		"strips_drawn": strips_drawn, "shared_meshes": shared_meshes,
 		"texture_count": textures.size(), "source_frame": int(manifest.frame),
-		"capture_sha256": manifest.get("capture_sha256", "")}
+		"capture_sha256": manifest.get("capture_sha256", ""),
+		"component_nodes": component_nodes, "component_reflection": component_lighting.get("reflection"),
+		"component_reflection_fetch": component_lighting.get("reflection_fetch", [])}
 
 static func vector4(values: Array) -> Vector4:
 	return Vector4(values[0], values[1], values[2], values[3])
@@ -364,6 +366,7 @@ static func _load_component_lighting(root: String, board: Dictionary) -> Diction
 	var shader := Shader.new()
 	shader.code = COMPONENT_SHADER
 	return {"instances": material.instances, "lighting": material.lighting, "reflection": reflection,
+		"reflection_fetch": material.reflection_fetch,
 		"meshes": meshes, "shader": shader}
 
 static func set_component_lighting(material: ShaderMaterial, profile: Dictionary, source: Dictionary) -> void:
