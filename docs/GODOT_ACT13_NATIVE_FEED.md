@@ -44,7 +44,13 @@ Windows 宿主构建复用现有原版场景观察器，使用同一 ABI 发布�
 
 Windows OpenGL Compatibility 可见窗口实测通过。通过 Godot 手柄事件移动光标，测到从 `(5,4)` 到 `(7,3)` 的变化，坐标从零计数。Godot 同时绘出了棋盘几何、光束和工具栏。Windows 实时绘制数据仍需覆盖动态粒子、星芒和扫描相位。本轮状态包、窗口截图、日志和复验脚本保存在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/windows-live-state`。三个 Windows 场景测试通过，三个改动的 C++ 编译单元通过 Android ARM64 编译。
 
-另一轮可见窗口运行确认了全部 37 步操作。原版在第 1128 步确认两个接收器都已激活，Godot 先呈现保留的第 1127 步最终帧，再处理退场。退出后两份存档文件仍与初始副本逐字节相同。PresentMon 采集报告 ETW 事件丢失，且没有产出帧时间 CSV。Windows 的存档提交、冷启动读回和实显帧率继续验收。复验回执为同目录的 `windows-live-verification.json`。
+另一轮可见窗口运行确认了全部 37 步操作。原版在第 1128 步确认两个接收器都已激活，Godot 先呈现保留的第 1127 步最终帧，再处理退场。这一轮在结算 4 秒后退出，磁盘存档仍和初始副本一致。PresentMon 采集报告 ETW 事件丢失，且没有产出帧时间 CSV，实显帧率继续验收。复验回执为同目录的 `windows-live-verification.json`。
+
+### Windows 原版存档与冷启动
+
+使用现有 Windows SDK 模块再次完成同一组 37 步。设置 `HLEIG_SAVE_TRACE=1` 后，宿主记录原版 2,048 字节写入的成功回执，以及原版重新打开元数据的调用。等到 `vt3_save.bin` 和 `SaveGame.header` 的 SHA-256 都更新并稳定一秒后再请求退出。两份文件在本轮结果画面后约 6.4 秒写齐。
+
+将写完的用户目录复制到独立路径并冷启动了新的 Godot 进程。原版打开 `savedrive:\vt3_save.bin`，读取返回成功并加载 `HardwareCrack\Hack_1_5.crack`。新进程退出后，两份文件的 SHA-256 与通关后存档一致，原始检查点也保持原来的 SHA-256。Windows 探针只观察存档流程。现有 Windows XAM 和 kernel 模块的 SHA-256 与上一轮实时棋盘包一致。两次进程、存档散列和原版日志的回执位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/windows-save-acceptance/windows-save-verification.json`。
 
 ## Android 客户端和真机复验
 

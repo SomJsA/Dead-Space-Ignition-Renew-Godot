@@ -1555,9 +1555,11 @@ REX_HOOK_RAW(sub_824589B8) {
         read && backref == container ? 1 : 0);
   }
 }
+#endif
 
 REX_HOOK_RAW(sub_821495F8) {
   SaveTraceObserveGuestOpen(base, ctx);
+#if REX_PLATFORM_ANDROID
   if (HostScenePacketDrawLeaseEnabled()) {
     const std::string_view path = SafeGuestString(base, ctx.r3.u32);
     static thread_local u32 open_hook_hit_count = 0;
@@ -1571,9 +1573,11 @@ REX_HOOK_RAW(sub_821495F8) {
           path.data());
     }
   }
+#endif
   __imp__sub_821495F8(ctx, base);
 }
 
+#if REX_PLATFORM_ANDROID
 REX_HOOK_RAW(sub_824A3F08) {
   if (HostScenePacketDrawLeaseEnabled()) {
     const std::string_view path = SafeGuestString(base, ctx.r4.u32);
