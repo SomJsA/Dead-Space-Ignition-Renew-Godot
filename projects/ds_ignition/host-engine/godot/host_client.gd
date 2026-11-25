@@ -141,11 +141,15 @@ func _process(delta: float) -> void:
 					_bloom.output.render_target_update_mode = SubViewport.UPDATE_ONCE
 		return
 	_feed_silence = 0.0
+	var particles_changed := _particles != null and _particles.update_live(_feed, event)
+	var render_event := event
+	if _particles != null and not _particles.render_frame.is_empty():
+		render_event = _particles.render_frame
 	if _rays != null:
-		_present_camera(event)
-		_present_rays(event)
+		_present_camera(render_event)
+		_present_rays(render_event)
 	if _capture_layer != null:
-		_present_captured_geometry(event)
+		_present_captured_geometry(render_event, particles_changed)
 		_trace_original_board(event)
 	_pointer.update(event)
 	if event.phase != StateFeed.FRAME or event.reason == StateFeed.COMPLETION_REASON:
@@ -444,11 +448,10 @@ func _show_component_baseline() -> void:
 	_component_layout = ""
 	_component_draw = ""
 
-func _present_captured_geometry(event: Dictionary) -> void:
+func _present_captured_geometry(event: Dictionary, particles_changed: bool) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var components_changed := _update_live_components(event)
 	var changed := _mirrors != null and _mirrors.update(event)
-	var particles_changed := _particles != null and _particles.update_live(_feed, event)
 	var flare_snapshot := _feed.beam_flares() if visible_frame and _beam_flares != null else PackedFloat32Array()
 	var flares_changed := _beam_flares != null and _beam_flares.update(flare_snapshot)
 	if flares_changed and not flare_snapshot.is_empty() and not _beam_flares_live:

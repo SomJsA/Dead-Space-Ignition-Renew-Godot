@@ -52,13 +52,23 @@ class HleigAct13Feed final : public godot::RefCounted {
     if (!session_ || !hleig_act13_read_scene(revision_, &event) || event.state.session != session_) {
       return {};
     }
-    godot::PackedByteArray payload;
-    if (payload.resize(event.state.size) != godot::OK) {
-      return {};
-    }
-    std::memcpy(payload.ptrw(), &event, event.state.size);
+    auto payload = pack_scene(event);
+    if (payload.is_empty()) return {};
     revision_ = event.state.revision;
     return payload;
+  }
+
+  godot::PackedByteArray match_camera(uint32_t generation, uint32_t first_update,
+                                     uint32_t last_update,
+                                     const godot::PackedByteArray& source) const {
+    HleigAct13Camera camera;
+    if (!session_ || source.size() != sizeof(camera)) return {};
+    std::memcpy(&camera, source.ptr(), sizeof(camera));
+    HleigAct13SceneState event;
+    if (!hleig_act13_match_camera(session_, generation, first_update, last_update, &camera, &event)) {
+      return {};
+    }
+    return pack_scene(event);
   }
 
   godot::Vector2 cabinet_scan_phases() {
@@ -155,6 +165,8 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("attach"), &HleigAct13Feed::attach);
     ClassDB::bind_method(D_METHOD("detach"), &HleigAct13Feed::detach);
     ClassDB::bind_method(D_METHOD("poll"), &HleigAct13Feed::poll);
+    ClassDB::bind_method(D_METHOD("match_camera", "generation", "first_update", "last_update", "camera"),
+                         &HleigAct13Feed::match_camera);
     ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
     ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
     ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);
@@ -169,6 +181,14 @@ class HleigAct13Feed final : public godot::RefCounted {
   }
 
  private:
+  static godot::PackedByteArray pack_scene(const HleigAct13SceneState& event) {
+    godot::PackedByteArray payload;
+    if (payload.resize(event.state.size) == godot::OK) {
+      std::memcpy(payload.ptrw(), &event, event.state.size);
+    }
+    return payload;
+  }
+
   uint64_t session_ = 0;
   uint64_t revision_ = 0;
 #if defined(__ANDROID__)

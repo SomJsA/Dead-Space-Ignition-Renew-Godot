@@ -8,6 +8,7 @@ const DRAW_HEADER_BYTES := 20
 const FLOATS_PER_INSTANCE := 20
 const MAX_DRAWS := 64
 const MAX_INSTANCES := 16384
+const MAX_PRESENTATION_LAG := 4
 const SHADER_SOURCE := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled, shadows_disabled, depth_draw_never, BLEND_MODE;
@@ -45,6 +46,9 @@ var _live_revision := 0
 var _live_identity := []
 var _live_visible := false
 var _live_camera := PackedByteArray()
+var _presented_epoch := 0
+var _max_pairing_lag := 0
+var render_frame := {}
 
 func configure(bundle: String, target: SubViewport, original_pack_sha256: String) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(bundle.path_join("particle-textures.json")))
@@ -93,25 +97,48 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 	var packet := feed.particle_draws(_live_revision)
 	if not packet.is_empty():
 		if packet.size() < LIVE_HEADER_BYTES or packet.decode_u32(0) != 1:
-			return _clear_live()
+			return _fallback_live(event.epoch)
 		_live_revision = packet.decode_u64(8)
 	if transition or not visible:
 		# Drain the latest GPU snapshot at each board boundary. A resumed board
 		# only accepts later swaps from the original graphics worker.
-		return _clear_live()
+		_max_pairing_lag = 0
+		return _fallback_live(event.epoch)
 	var camera: PackedByteArray = event.get("camera", PackedByteArray())
+	var completed: bool = event.get("reason", 0) == StateFeed.COMPLETION_REASON
 	if packet.is_empty():
-		return _clear_live() if _live_visible and camera != _live_camera else false
+		if _live_visible and _camera_matches(camera, _live_camera):
+			render_frame = event
+			_presented_epoch = event.epoch
+			return false
+		return _hold_live(event.epoch, completed)
 	var payload := packet.slice(LIVE_HEADER_BYTES)
-	if (payload.size() != packet.decode_u32(4) or payload.size() < 4 + CAMERA_BYTES
-			or not _camera_matches(camera, payload)):
-		return _clear_live()
+	if payload.size() != packet.decode_u32(4) or payload.size() < 4 + CAMERA_BYTES:
+		return _fallback_live(event.epoch)
+	var draw_camera := payload.slice(4, 4 + CAMERA_BYTES)
+	var selected := event
+	if not _camera_matches(camera, draw_camera):
+		if completed or camera.is_empty():
+			return _fallback_live(event.epoch)
+		# The draw worker can finish after the logic has published a new camera.
+		# Only reuse a matching scene the renderer has yet to pass.
+		var earliest := maxi(_presented_epoch, event.epoch - MAX_PRESENTATION_LAG)
+		selected = feed.match_camera(event.generation, earliest, event.epoch - 1, draw_camera)
+		if selected.is_empty():
+			return _hold_live(event.epoch, false)
+		var lag: int = event.epoch - selected.epoch
+		if lag > _max_pairing_lag:
+			_max_pairing_lag = lag
+			print("HLEIG_ACT13_PARTICLES_PAIRED generation=%d current=%d draw=%d swap_revision=%d" %
+				[event.generation, event.epoch, selected.epoch, _live_revision])
 	var was_visible := _live_visible
 	_live_visible = present(payload, true)
-	_live_camera = camera if _live_visible else PackedByteArray()
+	_live_camera = draw_camera if _live_visible else PackedByteArray()
+	render_frame = selected if _live_visible else {}
+	_presented_epoch = selected.epoch if _live_visible else event.epoch
 	if _live_visible and not was_visible:
 		print("HLEIG_ACT13_PARTICLES_LIVE generation=%d update=%d swap_revision=%d draws=%d" %
-			[event.generation, event.epoch, _live_revision, payload.decode_u32(0)])
+			[selected.generation, selected.epoch, _live_revision, payload.decode_u32(0)])
 	return _live_visible or was_visible
 
 func suspend_live() -> bool:
@@ -121,22 +148,30 @@ func suspend_live() -> bool:
 	# Re-enter through the same swap drain used when the board first appears.
 	_live_identity.clear()
 	print("HLEIG_ACT13_PARTICLES_SUSPENDED swap_revision=%d" % _live_revision)
-	return _clear_live()
+	return _fallback_live(0)
 
-func _clear_live() -> bool:
+func _hold_live(epoch: int, completed: bool) -> bool:
+	# Keep the matched board and particles together while a draw is in flight.
+	if _live_visible and not completed and epoch - _presented_epoch <= MAX_PRESENTATION_LAG:
+		return false
+	return _fallback_live(epoch)
+
+func _fallback_live(epoch: int) -> bool:
 	var had_particles := _live_visible
 	_live_visible = false
 	_live_camera = PackedByteArray()
+	render_frame = {}
+	_presented_epoch = epoch
 	if had_particles:
 		clear()
 		print("HLEIG_ACT13_PARTICLES_CLEARED swap_revision=%d" % _live_revision)
 	return had_particles
 
-static func _camera_matches(camera: PackedByteArray, payload: PackedByteArray) -> bool:
-	if camera.size() != CAMERA_BYTES:
+static func _camera_matches(camera: PackedByteArray, draw_camera: PackedByteArray) -> bool:
+	if camera.size() != CAMERA_BYTES or draw_camera.size() != CAMERA_BYTES:
 		return false
 	for offset in range(0, CAMERA_BYTES, 4):
-		if not is_equal_approx(camera.decode_float(offset), payload.decode_float(offset + 4)):
+		if not is_equal_approx(camera.decode_float(offset), draw_camera.decode_float(offset)):
 			return false
 	return true
 

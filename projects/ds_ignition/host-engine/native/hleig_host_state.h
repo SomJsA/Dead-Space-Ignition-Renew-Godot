@@ -120,6 +120,11 @@ HLEIG_HOST_API int hleig_act13_complete(uint64_t session, uint32_t generation,
 HLEIG_HOST_API int hleig_act13_read_board(uint64_t after_revision, HleigAct13BoardState* destination);
 // Returns schema 3 for camera frames, retaining the existing schemas for other events.
 HLEIG_HOST_API int hleig_act13_read_scene(uint64_t after_revision, HleigAct13SceneState* destination);
+// Match a draw's camera to the newest retained scene in an active generation and update range.
+HLEIG_HOST_API int hleig_act13_match_camera(uint64_t session, uint32_t generation,
+                                           uint32_t first_update, uint32_t last_update,
+                                           const HleigAct13Camera* camera,
+                                           HleigAct13SceneState* destination);
 
 #ifdef __cplusplus
 }

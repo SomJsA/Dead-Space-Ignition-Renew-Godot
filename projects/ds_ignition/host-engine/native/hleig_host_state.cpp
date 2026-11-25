@@ -1,5 +1,7 @@
 #include "hleig_host_state.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -26,6 +28,10 @@ namespace {
 std::mutex state_mutex;
 std::atomic<uint64_t> active_session{0};
 HleigAct13SceneState latest{};
+constexpr size_t kCameraHistorySize = 8;
+std::array<HleigAct13SceneState, kCameraHistorySize> camera_history{};
+size_t camera_history_next = 0;
+size_t camera_history_count = 0;
 struct Completion {
   HleigAct13SceneState frame;
   HleigAct13State retirement;
@@ -36,6 +42,7 @@ uint64_t revision_counter = 0;
 uint32_t retired_generation = 0;
 
 void SetStatus(uint32_t phase, uint32_t reason) {
+  camera_history_count = 0;
   HleigAct13State event{};
   event.schema = HLEIG_ACT13_SCHEMA;
   event.size = sizeof(event);
@@ -103,6 +110,15 @@ bool ValidCamera(const HleigAct13Camera& camera) {
          camera.projection[5] != 0.0f && camera.projection[14] != 0.0f;
 }
 
+bool CameraMatches(const HleigAct13Camera& state, const HleigAct13Camera& draw) {
+  const auto equal = [](float a, float b) {
+    return a == b || std::abs(a - b) < 0.00001f * std::max(1.0f, std::abs(a));
+  };
+  return std::equal(std::begin(state.view), std::end(state.view), std::begin(draw.view), equal) &&
+         std::equal(std::begin(state.projection), std::end(state.projection),
+                    std::begin(draw.projection), equal);
+}
+
 int PublishFrame(const HleigAct13State& source, const HleigAct13Board& board,
                  const HleigAct13Camera* camera = nullptr) {
   if (!ValidFrame(source)) {
@@ -117,11 +133,19 @@ int PublishFrame(const HleigAct13State& source, const HleigAct13Board& board,
         source.owner != previous.owner))) {
     return 0;
   }
+  if (source.generation != previous.generation) {
+    camera_history_count = 0;
+  }
   latest = {source, board, camera ? *camera : HleigAct13Camera{}};
   latest.state.schema = camera ? HLEIG_ACT13_SCENE_SCHEMA : HLEIG_ACT13_SCHEMA;
   latest.state.size = camera ? sizeof(HleigAct13SceneState) : sizeof(HleigAct13State);
   latest.state.reason = 0;
   latest.state.revision = ++revision_counter;
+  if (camera) {
+    camera_history[camera_history_next] = latest;
+    camera_history_next = (camera_history_next + 1) % kCameraHistorySize;
+    camera_history_count = std::min(camera_history_count + 1, kCameraHistorySize);
+  }
   return 1;
 }
 
@@ -276,4 +300,27 @@ int hleig_act13_read_scene(uint64_t after_revision, HleigAct13SceneState* destin
     destination->state.size = sizeof(HleigAct13BoardState);
   }
   return 1;
+}
+
+int hleig_act13_match_camera(uint64_t session, uint32_t generation,
+                            uint32_t first_update, uint32_t last_update,
+                            const HleigAct13Camera* camera, HleigAct13SceneState* destination) {
+  if (!session || !camera || !destination || first_update > last_update || !ValidCamera(*camera)) {
+    return 0;
+  }
+  std::lock_guard lock(state_mutex);
+  if (latest.state.session != session || latest.state.generation != generation ||
+      latest.state.phase != HLEIG_ACT13_FRAME) {
+    return 0;
+  }
+  for (size_t age = 0; age < camera_history_count; ++age) {
+    const size_t index = (camera_history_next + kCameraHistorySize - age - 1) % kCameraHistorySize;
+    const auto& frame = camera_history[index];
+    if (frame.state.update >= first_update && frame.state.update <= last_update &&
+        CameraMatches(frame.camera, *camera)) {
+      *destination = frame;
+      return 1;
+    }
+  }
+  return 0;
 }
