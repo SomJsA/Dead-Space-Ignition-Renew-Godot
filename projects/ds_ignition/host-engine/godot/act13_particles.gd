@@ -1,6 +1,8 @@
 extends RefCounted
 
 const Geometry = preload("res://act13_captured_geometry.gd")
+const StateFeed = preload("res://act13_state_feed.gd")
+const LIVE_HEADER_BYTES := 16
 const CAMERA_BYTES := 128
 const DRAW_HEADER_BYTES := 20
 const FLOATS_PER_INSTANCE := 20
@@ -36,8 +38,13 @@ void fragment() {
 var _viewport: SubViewport
 var _quad: ArrayMesh
 var _textures := {}
+var _texture_offsets := {}
 var _shaders: Array[Shader] = []
 var _batches: Array[MultiMeshInstance3D] = []
+var _live_revision := 0
+var _live_identity := []
+var _live_visible := false
+var _live_camera := PackedByteArray()
 
 func configure(bundle: String, target: SubViewport, original_pack_sha256: String) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(bundle.path_join("particle-textures.json")))
@@ -47,6 +54,7 @@ func configure(bundle: String, target: SubViewport, original_pack_sha256: String
 			or manifest.textures.is_empty()):
 		return false
 	var textures := {}
+	var texture_offsets := {}
 	for entry: Variant in manifest.textures:
 		if (not entry is Dictionary or not entry.get("file") is String or not entry.get("mips") is float
 				or not entry.get("fore_offset") is float):
@@ -62,7 +70,13 @@ func configure(bundle: String, target: SubViewport, original_pack_sha256: String
 		if texture == null:
 			return false
 		textures[offset] = texture
+		var key: String = entry.get("guest_texture_key", "")
+		if not key.is_empty():
+			if key.length() != 16 or texture_offsets.has(key):
+				return false
+			texture_offsets[key] = offset
 	_textures = textures
+	_texture_offsets = texture_offsets
 	_viewport = target
 	_quad = _billboard()
 	for blend in ["blend_mix", "blend_add"]:
@@ -71,7 +85,53 @@ func configure(bundle: String, target: SubViewport, original_pack_sha256: String
 		_shaders.append(shader)
 	return true
 
-func present(packet: PackedByteArray) -> bool:
+func update_live(feed: StateFeed, event: Dictionary) -> bool:
+	var visible: bool = event.phase == StateFeed.FRAME
+	var identity := [event.session, event.generation] if visible else []
+	var transition := identity != _live_identity
+	_live_identity = identity
+	var packet := feed.particle_draws(_live_revision)
+	if not packet.is_empty():
+		if packet.size() < LIVE_HEADER_BYTES or packet.decode_u32(0) != 1:
+			return _clear_live()
+		_live_revision = packet.decode_u64(8)
+	if transition or not visible:
+		# Drain the latest GPU snapshot at each board boundary. A resumed board
+		# only accepts later swaps from the original graphics worker.
+		return _clear_live()
+	var camera: PackedByteArray = event.get("camera", PackedByteArray())
+	if packet.is_empty():
+		return _clear_live() if _live_visible and camera != _live_camera else false
+	var payload := packet.slice(LIVE_HEADER_BYTES)
+	if (payload.size() != packet.decode_u32(4) or payload.size() < 4 + CAMERA_BYTES
+			or not _camera_matches(camera, payload)):
+		return _clear_live()
+	var was_visible := _live_visible
+	_live_visible = present(payload, true)
+	_live_camera = camera if _live_visible else PackedByteArray()
+	if _live_visible and not was_visible:
+		print("HLEIG_ACT13_PARTICLES_LIVE generation=%d update=%d swap_revision=%d draws=%d" %
+			[event.generation, event.epoch, _live_revision, payload.decode_u32(0)])
+	return _live_visible or was_visible
+
+func _clear_live() -> bool:
+	var had_particles := _live_visible
+	_live_visible = false
+	_live_camera = PackedByteArray()
+	if had_particles:
+		clear()
+		print("HLEIG_ACT13_PARTICLES_CLEARED swap_revision=%d" % _live_revision)
+	return had_particles
+
+static func _camera_matches(camera: PackedByteArray, payload: PackedByteArray) -> bool:
+	if camera.size() != CAMERA_BYTES:
+		return false
+	for offset in range(0, CAMERA_BYTES, 4):
+		if not is_equal_approx(camera.decode_float(offset), payload.decode_float(offset + 4)):
+			return false
+	return true
+
+func present(packet: PackedByteArray, native_texture_keys := false) -> bool:
 	var offset := 4 + CAMERA_BYTES
 	if _viewport == null or packet.size() < offset:
 		clear()
@@ -84,15 +144,21 @@ func present(packet: PackedByteArray) -> bool:
 		return false
 
 	var draws := []
+	var texture_bytes := 8 if native_texture_keys else 4
+	var header_bytes := DRAW_HEADER_BYTES - 4 + texture_bytes
 	for index in range(count):
-		if offset + DRAW_HEADER_BYTES > packet.size():
+		if offset + header_bytes > packet.size():
 			clear()
 			return false
 		var texture := packet.decode_u32(offset)
-		var blend := packet.decode_u32(offset + 4)
-		var instances := packet.decode_u32(offset + 8)
-		var uv := Vector2(packet.decode_float(offset + 12), packet.decode_float(offset + 16))
-		offset += DRAW_HEADER_BYTES
+		if native_texture_keys:
+			var key := "%08x%08x" % [packet.decode_u32(offset + 4), texture]
+			texture = _texture_offsets.get(key, -1)
+		offset += texture_bytes
+		var blend := packet.decode_u32(offset)
+		var instances := packet.decode_u32(offset + 4)
+		var uv := Vector2(packet.decode_float(offset + 8), packet.decode_float(offset + 12))
+		offset += 16
 		var end := offset + instances * FLOATS_PER_INSTANCE * 4
 		if (not _textures.has(texture) or blend >= _shaders.size() or instances == 0
 				or instances > MAX_INSTANCES or not uv.is_finite() or end > packet.size()):

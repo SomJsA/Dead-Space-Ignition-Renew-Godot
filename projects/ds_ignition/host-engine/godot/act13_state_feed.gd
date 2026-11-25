@@ -57,6 +57,11 @@ func component_draws(after: int) -> PackedByteArray:
 		return _native.component_draws(after)
 	return PackedByteArray()
 
+func particle_draws(after: int) -> PackedByteArray:
+	if _native != null and _native.has_method("particle_draws"):
+		return _native.particle_draws(after)
+	return PackedByteArray()
+
 static func decode(packet: PackedByteArray) -> Dictionary:
 	var has_camera := packet.size() == CAMERA_PACKET_SIZE and packet.decode_u32(0) == 3
 	var has_board := has_camera or (packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2)

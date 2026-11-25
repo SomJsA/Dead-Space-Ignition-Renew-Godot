@@ -5,6 +5,7 @@ const RayLayer = preload("res://act13_world_rays.gd")
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const MirrorLayer = preload("res://act13_mirrors.gd")
 const BeamFlares = preload("res://act13_beam_flares.gd")
+const Particles = preload("res://act13_particles.gd")
 const ReceiverLayer = preload("res://act13_receivers.gd")
 const HudTools = preload("res://act13_hud_tools.gd")
 const LiveBloom = preload("res://act13_live_bloom.gd")
@@ -63,6 +64,7 @@ var _component_layout := ""
 var _component_draw := ""
 var _mirrors: MirrorLayer
 var _beam_flares: BeamFlares
+var _particles: Particles
 var _receivers: ReceiverLayer
 var _hud_tools: HudTools
 var _cabinet: Cabinet
@@ -340,6 +342,13 @@ func _load_captured_geometry() -> void:
 			_beam_flares = layer
 		else:
 			printerr("Invalid Act 13 beam flare capture")
+	var particle_path := CAPTURE_ROOT.path_join("particles")
+	if not _camera_reference.is_empty() and FileAccess.file_exists(particle_path.path_join("particle-textures.json")):
+		var layer := Particles.new()
+		if layer.configure(particle_path, viewport, _capture.pack_sha256):
+			_particles = layer
+		else:
+			printerr("Invalid Act 13 particle assets")
 
 func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 	var path := CAPTURE_ROOT + "bloom-manifest.json"
@@ -434,6 +443,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var components_changed := _update_live_components(event)
 	var changed := _mirrors != null and _mirrors.update(event)
+	var particles_changed := _particles != null and _particles.update_live(_feed, event)
 	var flare_snapshot := _feed.beam_flares() if visible_frame and _beam_flares != null else PackedFloat32Array()
 	var flares_changed := _beam_flares != null and _beam_flares.update(flare_snapshot)
 	if flares_changed and not flare_snapshot.is_empty() and not _beam_flares_live:
@@ -453,7 +463,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 		print("HLEIG_ACT13_TOOL_SCANLINES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	if hud_changed:
 		_bloom.show_hud(not _hud_tools.counts.is_empty())
-	_capture_dirty = (_capture_dirty or components_changed or changed or flares_changed
+	_capture_dirty = (_capture_dirty or components_changed or changed or flares_changed or particles_changed
 		or mirror_scan_changed or receivers_changed or receiver_scan_changed)
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame

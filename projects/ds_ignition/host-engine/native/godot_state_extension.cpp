@@ -6,6 +6,7 @@
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
+#include "hleig_act13_particle_packet.h"
 #endif
 
 #include <godot_cpp/classes/ref_counted.hpp>
@@ -41,6 +42,7 @@ class HleigAct13Feed final : public godot::RefCounted {
       read_mirror_phases_ = nullptr;
       read_beam_flares_ = nullptr;
       read_components_ = nullptr;
+      read_particles_ = nullptr;
     }
 #endif
   }
@@ -100,20 +102,23 @@ class HleigAct13Feed final : public godot::RefCounted {
   godot::PackedByteArray component_draws(int64_t after) {
 #if defined(__ANDROID__)
     resolve_null_hooks();
-    if (!session_ || !read_components_ || after < 0) return {};
-    const auto revision = static_cast<uint64_t>(after);
-    const uint32_t size = read_components_(revision, nullptr, 0);
-    // Fixed-size header and at most 256 rows. Graphics can publish between
-    // the size check and the read, so only return bytes the producer copied.
     constexpr uint32_t kMaxComponentBytes = 16 + 256 * 412;
-    godot::PackedByteArray packet;
-    if (size < 16 || size > kMaxComponentBytes || packet.resize(size) != godot::OK) return {};
-    const uint32_t copied = read_components_(revision, packet.ptrw(), size);
-    if (copied >= 16 && copied <= size && packet.resize(copied) == godot::OK) return packet;
+    return read_gpu_packet(read_components_, after, 16, kMaxComponentBytes);
 #else
     (void)after;
-#endif
     return {};
+#endif
+  }
+
+  godot::PackedByteArray particle_draws(int64_t after) {
+#if defined(__ANDROID__)
+    resolve_null_hooks();
+    return read_gpu_packet(read_particles_, after, sizeof(hleig::particles::PacketHeader),
+                           hleig::particles::kMaxPacketBytes);
+#else
+    (void)after;
+    return {};
+#endif
   }
 
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
@@ -154,6 +159,7 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
     ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);
     ClassDB::bind_method(D_METHOD("component_draws", "after"), &HleigAct13Feed::component_draws);
+    ClassDB::bind_method(D_METHOD("particle_draws", "after"), &HleigAct13Feed::particle_draws);
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
     ClassDB::bind_method(D_METHOD("publish_calibration_frame", "packet"),
                          &HleigAct13Feed::publish_calibration_frame);
@@ -166,6 +172,21 @@ class HleigAct13Feed final : public godot::RefCounted {
   uint64_t session_ = 0;
   uint64_t revision_ = 0;
 #if defined(__ANDROID__)
+  using DrawReader = uint32_t (*)(uint64_t, void*, uint32_t);
+
+  godot::PackedByteArray read_gpu_packet(DrawReader reader, int64_t after, uint32_t minimum,
+                                        uint32_t maximum) const {
+    if (!session_ || !reader || after < 0) return {};
+    const auto revision = static_cast<uint64_t>(after);
+    const uint32_t size = reader(revision, nullptr, 0);
+    godot::PackedByteArray packet;
+    if (size < minimum || size > maximum || packet.resize(size) != godot::OK) return {};
+    // A swap may publish between these calls. Return only data copied by the producer.
+    const uint32_t copied = reader(revision, packet.ptrw(), size);
+    if (copied >= minimum && copied <= size && packet.resize(copied) == godot::OK) return packet;
+    return {};
+  }
+
   void resolve_null_hooks() {
     if (!session_ || null_gpu_) return;
     null_gpu_ = dlopen("librexgpu-xenos-null.so", RTLD_NOW | RTLD_NOLOAD);
@@ -175,15 +196,18 @@ class HleigAct13Feed final : public godot::RefCounted {
         dlsym(null_gpu_, "hleig_act13_read_mirror_scan_phases"));
     read_beam_flares_ = reinterpret_cast<bool (*)(float*, uint32_t)>(
         dlsym(null_gpu_, "hleig_act13_read_beam_flares"));
-    read_components_ = reinterpret_cast<uint32_t (*)(uint64_t, void*, uint32_t)>(
+    read_components_ = reinterpret_cast<DrawReader>(
         dlsym(null_gpu_, "hleig_read_hardware_crack_components"));
+    read_particles_ = reinterpret_cast<DrawReader>(
+        dlsym(null_gpu_, "hleig_read_hardware_crack_particles"));
   }
 
   void* null_gpu_ = nullptr;
   uint64_t (*read_scan_phases_)() = nullptr;
   bool (*read_mirror_phases_)(float*, uint32_t) = nullptr;
   bool (*read_beam_flares_)(float*, uint32_t) = nullptr;
-  uint32_t (*read_components_)(uint64_t, void*, uint32_t) = nullptr;
+  DrawReader read_components_ = nullptr;
+  DrawReader read_particles_ = nullptr;
 #endif
 };
 

@@ -138,6 +138,13 @@ def replay_stream(frames, texture_offsets):
     return b'HPR1' + struct.pack('<I', len(records)) + b''.join(records), omitted
 
 
+def texture_key(data):
+    value = 14695981039346656037
+    for byte in data:
+        value = ((value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f'{value:016x}'
+
+
 def export(title, capture, dumps, output, allow_truncated_tail=False):
     title = title.resolve(strict=True)
     output = output.resolve()
@@ -175,8 +182,10 @@ def export(title, capture, dumps, output, allow_truncated_tail=False):
         textures.append({
             'file': name, 'fore_offset': offset, 'size': [width, height],
             'mips': len(hashes) - 1, 'guest_texture_sha256': sha256(data).hexdigest(),
-            'dds_sha256': sha256(dds).hexdigest(), 'draws': draws,
+            'guest_texture_key': texture_key(data), 'dds_sha256': sha256(dds).hexdigest(), 'draws': draws,
         })
+    if len({row['guest_texture_key'] for row in textures}) != len(textures):
+        raise ValueError('Particle texture keys are ambiguous')
     replay, omitted = replay_stream(frames, texture_offsets)
     replay_file = 'particle-replay.bin'
     manifest = {

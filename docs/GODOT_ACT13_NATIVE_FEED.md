@@ -482,3 +482,15 @@ Windows 与 Adreno 610 原厂驱动分别回放了相同的 167 帧，通过近�
 ```
 
 双端 GPU 读回、原版着色器指令复核和路径复现脚本存于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-particle-replay`。
+
+### Android 原版运行时的实时粒子
+
+Null GPU 在原版交换帧边界比较上下两段绘制的顺序、顶点、材质和常量。两段匹配后，原生桥将其中一份转换为实例数据。纹理使用原始 BC3 基准层内容的 64 位指纹，与本机原版素材导出的纹理清单匹配，因此 Android 和 Windows 的素材分配地址可以不同。无效批次和空交换帧发布清空状态。
+
+Godot 在棋盘进入、退出或更换代次时丢弃已到达的交换帧。后续批次需要与当前棋盘的相机匹配。没有新批次时，相机变化会清除旧粒子。Windows GPU 回归验证了原生成包的绘制、相机失配清空、退役与下代恢复。以同一 Windows 原版采集比较 C++ 与 Python 转换，167 帧共 44,143 个实例的位置、尺寸、颜色、相机和 UV 一致，正余弦最大差值为 0.000000060。
+
+独立 Android 调试包从原版检查点读档，播放并跳过原版系统视频，进入 Act 13。原厂 Adreno 610 上，原版运行时使用 `gpu=null`，Godot 在代次 3 的逻辑步 631 接收并提交了交换版本 365 的八个真实粒子批次。原版正常退出，复制到测试包的检查点哈希一致。测试包已卸载，平板确认熄屏。此次确认了实机实时批次到达以及宿主棋盘渲染。暂停和通关的同帧粒子证据、原版 Alpha 合成、画面逐像素对照和完整玩法的 30 FPS 仍待验收。
+
+实机包在已有原版元器件采集补丁之后应用 `patches/rexglue-android-act13-particle-feed.patch`。编译 Null GPU 时将 `projects/ds_ignition/host-engine/native` 加入头文件搜索路径，再构建 ARM64 GDExtension。将更新的 `particle-textures.json` 和 DDS 放在场景目录的 `particles` 下。旧场景包可以照常运行，Windows 当前支持原版捕获回放。
+
+编译、原生数据比较、GPU 生命周期检查和实机证据存于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-particle-feed`。

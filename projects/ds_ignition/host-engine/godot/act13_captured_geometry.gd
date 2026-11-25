@@ -298,6 +298,7 @@ static func build(glb_path: String, manifest_path: String, texture_path: String,
 		"strips_drawn": strips_drawn, "shared_meshes": shared_meshes,
 		"texture_count": textures.size(), "source_frame": int(manifest.frame),
 		"capture_sha256": manifest.get("capture_sha256", ""),
+		"pack_sha256": manifest.get("pack_sha256", ""),
 		"component_nodes": component_nodes, "component_reflection": component_lighting.get("reflection"),
 		"component_reflection_fetch": component_lighting.get("reflection_fetch", [])}
 
