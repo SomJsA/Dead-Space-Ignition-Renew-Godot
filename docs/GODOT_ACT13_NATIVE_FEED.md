@@ -558,3 +558,9 @@ Adreno 610 原厂驱动的离屏 RGBA8 色块测试覆盖单层、四层交叠�
 同版本的 Windows 定制模板已经完成链接，从相邻的测试 PCK 运行色块读回。关闭 MSAA 和启用 2× MSAA 时，OpenGL Compatibility 和 Vulkan Forward+ 共通过 16 组新旧混合对照，新旧模式的 RGB 逐字节相同。采用对应后端的色彩转换后，修正模式与参考读回的最大误差分别为 2 和 0 个色阶。用现有 `Particles.configure` 与 `Particles.present` 输入合成白色 DDS 和一个粒子，材料选中 `blend_mix_rgba`，中心 RGBA 读回为 `(64, 32, 0, 63)`。
 
 Forward Mobile 的默认场景附件只有 2 位 Alpha。单层 Alpha 0.6 的 8 位读回由 170 变为 85，关闭和启用 2× MSAA 两次相同。重叠用例也通过了新旧模式的 RGB 比较，Alpha 的量化范围仍受附件格式限制。当前项目的场景配置采用 OpenGL Compatibility。Windows 的分后端读回、测试 PCK 和客户端合成样本归档在同一目录的 `windows-alpha-validation.json` 及相关日志。
+
+Windows OpenGL Compatibility 用同一份定制模板和相同的 167 帧历史粒子采集回放两种混合模式。两次回放均验证遮挡、清空和下一代恢复。第 2752、2760、3416、4072 和 4080 帧的每个 1280×720 RGB 像素一致。相对逐笔软件混合参考，粒子覆盖区的 Alpha 平均绝对误差从 41.739–65.114 降至 0.086–0.139 个 8 位色阶，95 分位从 112–148 降至 1。这项比较覆盖透明粒子层。整屏合成仍待逐像素比较。
+
+帧回执、原始 RGBA8 读回、比较脚本和结果分别归档在 `rgba-source-over` 下的 `windows-captured-replay-legacy`、`windows-captured-replay-rgba`、`compare-paired-replay.py` 和 `windows-captured-replay-comparison.json`。
+
+平板重新接入后，用官方 Godot 引擎的现有 `prepare.apk` 重跑原厂 Adreno 610 基线。Act 13 从棋盘就绪开始的 34.22 秒内，SurfaceFlinger 平均实显 48.08 FPS，滚动一秒最低 45 FPS，p95 为 22.30 ms，p99 为 33.41 ms，原版逻辑 60.00 步/秒。37 步均获原版确认，通关后写入 2,048 字节并成功关闭内容事务。独立冷启动读回相同存档和头文件，继续至 `HardwareCrack/Hack_1_5.crack`，两次原版运行时均正常退出。测试包已卸载，原有应用列表匹配，平板已熄屏。该实显区间对应官方引擎基线。回执、SurfaceFlinger 时间戳及存档校验归档在 `rgba-source-over/stock-baseline-recheck`。
