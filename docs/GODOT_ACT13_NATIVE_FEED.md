@@ -468,3 +468,17 @@ python -B tools/export_act13_particles.py $TitleRoot "$Run/hleig-particles-v1.bi
 ```
 
 原版捕获、独立启动和导出验收在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-particle-capture`。此次 Windows 验收覆盖原版采集与 Godot 纹理读回。粒子逐帧实例、深度、混合和生命周期的 Godot 渲染仍需接入和对照。安卓设备本轮未使用。
+
+### 双端粒子回放与像素对照
+
+转换器现在输出 `particle-replay.bin`。每帧先核对原版上下两段的绘制顺序、顶点、材质和相机，再合并重复批次。第 4088 帧缺少下半段，回放清单记录了这一帧并省略它。其余 167 帧保留了原版的 1,620 个批次和 44,143 个四边形。Godot 用共享的四边形网格和可复用的 MultiMesh 实例批次读取每一帧，保留原版大小、旋转、UV、顶点色、相机和绘制顺序。
+
+用逐指令执行的原版顶点着色器核对全部四边形，投影顶点最大差值为 0.000153 像素，UV 和顶点色一致。另用同一原版纹理、取样和混合参数做软件栅格参考。Windows GPU 的五帧粒子 RGB 平均绝对误差为 0.50–0.58 个色阶，亮区交并比为 98.33%–99.10%。普通混合的 Alpha 仍有差距，Godot Compatibility 用源 Alpha 本身作为贡献，原版这里用源 Alpha 的平方。五帧的 Alpha 平均误差为 41.74–65.11 个色阶。遮挡通过独立近处不透明表面验证，原版棋盘深度和最终合成仍需同帧复验。
+
+Windows 与 Adreno 610 原厂驱动分别回放了相同的 167 帧，通过近处遮挡、清空、截断包拒绝和恢复。五个抽样帧的双端亮区交并比为 99.47%–99.72%，RGB 平均绝对误差为 0.052–0.122 个色阶。安卓使用独立调试包，验证后已卸载，原有应用保留，平板已熄屏。这轮验证范围是捕获回放，实时粒子源、关卡退场联动与完整玩法帧率需要接入后另测。
+
+```powershell
+& $Godot --path projects/ds_ignition/host-engine/godot --rendering-method gl_compatibility --script res://verify_act13_particle_replay.gd -- $AbsoluteBundle $AbsoluteReport
+```
+
+双端 GPU 读回、原版着色器指令复核和路径复现脚本存于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-particle-replay`。
