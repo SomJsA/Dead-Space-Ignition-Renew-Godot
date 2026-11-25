@@ -525,4 +525,12 @@ Godot 根据粒子包中的逻辑步取回同代次的原版棋盘状态，再�
 
 原厂 Adreno 610 复跑相同的 37 步路线，计数窗口内 2,040 个已发布的粒子批次中有 2,039 个带原版逻辑步。一个批次沿用相机配对。活动路线内没有粒子清空。SurfaceFlinger 采样 34.63 秒，平均 44.13 FPS，滚动一秒最低 41 FPS，最大间隔 33.74 ms，原版逻辑 60.00 步/秒。采样从棋盘和触控就绪后开始。
 
-通关后原版成功写入 2,048 字节并提交内容事务，随后关闭线程时在 `XamInputGetState` 的 `ThreadStop` 路径收到 SIGABRT。独立冷启动读回并核对了相同的存档及头文件，进入 `HardwareCrack/Hack_1_5.crack`，冷启动这次正常退出。通关后的退出仍待修正。批次、实显、回读、测试包和 Windows 校准记录位于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-particle-source`。
+通关后原版成功写入 2,048 字节并提交内容事务，随后关闭线程时在 `XamInputGetState` 的 `ThreadStop` 路径收到 SIGABRT。独立冷启动读回并核对了相同的存档及头文件，进入 `HardwareCrack/Hack_1_5.crack`，冷启动这次正常退出。批次、实显、回读、测试包和 Windows 校准记录位于 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-particle-source`。
+
+### Android 运行时的跨库线程退出
+
+崩溃栈中的 `librexxam.so` 地址定位到 `XamInputGetState` 的 `GuestToHostThunk`，当时原版线程已收到停止请求。旧版 `librexxam.so`、`librexkernel.so` 和 `librexbase.so` 各自持有隐藏的 `rex::ThreadStop` 类型信息。Adreno 610 平板上的两个动态库最小复现中，同型捕获失败并转入通配捕获。给该类型使用默认的 RTTI 可见性后，同型捕获返回了抛出时的退出码。
+
+Android Clang SDK 构建应用 `patches/rexglue-android-thread-stop-rtti.patch`，用同一版头文件重建 Base、Kernel 和 XAM 后一起打包。修复包的三库均动态导出同名的 `ThreadStop` 类型信息。相比上一版测试 APK，只有这三个运行库条目的校验值改变。
+
+修复包在 Adreno 610 原厂驱动上再次完成 37 步路线、最终帧、2,048 字节存档写入和内容事务提交。原版线程正常返回 `status=0`。独立冷启动读回同一存档并进入 `HardwareCrack/Hack_1_5.crack`，随后同样正常返回。通关、冷启动及归档副本的存档和头文件 SHA-256 一致。棋盘就绪后的 34.40 秒中，SurfaceFlinger 实显平均 44.50 FPS，滚动一秒最低 42 FPS，原版逻辑每秒 60.00 步，活动路线中无粒子清空。最小复现、SDK 构建输入、修复 APK 和真机证据位于 `E:/CodexBuilds/HLEIG-Godot-20261124/threadstop-android`。临时包已卸载，平板已熄屏。

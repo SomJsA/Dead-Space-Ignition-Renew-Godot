@@ -1,0 +1,16 @@
+diff --git a/include/rex/platform/thread.h b/include/rex/platform/thread.h
+--- a/include/rex/platform/thread.h
++++ b/include/rex/platform/thread.h
+@@ -353,6 +353,12 @@
+ namespace rex {
+ 
+ /** Unwinds a thread that runs recompiled code to its entry when it stops or exits. */
++#if REX_PLATFORM_ANDROID && defined(__clang__)
++// XAM and the guest thunks can throw across shared-library boundaries to the
++// kernel thread's catch handler. Android's unique RTTI must be visible there.
++struct [[clang::type_visibility("default")]] ThreadStop {
++#else
+ struct ThreadStop {
++#endif
+   i32 exit_code = 0;
+ };
