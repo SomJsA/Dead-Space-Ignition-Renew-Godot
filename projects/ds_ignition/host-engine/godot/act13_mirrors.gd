@@ -214,8 +214,8 @@ func pick_cell(pixel: Vector2, camera: Projection) -> Vector2i:
 	var origin := _pivot - Vector3(_reference.x * _pitch.x, _reference.y * _pitch.y, 0.0)
 	return Pointer.pick(pixel, camera, origin, _pitch)
 
-func update_scan_phases(feed: Feed) -> bool:
-	return _optics != null and not poses.is_empty() and _optics.apply_scan_phases(poses, feed.mirror_scan_phases())
+func update_scan_phases(phases: PackedFloat32Array) -> bool:
+	return _optics != null and not poses.is_empty() and _optics.apply_scan_phases(poses, phases)
 
 func update(event: Dictionary) -> bool:
 	var next_poses := {}

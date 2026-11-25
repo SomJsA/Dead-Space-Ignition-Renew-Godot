@@ -25,7 +25,11 @@ uniform vec3 ring_tint;
 #else
 uniform sampler2D source_texture : repeat_enable, filter_linear_mipmap;
 #ifdef SCAN
+#ifdef INSTANCE_SCAN
 uniform float scan_phases[80];
+#else
+uniform float original_scan_phase;
+#endif
 varying float scan_phase;
 #endif
 #endif
@@ -38,7 +42,11 @@ void vertex() {
 	world_position = world.xyz;
 	source_normal = NORMAL;
 #elif defined(SCAN)
+#ifdef INSTANCE_SCAN
 	scan_phase = scan_phases[INSTANCE_ID];
+#else
+	scan_phase = original_scan_phase;
+#endif
 #endif
 }
 
@@ -107,7 +115,7 @@ func configure(path: String, base_hash: String, camera: Projection, viewport: Su
 			var shader := Shader.new()
 			var flags := "#define CARRIER\n" if row.role == "carrier" else ""
 			if row.role == "scan":
-				flags += "#define SCAN\n"
+				flags += "#define SCAN\n#define INSTANCE_SCAN\n"
 			if row.role == "ring":
 				flags += "#define RING\n"
 			if mode == "opaque":
@@ -120,12 +128,7 @@ func configure(path: String, base_hash: String, camera: Projection, viewport: Su
 		material.render_priority = prepared.size()
 		material.set_shader_parameter("original_clip", camera)
 		if row.role == "carrier":
-			var lighting: Dictionary = row.lighting
-			for field in ["base_color", "ambient"]:
-				material.set_shader_parameter(field, Geometry.vector3(lighting[field]))
-			for field in ["directional", "directional_colors", "point_positions", "point_scales", "point_colors"]:
-				material.set_shader_parameter(field, Geometry.vectors3(lighting[field]))
-			material.set_shader_parameter("opacity", lighting.opacity)
+			bind_carrier_material(material, row.lighting)
 		elif row.role == "ring":
 			material.set_shader_parameter("ring_tint", Geometry.vector3(row.tint))
 		else:
@@ -155,6 +158,13 @@ func configure(path: String, base_hash: String, camera: Projection, viewport: Su
 		_batches.append(batch)
 	print("HLEIG_ACT13_MIRROR_OPTICS_READY draws=%d" % _batches.size())
 	return true
+
+static func bind_carrier_material(material: ShaderMaterial, lighting: Dictionary) -> void:
+	for field in ["base_color", "ambient"]:
+		material.set_shader_parameter(field, Geometry.vector3(lighting[field]))
+	for field in ["directional", "directional_colors", "point_positions", "point_scales", "point_colors"]:
+		material.set_shader_parameter(field, Geometry.vectors3(lighting[field]))
+	material.set_shader_parameter("opacity", lighting.opacity)
 
 func place(index: int, offset: Vector3) -> void:
 	var transform := Transform3D(Basis.IDENTITY, offset)

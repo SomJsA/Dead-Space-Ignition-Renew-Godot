@@ -437,11 +437,13 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	if flares_changed and not flare_snapshot.is_empty() and not _beam_flares_live:
 		_beam_flares_live = true
 		print("HLEIG_ACT13_BEAM_FLARES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
-	var mirror_scan_changed := visible_frame and _mirrors != null and _mirrors.update_scan_phases(_feed)
+	var scan_phases := _feed.mirror_scan_phases() if visible_frame else PackedFloat32Array()
+	var mirror_scan_changed := _mirrors != null and _mirrors.update_scan_phases(scan_phases)
 	if mirror_scan_changed and not _mirror_scan_animated:
 		_mirror_scan_animated = true
 		print("HLEIG_ACT13_MIRROR_SCAN_LIVE generation=%d update=%d" % [event.generation, event.epoch])
 	var receivers_changed := _receivers != null and _receivers.update(event)
+	var receiver_scan_changed := _receivers != null and _receivers.update_scan_phases(scan_phases)
 	var hud_changed := _hud_tools != null and _hud_tools.update(event)
 	var scan_changed := visible_frame and _cabinet != null and _cabinet.set_scan_phases(_feed.cabinet_scan_phases())
 	if scan_changed and not _cabinet_animated:
@@ -450,7 +452,7 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	if hud_changed:
 		_bloom.show_hud(not _hud_tools.counts.is_empty())
 	_capture_dirty = (_capture_dirty or components_changed or changed or flares_changed
-		or mirror_scan_changed or receivers_changed)
+		or mirror_scan_changed or receivers_changed or receiver_scan_changed)
 	if _capture_layer.visible != visible_frame:
 		_capture_layer.visible = visible_frame
 		$Pad.position.y = CAPTURE_PAD_Y if visible_frame else _pad_home_y

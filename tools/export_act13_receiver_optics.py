@@ -23,19 +23,22 @@ MIPS = ((0, 0, 0, 64), (0, 0, 0, 32), (8192, 0, 0, 32),
         (16384, 4, 0, 32), (16384, 2, 0, 32), (16384, 1, 0, 32))
 
 
-def original_dds(pack, metadata, pack_base, fetch):
+def original_dds(pack, metadata, pack_base, fetch, fmt=18):
     first, base_word, size, sampler, level_range, mip_word = fetch
-    require(first == 0x82000002 and base_word & 0xfff == 0x52 and size == 0x000fe0ff
+    require(fmt in (18, 20) and first == 0x82000002 and base_word & 0xfff == fmt | 0x40 and size == 0x000fe0ff
             and sampler == 0x00a80d10 and level_range == 0x203 and mip_word & 0xfff == 0xa00,
             'Receiver texture no longer matches the verified tiled, repeat, trilinear sampler')
     base = (base_word & 0xfffff000) - pack_base
     mips = (mip_word & 0xfffff000) - pack_base
     record = locate_texture(metadata, base, fetch)
-    require(record is not None and mips == base + 16384 and 0 <= base < mips + 24576 <= len(pack),
+    scale = 2 if fmt == 20 else 1
+    require(record is not None and mips == base + 16384 * scale and 0 <= base < mips + 24576 * scale <= len(pack),
             'Receiver mip chain cannot be located in the original FORE pack')
-    require(struct.pack('>I', mips + 24576) in metadata,
+    end = mips + 24576 * scale
+    require(struct.pack('>I', end) in metadata,
             'Receiver mip allocation does not end at the next FORE allocation')
-    texture, levels = tiled_bc_dds(pack, base, mips, mips + 24576, 256, 128, 18, MIPS)
+    offsets = [(byte * scale, x, y, pitch) for byte, x, y, pitch in MIPS]
+    texture, levels = tiled_bc_dds(pack, base, mips, end, 256, 128, fmt, offsets)
     return texture, base, mips, levels
 
 

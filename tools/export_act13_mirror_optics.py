@@ -65,7 +65,7 @@ def authored_texture(source, metadata, offset, fetch):
     return tiled_bc_dds(source, offset, mip_base, end, width, height, fmt, chain)
 
 
-def decode_pose(capture, frame, pack):
+def decode_pose(capture, frame, pack, parts=PARTS):
     ledger = list(read_draws(capture, frame))
     base, _, _ = locate_pack(pack, (row[-1] for row in ledger))
     result = {}
@@ -74,7 +74,7 @@ def decode_pose(capture, frame, pack):
             continue
         stride, vertex_count, role = LAYOUT[draw.shaders]
         streams = split_geometry(draw.payload, stride)
-        if streams is None or PARTS.get(streams[0] - base) != draw.shaders:
+        if streams is None or parts.get(streams[0] - base) != draw.shaders:
             continue
         address, vertices, elements = streams
         offset = address - base
@@ -94,7 +94,7 @@ def decode_pose(capture, frame, pack):
     return base, result
 
 
-def mesh_record(draw, base, textures, pack, metadata):
+def mesh_record(draw, base, textures, pack, metadata, prefix='mirror-optic'):
     vr, pr = draw['vregs'], draw['preg']
     role, stride = draw['role'], draw['stride']
     require(draw['blend'] in BLEND_MODES and draw['depth'] == (0x708767 if role == 'ring' else 0x708763)
@@ -102,7 +102,7 @@ def mesh_record(draw, base, textures, pack, metadata):
             f"Unsupported state for mirror optical pass {draw['offset']:#x}: {draw['blend']:#x}")
     xyz, indices = decode_asset_mesh(draw['vertices'], draw['elements'], stride)
     world = (np.column_stack((xyz, np.ones(len(xyz), dtype='<f4'))) @ vr[4:8])[:, :3]
-    name = f"mirror_optic_{draw['offset']:08x}"
+    name = f"{prefix.replace('-', '_')}_{draw['offset']:08x}"
     mesh = {'mesh': name, 'bounds_xyz': [world.min(0).tolist(), world.max(0).tolist()]}
     record = {'mesh': name, 'role': role, 'blend': BLEND_MODES[draw['blend']], 'original_blend': draw['blend']}
     uv = None
@@ -126,7 +126,7 @@ def mesh_record(draw, base, textures, pack, metadata):
         offset = (fetch[1] & ~0xfff) - base
         if offset not in textures:
             data, hashes = authored_texture(pack, metadata, offset, fetch)
-            file = f'mirror-optic-{offset:08x}.dds'
+            file = f'{prefix}-{offset:08x}.dds'
             textures[offset] = data, {'file': file, 'sha256': digest(data), 'mips': len(hashes) - 1}
         record['texture'] = textures[offset][1]['file']
         record['opacity'] = float(pr[176][0])

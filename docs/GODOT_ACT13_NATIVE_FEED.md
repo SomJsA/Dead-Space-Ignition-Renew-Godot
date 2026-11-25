@@ -420,3 +420,16 @@ python -B tools/export_act13_board_surface.py $TitleRoot $PairedNativeDraws $Wid
 ```
 
 第二条命令适用于需要小格表面与其本地反射的数据包。已有场景包继续读取原有材质字段。Windows 的重放脚本、像素回执和截图保存在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-pixels`。光束和粒子、其他元器件材质、Windows 原版实时宿主与整屏逐像素验收仍待推进。
+
+### Windows 接收器扫描与符号
+
+第 545 和 574 帧的原版双条带记录各有八笔接收器附加绘制。两个接收器各有一笔带原版光照的底层、一笔加法扫描和两笔图集符号。转换按原版着色器与 FORE 网格辨认绘制，逐笔保留投影、UV、透明度和完整原始 mip。两帧四张纹理的哈希一致，扫描相位随帧变化。编号 552、677、704、788 的原版绘制流水另外验证了底层的 Alpha 混合、扫描的加法混合及每帧的原始相位。符号的普通 Alpha 混合在 Windows 同帧对照中，比加法混合有更低的平均像素误差。
+
+在第 545 帧，使用相同底板、元器件布局和中央接收器网格。绿色接收器 3,835 个变化像素的 RGB 通道平均绝对误差由 41.85 降到 14.51，红色接收器 4,359 个变化像素由 54.53 降到 14.13，单位为 0–255。依次输入四帧原始扫描相位会改变对应接收器的扫描区域。退场后，与旧版本隐藏接收器的回放像素一致。Windows 客户端入口使用默认 4× MSAA 验证了接收器、棋盘与 HUD 合成。定量对照使用 2× MSAA 和留存的原版 GPU 附件。
+
+```powershell
+python -B tools/export_act13_receiver_projectors.py $TitleRoot $PairedNativeDraws $WideParityJson `
+  $SceneCapture $NativeOpticsEvidence
+```
+
+导出命令读取场景根目录的 `geometry-manifest.json`，并将 `receiver-projectors.json`、`receiver-projectors.glb` 和四张本地 DDS 写入 `$SceneCapture/receivers`，与 `receiver-optics.json` 一起加载。回放、截图及报告在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-receiver-projectors`。实时读取原版接收器相位和符号变换、整屏光束与粒子仍待验收。

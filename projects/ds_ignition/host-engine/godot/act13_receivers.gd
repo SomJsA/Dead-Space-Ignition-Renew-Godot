@@ -2,6 +2,8 @@ extends RefCounted
 
 const CapturedGeometry = preload("res://act13_captured_geometry.gd")
 const StateFeed = preload("res://act13_state_feed.gd")
+const OpticalMaterial = preload("res://act13_mirror_optics.gd")
+const RECEIVER_TILES := [Vector2i(33, 4), Vector2i(71, 5)]
 const OPTIC_SHADER := """
 shader_type spatial;
 render_mode unshaded, cull_disabled, fog_disabled;
@@ -29,6 +31,7 @@ void fragment() {
 """
 
 var _optics: Array[Dictionary] = []
+var _projectors: Array[Dictionary] = []
 
 func configure(path: String, board: Dictionary) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("receiver-optics.json")))
@@ -41,13 +44,12 @@ func configure(path: String, board: Dictionary) -> bool:
 	var meshes := CapturedGeometry.import_meshes(model_path)
 	var shader := Shader.new()
 	shader.code = OPTIC_SHADER
-	var known_tiles := [Vector2i(33, 4), Vector2i(71, 5)]
-	for band in known_tiles.size():
+	for band in RECEIVER_TILES.size():
 		var record = manifest.receivers[band]
 		if not record is Dictionary or not record.has_all(["mesh", "texture", "texture_sha256",
 			"clip_columns", "active_v_shift", "band", "cell", "type"]) \
 				or not record.texture is String or record.texture.get_file() != record.texture \
-				or int(record.band) != band or Vector2i(int(record.cell), int(record.type)) != known_tiles[band]:
+				or int(record.band) != band or Vector2i(int(record.cell), int(record.type)) != RECEIVER_TILES[band]:
 			return false
 		if not record.clip_columns is Array or record.clip_columns.size() != 4:
 			return false
@@ -81,6 +83,97 @@ func configure(path: String, board: Dictionary) -> bool:
 		board.viewport.add_child(instance)
 		optic["instance"] = instance
 		optic["active"] = false
+	if FileAccess.file_exists(path.path_join("receiver-projectors.json")) and not _attach_projectors(path, board):
+		printerr("Invalid Act 13 receiver projector calibration")
+	return true
+
+func _attach_projectors(path: String, board: Dictionary) -> bool:
+	var source = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("receiver-projectors.json")))
+	var model := path.path_join("receiver-projectors.glb")
+	if not source is Dictionary or source.get("schema") != 2 \
+			or source.get("board_capture_sha256") != board.capture_sha256 \
+			or FileAccess.get_sha256(model) != source.get("model_sha256") \
+			or not source.get("draws") is Array or source.draws.size() != 8 \
+			or not source.get("textures") is Array or source.textures.size() != 4:
+		return false
+	var meshes := CapturedGeometry.import_meshes(model)
+	var textures := {}
+	for row: Dictionary in source.textures:
+		var file: String = row.file
+		var dds := path.path_join(file)
+		if file.get_file() != file or FileAccess.get_sha256(dds) != row.sha256:
+			return false
+		var texture := CapturedGeometry.import_base_texture(dds, int(row.mips))
+		if texture == null:
+			return false
+		textures[file] = texture
+	var shaders := {}
+	for role: String in ["carrier", "scan", "glyph"]:
+		var shader := Shader.new()
+		var blend := "add" if role == "scan" else "mix"
+		var flags: String = {"carrier": "#define CARRIER", "scan": "#define SCAN", "glyph": ""}[role]
+		shader.code = OpticalMaterial.SHADER % [", depth_draw_never, blend_" + blend, flags]
+		shaders[role] = shader
+	var prepared: Array[Dictionary] = []
+	var selected_meshes := {}
+	var count_by_role := [{}, {}]
+	for row: Dictionary in source.draws:
+		if not row.has_all(["cell", "mesh", "role", "clip"]):
+			return false
+		var index := 0 if int(row.cell) == RECEIVER_TILES[0].x else 1
+		var role: String = row.role
+		var mesh: Mesh = meshes.get(row.mesh)
+		if int(row.cell) != RECEIVER_TILES[index].x or not shaders.has(role) \
+				or mesh == null or selected_meshes.has(row.mesh) or not _valid_clip(row.clip):
+			return false
+		selected_meshes[row.mesh] = true
+		count_by_role[index][role] = count_by_role[index].get(role, 0) + 1
+		var material := ShaderMaterial.new()
+		material.shader = shaders[role]
+		var clip: Array = row.clip
+		material.set_shader_parameter("original_clip", Projection(CapturedGeometry.vector4(clip[0]),
+			CapturedGeometry.vector4(clip[1]), CapturedGeometry.vector4(clip[2]), CapturedGeometry.vector4(clip[3])))
+		var phase := 0.0
+		if role == "carrier":
+			material.render_priority = -4
+			OpticalMaterial.bind_carrier_material(material, row.lighting)
+		else:
+			if not textures.has(row.get("texture")) or not is_finite(float(row.get("opacity", NAN))):
+				return false
+			material.render_priority = -3 if role == "scan" else -2
+			material.set_shader_parameter("source_texture", textures[row.texture])
+			material.set_shader_parameter("opacity", row.opacity)
+			if role == "scan":
+				if not is_finite(float(row.get("phase", NAN))):
+					return false
+				phase = fposmod(row.phase, 1.0)
+				material.set_shader_parameter("original_scan_phase", phase)
+		prepared.append({"target": index, "mesh": mesh, "material": material,
+			"scan": role == "scan", "phase": phase})
+	for roles: Dictionary in count_by_role:
+		if roles != {"carrier": 1, "scan": 1, "glyph": 2}:
+			return false
+	for row in prepared:
+		var node := MeshInstance3D.new()
+		node.mesh = row.mesh
+		node.material_override = row.material
+		node.extra_cull_margin = 10000.0
+		node.hide()
+		board.viewport.add_child(node)
+		row["instance"] = node
+	_projectors = prepared
+	print("HLEIG_ACT13_RECEIVER_PROJECTORS_READY draws=%d" % prepared.size())
+	return true
+
+static func _valid_clip(value: Variant) -> bool:
+	if not value is Array or value.size() != 4:
+		return false
+	for column in value:
+		if not column is Array or column.size() != 4:
+			return false
+		for coord in column:
+			if not (coord is int or coord is float) or not is_finite(coord):
+				return false
 	return true
 
 func update(event: Dictionary) -> bool:
@@ -101,6 +194,25 @@ func update(event: Dictionary) -> bool:
 			optic.active = active
 			optic.material.set_shader_parameter("original_v_shift", optic.record.active_v_shift if active else 0.0)
 			changed = true
+	for row in _projectors:
+		var visible: bool = _optics[row.target].instance.visible
+		if row.instance.visible != visible:
+			row.instance.visible = visible
+			changed = true
+	return changed
+
+func update_scan_phases(phases: PackedFloat32Array) -> bool:
+	if phases.size() != StateFeed.BOARD_COLUMNS * StateFeed.BOARD_ROWS:
+		return false
+	var changed := false
+	for row in _projectors:
+		var cell: int = _optics[row.target].record.cell
+		if row.scan and row.instance.visible and is_finite(phases[cell]):
+			var phase := fposmod(phases[cell], 1.0)
+			if not is_equal_approx(phase, row.phase):
+				row.material.set_shader_parameter("original_scan_phase", phase)
+				row.phase = phase
+				changed = true
 	return changed
 
 func visible_states() -> Array:
