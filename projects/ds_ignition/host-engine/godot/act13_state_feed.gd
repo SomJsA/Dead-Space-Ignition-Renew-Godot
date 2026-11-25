@@ -68,6 +68,11 @@ func match_camera(generation: int, first_update: int, last_update: int,
 		return decode(_native.match_camera(generation, first_update, last_update, camera))
 	return {}
 
+func read_update(generation: int, update: int) -> Dictionary:
+	if _native != null and _native.has_method("read_update"):
+		return decode(_native.read_update(generation, update))
+	return {}
+
 static func decode(packet: PackedByteArray) -> Dictionary:
 	var has_camera := packet.size() == CAMERA_PACKET_SIZE and packet.decode_u32(0) == 3
 	var has_board := has_camera or (packet.size() == BOARD_PACKET_SIZE and packet.decode_u32(0) == 2)

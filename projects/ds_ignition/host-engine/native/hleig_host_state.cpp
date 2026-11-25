@@ -119,6 +119,29 @@ bool CameraMatches(const HleigAct13Camera& state, const HleigAct13Camera& draw) 
                     std::begin(draw.projection), equal);
 }
 
+int FindRetainedScene(uint64_t session, uint32_t generation, uint32_t first_update,
+                      uint32_t last_update, const HleigAct13Camera* camera,
+                      HleigAct13SceneState* destination) {
+  if (!session || !destination || first_update > last_update) {
+    return 0;
+  }
+  std::lock_guard lock(state_mutex);
+  if (latest.state.session != session || latest.state.generation != generation ||
+      latest.state.phase != HLEIG_ACT13_FRAME) {
+    return 0;
+  }
+  for (size_t age = 0; age < camera_history_count; ++age) {
+    const size_t index = (camera_history_next + kCameraHistorySize - age - 1) % kCameraHistorySize;
+    const auto& frame = camera_history[index];
+    if (frame.state.update >= first_update && frame.state.update <= last_update &&
+        (!camera || CameraMatches(frame.camera, *camera))) {
+      *destination = frame;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int PublishFrame(const HleigAct13State& source, const HleigAct13Board& board,
                  const HleigAct13Camera* camera = nullptr) {
   if (!ValidFrame(source)) {
@@ -305,22 +328,12 @@ int hleig_act13_read_scene(uint64_t after_revision, HleigAct13SceneState* destin
 int hleig_act13_match_camera(uint64_t session, uint32_t generation,
                             uint32_t first_update, uint32_t last_update,
                             const HleigAct13Camera* camera, HleigAct13SceneState* destination) {
-  if (!session || !camera || !destination || first_update > last_update || !ValidCamera(*camera)) {
-    return 0;
-  }
-  std::lock_guard lock(state_mutex);
-  if (latest.state.session != session || latest.state.generation != generation ||
-      latest.state.phase != HLEIG_ACT13_FRAME) {
-    return 0;
-  }
-  for (size_t age = 0; age < camera_history_count; ++age) {
-    const size_t index = (camera_history_next + kCameraHistorySize - age - 1) % kCameraHistorySize;
-    const auto& frame = camera_history[index];
-    if (frame.state.update >= first_update && frame.state.update <= last_update &&
-        CameraMatches(frame.camera, *camera)) {
-      *destination = frame;
-      return 1;
-    }
-  }
-  return 0;
+  return camera && ValidCamera(*camera)
+      ? FindRetainedScene(session, generation, first_update, last_update, camera, destination)
+      : 0;
+}
+
+int hleig_act13_read_update(uint64_t session, uint32_t generation, uint32_t update,
+                           HleigAct13SceneState* destination) {
+  return FindRetainedScene(session, generation, update, update, nullptr, destination);
 }

@@ -125,6 +125,9 @@ HLEIG_HOST_API int hleig_act13_match_camera(uint64_t session, uint32_t generatio
                                            uint32_t first_update, uint32_t last_update,
                                            const HleigAct13Camera* camera,
                                            HleigAct13SceneState* destination);
+// Read a retained scene by the source update carried by the original draw.
+HLEIG_HOST_API int hleig_act13_read_update(uint64_t session, uint32_t generation, uint32_t update,
+                                          HleigAct13SceneState* destination);
 
 #ifdef __cplusplus
 }

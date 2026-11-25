@@ -1,15 +1,19 @@
 diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/null_command_processor.cpp
 --- a/src/gpu/xenos/null/null_command_processor.cpp
 +++ b/src/gpu/xenos/null/null_command_processor.cpp
-@@ -20,6 +20,7 @@
+@@ -18,8 +18,11 @@
+ #include <mutex>
+ #include <utility>
  #include <vector>
++#include <android/log.h>
++#include <sys/system_properties.h>
  #include "gpu/xenos/draw_state.h"
  #include <rex/xenos/register.h>
 +#include "hleig_act13_particle_packet.h"
-
+ 
  namespace {
  constexpr uint64_t kEmptyCabinetPhases = UINT64_C(0x7fc000007fc00000);
-@@ -162,6 +163,121 @@
+@@ -162,6 +165,163 @@
    }
    for (auto& strip : staged_components) strip.clear();
    rejected_components = false;
@@ -28,8 +32,14 @@ diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/
 +thread_local std::vector<std::byte> next_particles;
 +thread_local std::array<size_t, 2> staged_instances{};
 +thread_local bool rejected_particles = false;
++using DrawSourceResolver = bool (*)(uint32_t, uint32_t, uint32_t, uint64_t*, uint32_t*, uint32_t*);
++std::atomic<DrawSourceResolver> draw_source_resolver{nullptr};
++thread_local DrawSource staged_draw_source{};
++thread_local size_t sourced_draws = 0;
++thread_local bool mixed_sources = false;
 +std::mutex particle_mutex;
 +std::vector<std::byte> published_particles;
++DrawSource published_draw_source{};
 +uint64_t particle_revision = 0;
 +
 +uint64_t ParticleTextureKey(rex::IPhysicalMemory& memory, const rex::xenos::TextureFetch& texture) {
@@ -54,7 +64,7 @@ diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/
 +
 +void StageParticles(rex::IPhysicalMemory& memory, const rex::xenos::RegisterFile& regs,
 +                    uint64_t shader, rex::xenos::PrimitiveType primitive, uint32_t index_count,
-+                    bool indexed) {
++                    bool indexed, const rex::gpu::CommandProcessor::DrawPacketOrigin& origin) {
 +  using Register = rex::xenos::Register;
 +  const auto reg = [&regs](Register name) { return regs[std::to_underlying(name)]; };
 +  const uint32_t top = reg(Register::PA_SC_WINDOW_SCISSOR_TL);
@@ -110,6 +120,15 @@ diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/
 +  for (size_t i = 0; i < draw.registers.size(); ++i) draw.registers[i] = regs[vs + 8 * 4 + i];
 +  particle_strips[band].push_back(std::move(draw));
 +  staged_instances[band] += count;
++  const auto resolve = draw_source_resolver.load(std::memory_order_acquire);
++  DrawSource source{};
++  if (resolve && origin.buffer_address == origin.root_buffer &&
++      resolve(origin.parent_packet, origin.root_buffer, origin.root_words,
++              &source.session, &source.generation, &source.update)) {
++    mixed_sources |= sourced_draws && staged_draw_source != source;
++    staged_draw_source = source;
++    ++sourced_draws;
++  }
 +}
 +
 +void PublishParticles() {
@@ -118,53 +137,89 @@ diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/
 +    next_particles.clear();
 +    particle_materials.clear();
 +  }
++  const auto draw_count = particle_strips[0].size() + particle_strips[1].size();
++  const bool have_particles = !next_particles.empty();
++  const DrawSource source = have_particles && !mixed_sources && sourced_draws == draw_count
++                                 ? staged_draw_source : DrawSource{};
++  uint64_t published_revision = 0;
 +  {
 +    const std::lock_guard lock(particle_mutex);
-+    if (published_particles != next_particles) {
++    if (published_draw_source != source || published_particles != next_particles) {
 +      published_particles.swap(next_particles);
-+      ++particle_revision;
++      published_draw_source = source;
++      published_revision = ++particle_revision;
++    }
++  }
++  static const bool trace = [] {
++    char value[PROP_VALUE_MAX]{};
++    return __system_property_get("debug.hleig.hwc_particle_source", value) == 1 && value[0] == '1';
++  }();
++  if (trace && published_revision && have_particles) {
++    static thread_local uint32_t total_swaps = 0;
++    static thread_local uint32_t sourced_swaps = 0;
++    ++total_swaps;
++    sourced_swaps += source.update != 0;
++    if (total_swaps <= 120 || total_swaps % 60 == 0 || !source.update) {
++      __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-PARTICLE",
++                          "revision=%llu recorded=%zu total=%zu mixed=%u session=%llu generation=%u "
++                          "update=%u sourced_swaps=%u total_swaps=%u",
++                          static_cast<unsigned long long>(published_revision), sourced_draws, draw_count,
++                          unsigned(mixed_sources), static_cast<unsigned long long>(source.session),
++                          source.generation, source.update, sourced_swaps, total_swaps);
 +    }
 +  }
 +  for (auto& strip : particle_strips) strip.clear();
 +  staged_instances.fill(0);
 +  rejected_particles = false;
++  staged_draw_source = {};
++  sourced_draws = 0;
++  mixed_sources = false;
  }
-
+ 
  void PublishMirrorPhases() {
-@@ -219,6 +335,24 @@
+@@ -219,6 +379,33 @@
    }
    return size;
  }
++
++extern "C" __attribute__((visibility("default"))) void hleig_register_hardware_crack_draw_source(
++    DrawSourceResolver resolver) {
++  draw_source_resolver.store(resolver, std::memory_order_release);
++}
 +
 +extern "C" __attribute__((visibility("default"))) uint32_t hleig_read_hardware_crack_particles(
 +    uint64_t after, void* output, uint32_t capacity) {
 +  const std::lock_guard lock(particle_mutex);
 +  if (!particle_revision || after == particle_revision) return 0;
-+  const hleig::particles::PacketHeader header{
-+      hleig::particles::kPacketVersion, static_cast<uint32_t>(published_particles.size()),
-+      particle_revision};
-+  const auto size = static_cast<uint32_t>(sizeof(header) + header.payload_size);
++  const bool sourced = published_draw_source.update != 0;
++  const PacketHeader header{sourced ? kSourcedPacketVersion : kPacketVersion,
++                            static_cast<uint32_t>(published_particles.size()), particle_revision};
++  const auto header_size = sizeof(header) + (sourced ? sizeof(DrawSource) : 0);
++  const auto size = static_cast<uint32_t>(header_size + header.payload_size);
 +  if (output && capacity >= size) {
 +    auto* bytes = static_cast<std::byte*>(output);
 +    std::memcpy(bytes, &header, sizeof(header));
++    if (sourced) {
++      std::memcpy(bytes + sizeof(header), &published_draw_source, sizeof(DrawSource));
++    }
 +    if (!published_particles.empty()) {
-+      std::memcpy(bytes + sizeof(header), published_particles.data(), header.payload_size);
++      std::memcpy(bytes + header_size, published_particles.data(), header.payload_size);
 +    }
 +  }
 +  return size;
 +}
  #endif
-
+ 
  namespace rex::gpu::null {
-@@ -234,6 +368,7 @@
+@@ -234,6 +421,7 @@
  #if REX_PLATFORM_ANDROID
    PublishMirrorPhases();
    PublishComponents();
 +  PublishParticles();
  #endif
  }
-
-@@ -250,7 +385,9 @@
+ 
+@@ -250,7 +438,9 @@
    conflicting_flares = false;
    for (auto& strip : staged_components) strip.clear();
    PublishMirrorPhases();
@@ -174,14 +229,14 @@ diff --git a/src/gpu/xenos/null/null_command_processor.cpp b/src/gpu/xenos/null/
  #endif
    shaders_.clear();
  }
-@@ -273,6 +410,10 @@
+@@ -273,6 +463,10 @@
    if (index_count && vertex_shader && pixel_shader) {
      const auto vertex_hash = vertex_shader->GetUcodeDataHash();
      const auto pixel_hash = pixel_shader->GetUcodeDataHash();
 +    if (pixel_hash == 0xE4188C6722825320ull) {
 +      StageParticles(physical_memory_, *register_file_, vertex_hash, prim_type,
-+                     index_count, index_buffer != nullptr);
++                     index_count, index_buffer != nullptr, GetDrawPacketOrigin());
 +    }
-
+ 
  
      if (vertex_hash == 0x0098C512876ECECDull && pixel_hash == 0x9C0E10E9D9B88F8Bull) {

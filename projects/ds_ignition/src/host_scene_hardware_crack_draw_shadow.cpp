@@ -95,6 +95,8 @@ struct Descriptor {
   uint32_t completion_epoch;
   uint64_t recorded_ticket_instance;
   uint64_t write_sequence;
+  uint64_t session;
+  uint32_t update;
 };
 
 constexpr size_t kDescriptorCapacity = 4096;
@@ -129,21 +131,21 @@ void PublishBuffer(uint32_t parent, uint32_t target, uint32_t words) {
   }
 }
 
-bool IsCurrentBoardBuffer(const XenosGuestDrawShadowSample& draw) {
-  if (!draw.root_words || !draw.root || draw.buffer != draw.root) {
+bool ReadCurrentBoardBuffer(uint32_t parent, uint32_t root, uint32_t words,
+                            Descriptor& descriptor) {
+  if (!words || !root) {
     return false;
   }
-  Descriptor descriptor{};
   {
     std::lock_guard lock(g_mutex);
-    const auto publication = g_published.find(draw.parent_packet);
+    const auto publication = g_published.find(parent);
     if (publication == g_published.end() ||
-        publication->second.target != draw.root ||
-        publication->second.words != draw.root_words) {
+        publication->second.target != root ||
+        publication->second.words != words) {
       return false;
     }
     descriptor = publication->second;
-    const auto record = g_recorded.find(draw.root);
+    const auto record = g_recorded.find(root);
     if (record == g_recorded.end() || record->second.write_sequence != descriptor.write_sequence) {
       return false;
     }
@@ -159,7 +161,9 @@ bool IsCurrentBoardBuffer(const XenosGuestDrawShadowSample& draw) {
 }
 
 uint32_t ObserveDraw(const XenosGuestDrawShadowSample* draw) {
-  if (!IsCurrentBoardBuffer(*draw)) {
+  Descriptor descriptor;
+  if (draw->buffer != draw->root ||
+      !ReadCurrentBoardBuffer(draw->parent_packet, draw->root, draw->root_words, descriptor)) {
     return 0;
   }
   uint32_t result = rex::gpu::kXenosGuestDrawShadowAttributed;
@@ -169,27 +173,51 @@ uint32_t ObserveDraw(const XenosGuestDrawShadowSample* draw) {
   return result;
 }
 
+bool ReadDrawSource(uint32_t parent, uint32_t root, uint32_t words,
+                    uint64_t* session, uint32_t* generation, uint32_t* update) {
+  Descriptor descriptor;
+  if (!ReadCurrentBoardBuffer(parent, root, words, descriptor) ||
+      !descriptor.session || !descriptor.update) {
+    return false;
+  }
+  *session = descriptor.session;
+  *generation = descriptor.generation;
+  *update = descriptor.update;
+  return true;
+}
+
 }  // namespace
 
-void StartHardwareCrackDrawShadow(const HostHardwareCrackTicketPublisher& publisher) {
+void StartHardwareCrackDrawShadow(const HostHardwareCrackTicketPublisher& publisher, bool hosted) {
   // Called from the first anchored board recording scope, after renderer load.
   static const bool initialized = [&] {
     g_publisher = &publisher;
-    void* runtime = dlopen("librexgpu-xenos-vulkan.so", RTLD_NOW | RTLD_NOLOAD);
+    const char* module = hosted ? "librexgpu-xenos-null.so" : "librexgpu-xenos-vulkan.so";
+    void* runtime = dlopen(module, RTLD_NOW | RTLD_NOLOAD);
     if (!runtime) {
-      __android_log_print(ANDROID_LOG_WARN, "HLEIG-HWC-DRAW", "Vulkan runtime unavailable");
+      __android_log_print(ANDROID_LOG_WARN, "HLEIG-HWC-DRAW", "Observer runtime unavailable: %s", module);
       return false;
     }
     auto register_observer = reinterpret_cast<decltype(&rexgpu_guest_draw_shadow_register)>(
         dlsym(runtime, "rexgpu_guest_draw_shadow_register"));
     static constexpr rex::gpu::XenosGuestDrawShadowObserver observer{PublishBuffer, ObserveDraw};
+    using RegisterSource = void (*)(decltype(&ReadDrawSource));
+    auto register_source = hosted ? reinterpret_cast<RegisterSource>(
+        dlsym(runtime, "hleig_register_hardware_crack_draw_source")) : nullptr;
+    if (hosted && !register_source) {
+      dlclose(runtime);
+      return false;
+    }
     if (!register_observer || !register_observer(
             &observer, rex::gpu::kXenosGuestDrawShadowAbiVersion, sizeof(observer))) {
       dlclose(runtime);
       __android_log_print(ANDROID_LOG_WARN, "HLEIG-HWC-DRAW", "Vulkan observer ABI unavailable");
       return false;
     }
-    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-DRAW", "Vulkan shadow observer registered");
+    if (register_source) {
+      register_source(ReadDrawSource);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-DRAW", "Shadow observer registered: %s", module);
     g_registered.store(true, std::memory_order_release);
     return true;
   }();
@@ -197,7 +225,8 @@ void StartHardwareCrackDrawShadow(const HostHardwareCrackTicketPublisher& publis
 }
 
 void RecordHardwareCrackDrawShadowBuffer(
-    uint32_t target, uint32_t words, const HostHardwareCrackFrameTicket* ticket) {
+    uint32_t target, uint32_t words, const HostHardwareCrackFrameTicket* ticket,
+    uint64_t session, uint32_t update) {
   if (!g_registered.load(std::memory_order_acquire)) {
     return;
   }
@@ -209,7 +238,8 @@ void RecordHardwareCrackDrawShadowBuffer(
   }
   StoreDescriptor(g_recorded, target,
                   {target, words, ticket->lease_generation, ticket->owner, ticket->scene_epoch,
-                   ticket->completion_epoch, ticket->lease_instance, ++g_write_sequence});
+                   ticket->completion_epoch, ticket->lease_instance, ++g_write_sequence,
+                   session, update});
 }
 
 void ResetHardwareCrackDrawShadow() {

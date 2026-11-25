@@ -15,6 +15,7 @@ namespace hleig::particles {
 // The native publisher and GDExtension transport this packet in-process.
 static_assert(std::endian::native == std::endian::little);
 constexpr uint32_t kPacketVersion = 1;
+constexpr uint32_t kSourcedPacketVersion = 2;
 constexpr size_t kMaxDraws = 64;
 constexpr size_t kMaxInstances = 4096;
 constexpr size_t kInstanceFloats = 20;
@@ -25,6 +26,14 @@ struct PacketHeader {
   uint64_t revision;
 };
 
+struct DrawSource {
+  uint64_t session;
+  uint32_t generation;
+  uint32_t update;
+
+  bool operator==(const DrawSource&) const = default;
+};
+
 struct BatchHeader {
   uint64_t texture_key;
   uint32_t blend;
@@ -33,8 +42,8 @@ struct BatchHeader {
   float v_offset;
 };
 
-static_assert(sizeof(PacketHeader) == 16 && sizeof(BatchHeader) == 24);
-constexpr size_t kMaxPacketBytes = sizeof(PacketHeader) + 4 + 128 +
+static_assert(sizeof(PacketHeader) == 16 && sizeof(DrawSource) == 16 && sizeof(BatchHeader) == 24);
+constexpr size_t kMaxPacketBytes = sizeof(PacketHeader) + sizeof(DrawSource) + 4 + 128 +
     kMaxDraws * sizeof(BatchHeader) + kMaxInstances * (kInstanceFloats * sizeof(float));
 
 struct Draw {

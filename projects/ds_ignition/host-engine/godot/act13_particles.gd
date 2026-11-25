@@ -3,6 +3,7 @@ extends RefCounted
 const Geometry = preload("res://act13_captured_geometry.gd")
 const StateFeed = preload("res://act13_state_feed.gd")
 const LIVE_HEADER_BYTES := 16
+const SOURCED_HEADER_BYTES := 32
 const CAMERA_BYTES := 128
 const DRAW_HEADER_BYTES := 20
 const FLOATS_PER_INSTANCE := 20
@@ -45,9 +46,11 @@ var _batches: Array[MultiMeshInstance3D] = []
 var _live_revision := 0
 var _live_identity := []
 var _live_visible := false
+var _live_sourced := false
 var _live_camera := PackedByteArray()
 var _presented_epoch := 0
 var _max_pairing_lag := 0
+var _reported_source := false
 var render_frame := {}
 
 func configure(bundle: String, target: SubViewport, original_pack_sha256: String) -> bool:
@@ -95,37 +98,64 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 	var transition := identity != _live_identity
 	_live_identity = identity
 	var packet := feed.particle_draws(_live_revision)
+	var completed: bool = event.get("reason", 0) == StateFeed.COMPLETION_REASON
+	var header_size := LIVE_HEADER_BYTES
+	var source_update := 0
+	var source_in_scene := false
 	if not packet.is_empty():
-		if packet.size() < LIVE_HEADER_BYTES or packet.decode_u32(0) != 1:
-			return _fallback_live(event.epoch)
+		if packet.size() < LIVE_HEADER_BYTES:
+			return _fallback_live(event)
+		var version := packet.decode_u32(0)
+		if version == 2 and packet.size() >= SOURCED_HEADER_BYTES:
+			header_size = SOURCED_HEADER_BYTES
+			source_update = packet.decode_u32(28)
+			source_in_scene = packet.decode_u64(16) == event.session and packet.decode_u32(24) == event.generation
+			if visible and not transition and not completed and source_in_scene and source_update > event.epoch:
+				return _hold_live(event, false, true)
+		elif version != 1:
+			return _fallback_live(event)
 		_live_revision = packet.decode_u64(8)
 	if transition or not visible:
 		# Drain the latest GPU snapshot at each board boundary. A resumed board
 		# only accepts later swaps from the original graphics worker.
 		_max_pairing_lag = 0
-		return _fallback_live(event.epoch)
+		_reported_source = false
+		return _fallback_live(event)
 	var camera: PackedByteArray = event.get("camera", PackedByteArray())
-	var completed: bool = event.get("reason", 0) == StateFeed.COMPLETION_REASON
 	if packet.is_empty():
-		if _live_visible and _camera_matches(camera, _live_camera):
+		if _live_visible and not _live_sourced and _camera_matches(camera, _live_camera):
 			render_frame = event
 			_presented_epoch = event.epoch
 			return false
-		return _hold_live(event.epoch, completed)
-	var payload := packet.slice(LIVE_HEADER_BYTES)
+		return _hold_live(event, completed)
+	var payload := packet.slice(header_size)
 	if payload.size() != packet.decode_u32(4) or payload.size() < 4 + CAMERA_BYTES:
-		return _fallback_live(event.epoch)
+		return _fallback_live(event)
 	var draw_camera := payload.slice(4, 4 + CAMERA_BYTES)
 	var selected := event
-	if not _camera_matches(camera, draw_camera):
+	var earliest := maxi(_presented_epoch, event.epoch - MAX_PRESENTATION_LAG)
+	if header_size == SOURCED_HEADER_BYTES:
+		if not source_in_scene or source_update <= 0 or source_update > event.epoch or source_update < earliest:
+			return _hold_live(event, completed, source_in_scene and source_update > 0)
+		if source_update != event.epoch:
+			if completed:
+				return _fallback_live(event)
+			selected = feed.read_update(event.generation, source_update)
+		else:
+			selected = event.duplicate()
+		if selected.is_empty():
+			return _hold_live(event, completed, true)
+		# Use the camera submitted with the original draw, which may include a
+		# render-time pose not yet reflected in the logic snapshot.
+		selected["camera"] = draw_camera
+	elif not _camera_matches(camera, draw_camera):
 		if completed or camera.is_empty():
-			return _fallback_live(event.epoch)
+			return _fallback_live(event)
 		# The draw worker can finish after the logic has published a new camera.
 		# Only reuse a matching scene the renderer has yet to pass.
-		var earliest := maxi(_presented_epoch, event.epoch - MAX_PRESENTATION_LAG)
 		selected = feed.match_camera(event.generation, earliest, event.epoch - 1, draw_camera)
 		if selected.is_empty():
-			return _hold_live(event.epoch, false)
+			return _hold_live(event, false)
 		var lag: int = event.epoch - selected.epoch
 		if lag > _max_pairing_lag:
 			_max_pairing_lag = lag
@@ -133,9 +163,14 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 				[event.generation, event.epoch, selected.epoch, _live_revision])
 	var was_visible := _live_visible
 	_live_visible = present(payload, true)
+	_live_sourced = _live_visible and source_update != 0
 	_live_camera = draw_camera if _live_visible else PackedByteArray()
-	render_frame = selected if _live_visible else {}
+	render_frame = selected if _live_visible else event
 	_presented_epoch = selected.epoch if _live_visible else event.epoch
+	if _live_sourced and not _reported_source:
+		_reported_source = true
+		print("HLEIG_ACT13_PARTICLES_SOURCE generation=%d update=%d swap_revision=%d" %
+			[selected.generation, selected.epoch, _live_revision])
 	if _live_visible and not was_visible:
 		print("HLEIG_ACT13_PARTICLES_LIVE generation=%d update=%d swap_revision=%d draws=%d" %
 			[selected.generation, selected.epoch, _live_revision, payload.decode_u32(0)])
@@ -148,20 +183,22 @@ func suspend_live() -> bool:
 	# Re-enter through the same swap drain used when the board first appears.
 	_live_identity.clear()
 	print("HLEIG_ACT13_PARTICLES_SUSPENDED swap_revision=%d" % _live_revision)
-	return _fallback_live(0)
+	return _fallback_live()
 
-func _hold_live(epoch: int, completed: bool) -> bool:
+func _hold_live(event: Dictionary, completed: bool, awaiting_source := false) -> bool:
 	# Keep the matched board and particles together while a draw is in flight.
-	if _live_visible and not completed and epoch - _presented_epoch <= MAX_PRESENTATION_LAG:
+	if ((_live_visible or awaiting_source) and not render_frame.is_empty() and not completed
+			and event.epoch - _presented_epoch <= MAX_PRESENTATION_LAG):
 		return false
-	return _fallback_live(epoch)
+	return _fallback_live(event)
 
-func _fallback_live(epoch: int) -> bool:
+func _fallback_live(event := {}) -> bool:
 	var had_particles := _live_visible
 	_live_visible = false
+	_live_sourced = false
 	_live_camera = PackedByteArray()
-	render_frame = {}
-	_presented_epoch = epoch
+	render_frame = event
+	_presented_epoch = event.get("epoch", 0)
 	if had_particles:
 		clear()
 		print("HLEIG_ACT13_PARTICLES_CLEARED swap_revision=%d" % _live_revision)

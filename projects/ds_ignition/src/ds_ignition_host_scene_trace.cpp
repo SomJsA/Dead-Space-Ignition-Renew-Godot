@@ -207,19 +207,20 @@ u32 ReadGuestWord(const HostSceneMemoryReader& reader, u32 object, u32 offset) {
              : 0;
 }
 
+constexpr u32 kHardwareCrackBoardUpdate = 0xC60;
+
 #if defined(HLEIG_GODOT_STATE_BRIDGE)
 bool ReadAct13Camera(const RuntimeReader& reader, const HostHardwareCrackSnapshot& snapshot,
                      HleigAct13Camera& camera) {
   // The verified title's graphics globals at 0x8315AD90 hold the adjacent
   // view and projection matrices at +0x120 and +0x160.
   constexpr u32 kAct13ViewMatrix = 0x8315AEB0;
-  constexpr u32 kBoardUpdate = 0xC60;
   std::array<u32, 32> words{};
   std::array<u32, 32> witness{};
-  if (ReadGuestWord(reader, snapshot.owner, kBoardUpdate) != snapshot.guest_update_epoch ||
+  if (ReadGuestWord(reader, snapshot.owner, kHardwareCrackBoardUpdate) != snapshot.guest_update_epoch ||
       !reader.Read(kAct13ViewMatrix, words.data(), sizeof(words)) ||
       !reader.Read(kAct13ViewMatrix, witness.data(), sizeof(witness)) || words != witness ||
-      ReadGuestWord(reader, snapshot.owner, kBoardUpdate) != snapshot.guest_update_epoch) {
+      ReadGuestWord(reader, snapshot.owner, kHardwareCrackBoardUpdate) != snapshot.guest_update_epoch) {
     return false;
   }
   for (size_t index = 0; index < 16; ++index) {
@@ -393,10 +394,12 @@ thread_local u32* g_board_resource_header = nullptr;
 
 struct HardwareCrackRecordingScope {
   u64 id = 0;
+  u64 session = 0;
   u32 entry = 0;
   u32 generation = 0;
   u32 scene_epoch = 0;
   u32 owner = 0;
+  u32 update = 0;
 };
 thread_local HardwareCrackRecordingScope* g_hardware_crack_recording = nullptr;
 std::atomic<u64> g_hardware_crack_recording_ids{1};
@@ -422,7 +425,8 @@ void RevokeHardwareCrackTicketLocked(HostHardwareCrackRevokeReason reason) {
 void ObserveHardwareCrackRecordedBuffer(
     u32 device, u32 target, u32 words, u32 producer, u32 caller) {
   static thread_local u32 records = 0;
-  if (!HardwareCrackPm4ProbeOn()) {
+  const bool trace = HardwareCrackPm4ProbeOn();
+  if (!trace && !Act13HostSession()) {
     return;
   }
   target &= 0x1FFFFFFF;
@@ -437,9 +441,12 @@ void ObserveHardwareCrackRecordedBuffer(
       has_ticket && recording && recording->generation == ticket.lease_generation &&
               recording->scene_epoch == ticket.scene_epoch && recording->owner == ticket.owner
           ? recording->id : 0;
-  RecordHardwareCrackDrawShadowBuffer(
-      target, words, anchored_recording && producer == 0x82113C78 ? &ticket : nullptr);
-  if (records >= 8192) {
+  const auto* record_ticket = anchored_recording && producer == 0x82113C78 ? &ticket : nullptr;
+  const bool stable_update = record_ticket && recording->session && recording->update &&
+      recording->update == ReadGuestWord(RuntimeReader(), recording->owner, kHardwareCrackBoardUpdate);
+  RecordHardwareCrackDrawShadowBuffer(target, words, record_ticket,
+      stable_update ? recording->session : 0, stable_update ? recording->update : 0);
+  if (!trace || records >= 8192) {
     return;
   }
   ++records;
@@ -454,7 +461,7 @@ void ObserveHardwareCrackRecordedBuffer(
       static_cast<unsigned long long>(anchored_recording));
 }
 
-void AnchorHardwareCrackRecording(u32 owner) {
+void AnchorHardwareCrackRecording(u32 owner, u8* base) {
   HardwareCrackRecordingScope* recording = g_hardware_crack_recording;
   HostHardwareCrackFrameTicket ticket;
   if (!recording || recording->generation ||
@@ -464,7 +471,17 @@ void AnchorHardwareCrackRecording(u32 owner) {
   recording->generation = ticket.lease_generation;
   recording->scene_epoch = ticket.scene_epoch;
   recording->owner = owner;
-  StartHardwareCrackDrawShadow(g_hardware_crack_ticket_publisher);
+  recording->session = Act13HostSession();
+  if (recording->session) {
+    const auto update = ReadGuestWord(RuntimeReader(base), owner, kHardwareCrackBoardUpdate);
+    if (update == ticket.guest_update_epoch) {
+      recording->update = update;
+    }
+  }
+  StartHardwareCrackDrawShadow(g_hardware_crack_ticket_publisher, recording->session != 0);
+  if (!HardwareCrackPm4ProbeOn()) {
+    return;
+  }
   __android_log_print(
       ANDROID_LOG_INFO, kHardwareCrackPm4LogTag,
       "kind=recording_anchor recording=%llu entry=%08X generation=%u scene_epoch=%u board_owner=%08X",
@@ -474,7 +491,7 @@ void AnchorHardwareCrackRecording(u32 owner) {
 
 void ObserveHardwareCrackRecordingScope(
     PPCContext& ctx, u8* base, u32 entry, PPCFunc* original) {
-  if (g_hardware_crack_recording || !HardwareCrackPm4ProbeOn()) {
+  if (g_hardware_crack_recording || (!HardwareCrackPm4ProbeOn() && !Act13HostSession())) {
     original(ctx, base);
     return;
   }
@@ -753,7 +770,7 @@ REX_HOOK_RAW(sub_82481288) {
 }
 
 REX_HOOK_RAW(sub_82480E38) {
-  AnchorHardwareCrackRecording(ctx.r3.u32);
+  AnchorHardwareCrackRecording(ctx.r3.u32, base);
   const HardwareCrackPm4SceneScope scope(
       0x82480E38, ctx.r3.u32, static_cast<u32>(ctx.lr));
   __imp__sub_82480E38(ctx, base);
@@ -1580,7 +1597,8 @@ REX_MIDASM_HOOK(HardwareCrackPm4Submit, (PPCContext& ctx)) {
 #if REX_PLATFORM_ANDROID
   static thread_local u32 records = 0;
   const u32 slot = ctx.r23.u32;
-  if (slot >= 4096 || !HardwareCrackPm4ProbeOn()) {
+  const bool trace = HardwareCrackPm4ProbeOn();
+  if (slot >= 4096 || (!trace && !Act13HostSession())) {
     return;
   }
   RuntimeReader reader;
@@ -1598,7 +1616,7 @@ REX_MIDASM_HOOK(HardwareCrackPm4Submit, (PPCContext& ctx)) {
   const u32 source_words = ReadGuestWord(reader, descriptor, 0) & 0xFFFFFF;
   const u32 target = ctx.r29.u32 & 0x1FFFFFFF;
   SubmitHardwareCrackDrawShadowBuffer(source, source_words, target, words);
-  if (records >= 2048) {
+  if (!trace || records >= 2048) {
     return;
   }
   ++records;

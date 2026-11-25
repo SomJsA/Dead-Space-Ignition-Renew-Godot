@@ -71,6 +71,12 @@ class HleigAct13Feed final : public godot::RefCounted {
     return pack_scene(event);
   }
 
+  godot::PackedByteArray read_update(uint32_t generation, uint32_t update) const {
+    HleigAct13SceneState event;
+    if (!hleig_act13_read_update(session_, generation, update, &event)) return {};
+    return pack_scene(event);
+  }
+
   godot::Vector2 cabinet_scan_phases() {
 #if defined(__ANDROID__)
     resolve_null_hooks();
@@ -167,6 +173,7 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("poll"), &HleigAct13Feed::poll);
     ClassDB::bind_method(D_METHOD("match_camera", "generation", "first_update", "last_update", "camera"),
                          &HleigAct13Feed::match_camera);
+    ClassDB::bind_method(D_METHOD("read_update", "generation", "update"), &HleigAct13Feed::read_update);
     ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
     ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
     ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);

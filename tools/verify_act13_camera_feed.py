@@ -29,6 +29,8 @@ def verify_library(path):
     complete.argtypes = [ctypes.c_uint64, *([ctypes.c_uint32] * 4)]
     match_camera = library.hleig_act13_match_camera
     match_camera.argtypes = [ctypes.c_uint64, *([ctypes.c_uint32] * 3), ctypes.c_void_p, ctypes.c_void_p]
+    read_update = library.hleig_act13_read_update
+    read_update.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
     read = [getattr(library, 'hleig_act13_read' + suffix) for suffix in ('', '_board', '_scene')]
     for function in read:
         function.argtypes = [ctypes.c_uint64, ctypes.c_void_p]
@@ -80,9 +82,18 @@ def verify_library(path):
         _, _, retired = struct.unpack_from('<IIQ', destination)
         assert read[2](retired, destination)
         assert destination.raw[BOARD_SIZE:] == following.raw[BOARD_SIZE:]
+
+        assert publish(camera_board(session, 4, 2, 7.25))
+        assert read_update(session, 4, 1, destination)
+        assert struct.unpack_from('<II', destination, 32) == (4, 1)
+        assert read_update(session, 4, 2, destination)
+        assert struct.unpack_from('<II', destination, 32) == (4, 2)
+        assert not read_update(session, 4, 3, destination)
+        assert not read_update(session, 3, 7, destination)
+        assert not read_update(session + 1, 4, 2, destination)
     finally:
         detach(session)
-    print('Camera bytes, bounded scene matching, legacy readers and final-frame retirement verified')
+    print('Camera bytes, exact update lookup, legacy readers and final-frame retirement verified')
 
 
 def verify_camera_trace(path):
