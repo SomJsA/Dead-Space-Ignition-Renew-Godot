@@ -163,7 +163,7 @@ Windows OpenGL 与原厂 Adreno 610 的 Godot OpenGL ES 对相同输入渲染，
 
 两次降采样都在每隔一个输入像素的中心取样，使用 `[1,4,6,4,1]` 的两个轴权重，归一化除数为 224。Godot 用双线性取样将每轴相邻两对合并，每个输出像素用 9 次纹理取样。5 帧原版输入共 360,000 个中、粗层像素，Windows 实际 GPU 与原版读回逐通道比较的最大差值为 1。原版采集范围与字段对应见本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-live-emission/verified-kernel/native-bloom-verification.json`。
 
-`tools/export_act13_beam_calibration.py` 从红、绿原版亮起帧及各自对应的原版光路中，取远离发射器、镜片和接收器的直线段，计算最细层的发光颜色和线宽。640×360 的第一层由实时原版光路绘制，实测绿色、红色峰值 RGB 分别为 `[0,107,0]` 与 `[156,0,0]`。将导出的 `bloom-manifest.json` 放在本机 `hleigAct13SceneCapture` 目录。Godot 在光路变化时刷新三个辉光视口，并用已校准的最终合成将它们加到当前原版背景和棋盘前景。镜片独立变化时复用现有辉光，暂停和退役时随棋盘隐藏。
+`tools/export_act13_beam_calibration.py` 从红、绿原版亮起帧及各自对应的原版光路中，取远离发射器、镜片和接收器的直线段，计算最细层的发光颜色和线宽。最初的记录读到绿色、红色峰值 RGB 分别为 `[0,107,0]` 与 `[156,0,0]`。第 2 版清单按下文的余辉分析扣除历史光晕。将导出的 `bloom-manifest.json` 放在本机 `hleigAct13SceneCapture` 目录。Godot 用已校准的最终合成将三层辉光加到当前原版背景和棋盘前景，暂停和退役时随棋盘隐藏。
 
 Android Gradle 调试包在原厂 Adreno 610 上确认了 37 个原版动作及通关写盘。独立冷启动读回同一份存档并续到 `Hack_1_5.crack`。Windows 按真机记录的镜片姿态和同场景光路重放三张截图，分别对应绿色 1、2、3 段光路。辉光区域的通道差 p95 均为 1，至少 99.99% 的抽样像素在 5 个色阶内。SurfaceFlinger 的 4,521 个相邻间隔覆盖约 50.35 秒，实显 89.78 FPS，p99 为 11.18 ms。原版逻辑约每秒 60 步。宿主 APK 不含原版 Vulkan 模块，测试后原 APK、原档与调试属性已恢复，平板熄屏。
 
@@ -433,3 +433,18 @@ python -B tools/export_act13_receiver_projectors.py $TitleRoot $PairedNativeDraw
 ```
 
 导出命令读取场景根目录的 `geometry-manifest.json`，并将 `receiver-projectors.json`、`receiver-projectors.glb` 和四张本地 DDS 写入 `$SceneCapture/receivers`，与 `receiver-optics.json` 一起加载。回放、截图及报告在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-receiver-projectors`。实时读取原版接收器相位和符号变换、整屏光束与粒子仍待验收。
+
+### Windows 光束余辉与发光颜色
+
+原版第 557 帧的提交 4177 中，像素着色器 `91DC8C768B3C03A0` 读尚未被本帧 resolve 覆盖的 160×90 粗层，并乘以 0.125 后叠到 640×360 细层。Godot 按像素中心双线性采样上一帧粗层，使用两组辉光视口轮流写入。每次光路变化后最多再刷新四次，棋盘退场或切代时清空历史。第 1 版清单继续走原有直线发光路径。
+
+第 2 版清单导出时，用同帧粗层近似稳定直线段的上一帧粗层。扣除余辉得到绿色 `[0,105,0]`、红色 `[153,0,0]`，原始画面坐标的估计线宽分别为 1.987 和 2.049 像素。四组留存原版弱发光区域中，每通道 RGB 平均绝对误差由 0.584–0.683 降至 0.034–0.086，单位为 0–255。
+
+Windows Godot 以 Compatibility 渲染器验证了保持、撤掉光束、场景重置和闲置停止刷新。细层 GPU 读回和逐帧算法参考的最大 RGBA 差值为 1。合成回放使用已存的原版光路、棋盘数据、接收器及 HUD，细层的余辉在撤掉光束后的三次更新中峰值为 5、1、0。误差度量覆盖余辉和本地回放的 GPU 算法，光束几何、动态粒子及 PC 实时完整玩法仍需单独验收。安卓真机本轮未使用。
+
+```powershell
+python -B tools/export_act13_beam_calibration.py $OriginalCompositions $NativeSurfacePaths `
+  "$SceneCapture/bloom-manifest.json"
+```
+
+回放脚本、截图、清单和比较报告在本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-bloom-feedback`。

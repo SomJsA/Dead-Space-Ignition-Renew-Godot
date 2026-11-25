@@ -2,8 +2,11 @@ extends RefCounted
 
 const COMPOSITION = preload("res://act13_composition.gdshader")
 const BLOOM_PASS = preload("res://act13_bloom_pass.gdshader")
+const EMISSION_PASS = preload("res://act13_bloom_emission.gdshader")
 const SIZE := Vector2i(1280, 720)
 const LEVEL_SIZES := [Vector2i(640, 360), Vector2i(320, 180), Vector2i(160, 90)]
+# Five updates bring the 8-bit feedback buffer within one level of its steady state.
+const SETTLE_PASSES := 5
 
 class BeamEmission extends Node2D:
 	var paths: Array[PackedVector2Array] = []
@@ -15,16 +18,23 @@ class BeamEmission extends Node2D:
 			if not paths[index].is_empty():
 				draw_multiline(paths[index], colors[index], widths[index])
 
+class BloomChain:
+	var levels: Array[SubViewport] = []
+	var emitter: BeamEmission
+	var history_material: ShaderMaterial
+
 var output: SubViewport
-var _levels: Array[SubViewport] = []
-var _emitter: BeamEmission
-var _populated := false
+var _chains: Array[BloomChain] = []
+var _paths: Array[PackedVector2Array] = []
+var _active := -1
+var _passes_remaining := 0
 var _compositor: ShaderMaterial
 
 func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D,
 		board_premultiplied := false) -> bool:
 	var beam = calibration.get("beams")
-	if calibration.get("schema") != 1 or not beam is Array or beam.size() != 2 \
+	var schema = calibration.get("schema")
+	if (schema != 1 and schema != 2) or not beam is Array or beam.size() != 2 \
 			or backdrop == null or board.size != SIZE:
 		return false
 	var colors: Array[Color] = []
@@ -40,23 +50,11 @@ func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D,
 		widths.append(palette.width)
 
 	output = _new_viewport(SIZE)
-	for dimensions: Vector2i in LEVEL_SIZES:
-		_levels.append(_new_viewport(dimensions))
-	output.add_child(_levels[2])
-	_levels[2].add_child(_levels[1])
-	_levels[1].add_child(_levels[0])
+	_chains.append(_new_chain(colors, widths, schema == 2))
+	if schema == 2:
+		# Keep the last coarse texture readable while the other viewports render.
+		_chains.append(_new_chain(colors, widths, true))
 	output.add_child(board)
-
-	_emitter = BeamEmission.new()
-	_emitter.colors = colors
-	_emitter.widths = widths
-	_emitter.scale = Vector2(0.5, 0.5)
-	_levels[0].add_child(_emitter)
-	for index in range(1, _levels.size()):
-		var filter := ShaderMaterial.new()
-		filter.shader = BLOOM_PASS
-		filter.set_shader_parameter("previous_level", _levels[index - 1].get_texture())
-		_add_quad(_levels[index], filter)
 
 	var compositor := ShaderMaterial.new()
 	_compositor = compositor
@@ -66,8 +64,7 @@ func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D,
 	compositor.set_shader_parameter("layer_board_over_backdrop", true)
 	compositor.set_shader_parameter("board_premultiplied", board_premultiplied)
 	compositor.set_shader_parameter("flat_composition", true)
-	for index in range(_levels.size()):
-		compositor.set_shader_parameter("glow%d" % index, _levels[index].get_texture())
+	_bind_levels(_chains[0].levels)
 	_add_quad(output, compositor)
 	return true
 
@@ -85,19 +82,74 @@ func show_hud(visible: bool) -> void:
 	_compositor.set_shader_parameter("hud_tools_active", visible)
 
 func update(paths: Array[PackedVector2Array], board_changed: bool) -> bool:
-	var changed := not _populated or _emitter.paths != paths
+	var changed := _active < 0 or _paths != paths
 	if changed:
-		_emitter.paths = paths
-		_emitter.queue_redraw()
-		for level in _levels:
-			level.render_target_update_mode = SubViewport.UPDATE_ONCE
-		_populated = true
-	if changed or board_changed:
+		_paths = paths
+		_passes_remaining = SETTLE_PASSES if _chains.size() == 2 else 1
+	var refresh := _passes_remaining > 0
+	if refresh:
+		_update_levels()
+	if refresh or board_changed:
 		output.render_target_update_mode = SubViewport.UPDATE_ONCE
-	return changed
+	return refresh
 
 func invalidate() -> void:
-	_populated = false
+	_active = -1
+	_passes_remaining = 0
+
+func _update_levels() -> void:
+	var history: Texture2D
+	var target := 0
+	if _active >= 0 and _chains.size() == 2:
+		history = _chains[_active].levels[2].get_texture()
+		target = 1 - _active
+	var chain := _chains[target]
+	if chain.history_material != null:
+		chain.history_material.set_shader_parameter("prior_coarse_glow", history)
+		chain.history_material.set_shader_parameter("has_history", history != null)
+		var emitter_material := chain.emitter.material as ShaderMaterial
+		emitter_material.set_shader_parameter("prior_coarse_glow", history)
+		emitter_material.set_shader_parameter("has_history", history != null)
+	if chain.emitter.paths != _paths:
+		chain.emitter.paths = _paths
+		chain.emitter.queue_redraw()
+	for level: SubViewport in chain.levels:
+		level.render_target_update_mode = SubViewport.UPDATE_ONCE
+	_bind_levels(chain.levels)
+	_active = target
+	_passes_remaining -= 1
+
+func _bind_levels(levels: Array[SubViewport]) -> void:
+	for index in range(levels.size()):
+		_compositor.set_shader_parameter("glow%d" % index, levels[index].get_texture())
+
+func _new_chain(colors: Array[Color], widths: Array[float], feedback: bool) -> BloomChain:
+	var chain := BloomChain.new()
+	for dimensions: Vector2i in LEVEL_SIZES:
+		chain.levels.append(_new_viewport(dimensions))
+	output.add_child(chain.levels[2])
+	chain.levels[2].add_child(chain.levels[1])
+	chain.levels[1].add_child(chain.levels[0])
+	if feedback:
+		chain.history_material = ShaderMaterial.new()
+		chain.history_material.shader = EMISSION_PASS
+		_add_quad(chain.levels[0], chain.history_material)
+	chain.emitter = BeamEmission.new()
+	chain.emitter.colors = colors
+	chain.emitter.widths = widths
+	chain.emitter.scale = Vector2(0.5, 0.5)
+	if feedback:
+		var emitter_material := ShaderMaterial.new()
+		emitter_material.shader = EMISSION_PASS
+		emitter_material.set_shader_parameter("write_core", true)
+		chain.emitter.material = emitter_material
+	chain.levels[0].add_child(chain.emitter)
+	for index in range(1, chain.levels.size()):
+		var filter := ShaderMaterial.new()
+		filter.shader = BLOOM_PASS
+		filter.set_shader_parameter("previous_level", chain.levels[index - 1].get_texture())
+		_add_quad(chain.levels[index], filter)
+	return chain
 
 static func _new_viewport(dimensions: Vector2i) -> SubViewport:
 	var target := SubViewport.new()

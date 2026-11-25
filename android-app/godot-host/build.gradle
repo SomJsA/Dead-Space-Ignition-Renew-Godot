@@ -65,7 +65,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
                 'act13_state_feed.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd', 'act13_pointer_input.gd',
                 'act13_mirrors.gd', 'act13_mirror_optics.gd', 'act13_beam_flares.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
                 'act13_cabinet_calibration.gd', 'act13_board_backing.gd', 'hardware_crack_components.gd',
-                'act13_live_bloom.gd', 'act13_bloom_pass.gdshader',
+                'act13_live_bloom.gd', 'act13_bloom_pass.gdshader', 'act13_bloom_emission.gdshader',
                 'act13_composition.gdshader'
         if (calibration.isPresent()) {
             include 'act13_feed_replay.gd', 'act13_mobile_calibration.gd',

@@ -470,6 +470,8 @@ func _present_captured_geometry(event: Dictionary) -> void:
 			_hud_tools.viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 		_capture_dirty = false
 	if _bloom != null:
+		if _visible_generation != event.generation:
+			_bloom.invalidate()
 		_bloom.update(_rays.projected, redraw or hud_changed or scan_changed)
 	if not _capture_rendered:
 		_capture_rendered = true
