@@ -43,6 +43,8 @@ class HleigAct13Feed final : public godot::RefCounted {
       read_beam_flares_ = nullptr;
       read_components_ = nullptr;
       read_particles_ = nullptr;
+      read_components_at_ = nullptr;
+      read_particle_exchange_ = nullptr;
     }
 #endif
   }
@@ -141,6 +143,28 @@ class HleigAct13Feed final : public godot::RefCounted {
 #endif
   }
 
+  godot::PackedByteArray component_draws_at(int64_t revision) {
+#if defined(__ANDROID__)
+    resolve_null_hooks();
+    constexpr uint32_t kMaxComponentBytes = 16 + 256 * 412;
+    return read_gpu_packet(read_components_at_, revision, 16, kMaxComponentBytes);
+#else
+    (void)revision;
+    return {};
+#endif
+  }
+
+  godot::PackedByteArray particle_exchange(int64_t after) {
+#if defined(__ANDROID__)
+    resolve_null_hooks();
+    if (read_components_at_ && read_particle_exchange_) {
+      return read_gpu_packet(read_particle_exchange_, after, sizeof(hleig::particles::PacketHeader),
+                             hleig::particles::kMaxCoherentPacketBytes);
+    }
+#endif
+    return particle_draws(after);
+  }
+
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
   bool publish_calibration_frame(const godot::PackedByteArray& packet) const {
     if (session_ && packet.size() == sizeof(HleigAct13SceneState)) {
@@ -184,6 +208,8 @@ class HleigAct13Feed final : public godot::RefCounted {
     ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);
     ClassDB::bind_method(D_METHOD("component_draws", "after"), &HleigAct13Feed::component_draws);
     ClassDB::bind_method(D_METHOD("particle_draws", "after"), &HleigAct13Feed::particle_draws);
+    ClassDB::bind_method(D_METHOD("component_draws_at", "revision"), &HleigAct13Feed::component_draws_at);
+    ClassDB::bind_method(D_METHOD("particle_exchange", "after"), &HleigAct13Feed::particle_exchange);
 #if defined(HLEIG_HOST_STATE_TEST_SUPPORT)
     ClassDB::bind_method(D_METHOD("publish_calibration_frame", "packet"),
                          &HleigAct13Feed::publish_calibration_frame);
@@ -232,6 +258,10 @@ class HleigAct13Feed final : public godot::RefCounted {
         dlsym(null_gpu_, "hleig_read_hardware_crack_components"));
     read_particles_ = reinterpret_cast<DrawReader>(
         dlsym(null_gpu_, "hleig_read_hardware_crack_particles"));
+    read_components_at_ = reinterpret_cast<DrawReader>(
+        dlsym(null_gpu_, "hleig_read_hardware_crack_components_at"));
+    read_particle_exchange_ = reinterpret_cast<DrawReader>(
+        dlsym(null_gpu_, "hleig_read_hardware_crack_particles_v3"));
   }
 
   void* null_gpu_ = nullptr;
@@ -240,6 +270,8 @@ class HleigAct13Feed final : public godot::RefCounted {
   bool (*read_beam_flares_)(float*, uint32_t) = nullptr;
   DrawReader read_components_ = nullptr;
   DrawReader read_particles_ = nullptr;
+  DrawReader read_components_at_ = nullptr;
+  DrawReader read_particle_exchange_ = nullptr;
 #endif
 };
 

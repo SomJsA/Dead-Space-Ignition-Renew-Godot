@@ -57,9 +57,17 @@ func component_draws(after: int) -> PackedByteArray:
 		return _native.component_draws(after)
 	return PackedByteArray()
 
+func component_draws_at(revision: int) -> PackedByteArray:
+	if _native != null and _native.has_method("component_draws_at"):
+		return _native.component_draws_at(revision)
+	return PackedByteArray()
+
 func particle_draws(after: int) -> PackedByteArray:
-	if _native != null and _native.has_method("particle_draws"):
-		return _native.particle_draws(after)
+	if _native != null:
+		if _native.has_method("particle_exchange"):
+			return _native.particle_exchange(after)
+		if _native.has_method("particle_draws"):
+			return _native.particle_draws(after)
 	return PackedByteArray()
 
 func match_camera(generation: int, first_update: int, last_update: int,

@@ -426,15 +426,30 @@ func _update_live_components(event: Dictionary) -> bool:
 	var changed := false
 	if event.generation != _component_generation or event.phase in [StateFeed.RETIRED, StateFeed.CLOSED]:
 		_component_generation = event.generation
+		_component_revision = 0
 		if not _component_layout.is_empty():
 			_show_component_baseline()
 			changed = true
 	if event.phase != StateFeed.FRAME or not event.has("camera"):
 		return changed
-	var packet := _feed.component_draws(_component_revision)
-	if packet.is_empty():
+	var swap: Dictionary = event.get("draw_swap", {})
+	var paired := not swap.is_empty()
+	var revision: int = swap.get("component_revision", 0)
+	if paired and revision == 0:
+		_component_revision = 0
+		if not _component_layout.is_empty():
+			_show_component_baseline()
+			return true
 		return changed
-	if packet.size() < Components.PACKET_HEADER:
+	if paired and revision == _component_revision and not _component_layout.is_empty():
+		return changed
+	var packet := _feed.component_draws_at(revision) if paired else _feed.component_draws(_component_revision)
+	if packet.is_empty():
+		if paired and not _component_layout.is_empty():
+			_show_component_baseline()
+			return true
+		return changed
+	if packet.size() < Components.PACKET_HEADER or (paired and packet.decode_u64(8) != revision):
 		_show_component_baseline()
 		return true
 	_component_revision = packet.decode_u64(8)
@@ -473,12 +488,25 @@ func _present_captured_geometry(event: Dictionary, particles_changed: bool) -> v
 	var visible_frame: bool = event.phase == StateFeed.FRAME
 	var components_changed := _update_live_components(event)
 	var changed := _mirrors != null and _mirrors.update(event)
-	var flare_snapshot := _feed.beam_flares() if visible_frame and _beam_flares != null else PackedFloat32Array()
+	var swap: Dictionary = event.get("draw_swap", {})
+	var flare_snapshot := PackedFloat32Array()
+	var scan_phases := PackedFloat32Array()
+	var cabinet_phases := Vector2.INF
+	if visible_frame:
+		if not swap.is_empty():
+			flare_snapshot = swap.flares
+			scan_phases = swap.mirrors
+			cabinet_phases = swap.cabinet
+		else:
+			if _beam_flares != null:
+				flare_snapshot = _feed.beam_flares()
+			scan_phases = _feed.mirror_scan_phases()
+			if _cabinet != null:
+				cabinet_phases = _feed.cabinet_scan_phases()
 	var flares_changed := _beam_flares != null and _beam_flares.update(flare_snapshot)
 	if flares_changed and not flare_snapshot.is_empty() and not _beam_flares_live:
 		_beam_flares_live = true
 		print("HLEIG_ACT13_BEAM_FLARES_LIVE generation=%d update=%d" % [event.generation, event.epoch])
-	var scan_phases := _feed.mirror_scan_phases() if visible_frame else PackedFloat32Array()
 	var mirror_scan_changed := _mirrors != null and _mirrors.update_scan_phases(scan_phases)
 	if mirror_scan_changed and not _mirror_scan_animated:
 		_mirror_scan_animated = true
@@ -486,7 +514,7 @@ func _present_captured_geometry(event: Dictionary, particles_changed: bool) -> v
 	var receivers_changed := _receivers != null and _receivers.update(event)
 	var receiver_scan_changed := _receivers != null and _receivers.update_scan_phases(scan_phases)
 	var hud_changed := _hud_tools != null and _hud_tools.update(event)
-	var scan_changed := visible_frame and _cabinet != null and _cabinet.set_scan_phases(_feed.cabinet_scan_phases())
+	var scan_changed := visible_frame and _cabinet != null and _cabinet.set_scan_phases(cabinet_phases)
 	if scan_changed and not _cabinet_animated:
 		_cabinet_animated = true
 		print("HLEIG_ACT13_TOOL_SCANLINES_LIVE generation=%d update=%d" % [event.generation, event.epoch])

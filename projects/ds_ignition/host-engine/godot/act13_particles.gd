@@ -4,6 +4,7 @@ const Geometry = preload("res://act13_captured_geometry.gd")
 const StateFeed = preload("res://act13_state_feed.gd")
 const LIVE_HEADER_BYTES := 16
 const SOURCED_HEADER_BYTES := 32
+const COHERENT_HEADER_BYTES := 504
 const CAMERA_BYTES := 128
 const DRAW_HEADER_BYTES := 20
 const FLOATS_PER_INSTANCE := 20
@@ -107,8 +108,10 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 		if packet.size() < LIVE_HEADER_BYTES:
 			return _fallback_live(event)
 		var version := packet.decode_u32(0)
-		if version == 2 and packet.size() >= SOURCED_HEADER_BYTES:
-			header_size = SOURCED_HEADER_BYTES
+		if version == 2 or version == 3:
+			header_size = COHERENT_HEADER_BYTES if version == 3 else SOURCED_HEADER_BYTES
+			if packet.size() < header_size:
+				return _fallback_live(event)
 			source_update = packet.decode_u32(28)
 			source_in_scene = packet.decode_u64(16) == event.session and packet.decode_u32(24) == event.generation
 			if visible and not transition and not completed and source_in_scene and source_update > event.epoch:
@@ -132,10 +135,12 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 	var payload := packet.slice(header_size)
 	if payload.size() != packet.decode_u32(4) or payload.size() < 4 + CAMERA_BYTES:
 		return _fallback_live(event)
+	if header_size != COHERENT_HEADER_BYTES and render_frame.has("draw_swap") and not completed:
+		return _hold_live(event, false)
 	var draw_camera := payload.slice(4, 4 + CAMERA_BYTES)
 	var selected := event
 	var earliest := maxi(_presented_epoch, event.epoch - MAX_PRESENTATION_LAG)
-	if header_size == SOURCED_HEADER_BYTES:
+	if header_size >= SOURCED_HEADER_BYTES:
 		if not source_in_scene or source_update <= 0 or source_update > event.epoch or source_update < earliest:
 			return _hold_live(event, completed, source_in_scene and source_update > 0)
 		if source_update != event.epoch:
@@ -149,6 +154,11 @@ func update_live(feed: StateFeed, event: Dictionary) -> bool:
 		# Use the camera submitted with the original draw, which may include a
 		# render-time pose not yet reflected in the logic snapshot.
 		selected["camera"] = draw_camera
+		if header_size == COHERENT_HEADER_BYTES:
+			var swap := _decode_swap(packet)
+			if swap.is_empty():
+				return _fallback_live(event)
+			selected["draw_swap"] = swap
 	elif not _camera_matches(camera, draw_camera):
 		if completed or camera.is_empty():
 			return _fallback_live(event)
@@ -204,6 +214,19 @@ func _fallback_live(event := {}) -> bool:
 		clear()
 		print("HLEIG_ACT13_PARTICLES_CLEARED swap_revision=%d" % _live_revision)
 	return had_particles
+
+static func _decode_swap(packet: PackedByteArray) -> Dictionary:
+	# See SwapAuxiliary in hleig_act13_particle_packet.h.
+	var flags := packet.decode_u32(40)
+	if flags > 7 or packet.decode_u32(44) != 0:
+		return {}
+	return {
+		"revision": packet.decode_u64(8),
+		"component_revision": packet.decode_u64(32),
+		"cabinet": Vector2(packet.decode_float(48), packet.decode_float(52)) if flags & 1 else Vector2.INF,
+		"mirrors": packet.slice(56, 376).to_float32_array() if flags & 2 else PackedFloat32Array(),
+		"flares": packet.slice(376, COHERENT_HEADER_BYTES).to_float32_array() if flags & 4 else PackedFloat32Array(),
+	}
 
 static func _camera_matches(camera: PackedByteArray, draw_camera: PackedByteArray) -> bool:
 	if camera.size() != CAMERA_BYTES or draw_camera.size() != CAMERA_BYTES:

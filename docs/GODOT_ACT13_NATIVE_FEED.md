@@ -603,3 +603,20 @@ python tools/verify_act13_aux_sources.py $PhysicalRoute $OutputReport
 ```
 
 诊断回执在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-aux-source-parity/aux-source-receipt.json`。原始日志、存档事务和清理回执位于同一构建根目录的 `rgba-source-over/android-aux-source-route`。已恢复诊断属性，卸载测试包并确认平板熄屏。
+
+
+### 宿主按同一次 GPU 交换呈现
+
+Android Null GPU 将柜体扫描相位、镜片和接收器扫描相位、星芒矩阵及元器件版本与粒子批次一起发布为第 3 版数据包。各通道记录在同一次交换并匹配带来源的原版逻辑步时才附带这份数据。元器件保留最近八个旧版布局，宿主按包中指定的版本读取。棋盘和相机继续按同一原版逻辑步选择。旧版本客户端及发布端可使用原先的读取接口。
+
+在粒子来源补丁之后应用 `rexglue-android-act13-aux-source-trace.patch` 和 `rexglue-android-act13-coherent-exchange.patch`，按上述头文件路径重建 Null GPU 模块与 GDExtension。测试包还载入对应的 Godot 脚本。Windows 可运行 `verify_act13_exchange_hold.gd`，验证临时来源缺失时保留同一份已匹配交换，超过四步后恢复安全回退，同时覆盖旧数据包的恢复路径。
+
+首轮原厂 Adreno 610 实玩验证 1,596 次宿主提交与原版交换身份及元器件版本一致，活动区间出现两次未配对呈现，关联到一笔无来源的原版交换。加入保留逻辑后，37 步复跑的活动区间验证了 1,535 次同交换提交，实际延迟在一至四个原版逻辑步之间。原版再次有一笔交换缺少来源，宿主沿用已匹配画面，活动区间的未配对呈现为零。
+
+修正包在 33.63 秒的 SurfaceFlinger 实显区间内平均 46.39 FPS，滚动一秒最低 43 FPS，间隔 p95 为 22.34 ms，最大 33.47 ms，原版逻辑 60.01 步/秒。37 步全部确认，完成原版写档，冷启动读回相同存档与头文件并进入 `HardwareCrack/Hack_1_5.crack`。本次证据核对的是宿主提交的各层交换身份及实际呈现节奏，整屏同状态的原版像素对照继续进行。
+
+```powershell
+python tools/verify_act13_aux_sources.py $PhysicalRoute $OutputReport --verify-host
+```
+
+包内容校验、构建日志及复验结果位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-coherent-exchange`，见 `apk-hold-proof.json` 和 `coherent-hold-receipt.json`。真机原始日志和冷启动证明保存在相邻的 `rgba-source-over/android-coherent-hold-route`。测试包已卸载，已恢复诊断属性并确认平板熄屏。
