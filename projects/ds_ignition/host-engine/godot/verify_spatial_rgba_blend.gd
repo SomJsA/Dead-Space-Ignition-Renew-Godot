@@ -19,8 +19,12 @@ func run() -> void:
 		quit(1)
 		return
 
+	var method := RenderingServer.get_current_rendering_method()
+	var mobile := method == "mobile"
+	var linear := method != "gl_compatibility"
 	var cases := [
 		[[Color(0.5, 0.25, 0.0, 0.5), false]],
+		[[Color(0.5, 0.25, 0.0, 0.6), false]],
 		[
 			[Color(0.5, 0.25, 0.0, 0.5), false],
 			[Color(0.0, 0.25, 0.6, 0.25), false],
@@ -34,29 +38,43 @@ func run() -> void:
 			[Color(0.2, 0.1, 0.6, 0.5), true],
 		],
 	]
-	var modes := ["blend_mix_rgba", "blend_mix"] if available else ["blend_mix"]
+	var modes := ["blend_mix", "blend_mix_rgba"] if available else ["blend_mix"]
 	var samples := []
-	for layers: Array in cases:
-		for mode: String in modes:
-			samples.append([create_view(layers, mode), layers, mode])
+	for msaa: int in [Viewport.MSAA_DISABLED, Viewport.MSAA_2X]:
+		for layers: Array in cases:
+			for mode: String in modes:
+				samples.append([create_view(layers, mode, msaa), layers, mode, msaa])
 
 	await RenderingServer.frame_post_draw
 	var success := true
+	var stock := Vector4i.ZERO
 	for sample: Array in samples:
 		var view: SubViewport = sample[0]
 		var mode: String = sample[2]
 		var actual := pixels(view.get_texture().get_image().get_pixel(16, 16))
-		var expected := reference(sample[1], mode == "blend_mix_rgba")
-		for i in range(4):
-			success = success and absi(actual[i] - expected[i]) <= 2
-		print("%s layers=%d rgba=%s expected=%s" % [mode, sample[1].size(), actual, expected])
+		var layers: Array = sample[1]
+		var expected := reference(layers, mode == "blend_mix_rgba", linear)
+		if not mobile:
+			for i in range(4):
+				success = success and absi(actual[i] - expected[i]) <= 2
+		elif layers.size() == 1 and is_equal_approx(layers[0][0].a, 0.6):
+			# Forward Mobile stores scene alpha in a two-bit attachment.
+			var quantized_alpha := 85 * roundi(expected.w * 3.0 / 255.0)
+			success = success and actual.w == quantized_alpha
+		if mode == "blend_mix":
+			stock = actual
+		else:
+			success = success and Vector3i(actual.x, actual.y, actual.z) == Vector3i(stock.x, stock.y, stock.z)
+		print("%s msaa=%d layers=%d rgba=%s reference=%s" %
+			[mode, sample[3], layers.size(), actual, expected])
 	quit(0 if success else 2)
 
-func create_view(layers: Array, mix_mode: String) -> SubViewport:
+func create_view(layers: Array, mix_mode: String, msaa: int) -> SubViewport:
 	var view := SubViewport.new()
 	view.size = Vector2i(32, 32)
 	view.own_world_3d = true
 	view.transparent_bg = true
+	view.msaa_3d = msaa
 	view.render_target_update_mode = SubViewport.UPDATE_ONCE
 	view.add_child(Camera3D.new())
 	var quad := QuadMesh.new()
@@ -82,13 +100,17 @@ static func pixels(color: Color) -> Vector4i:
 	return Vector4i(roundi(color.r * 255.0), roundi(color.g * 255.0),
 		roundi(color.b * 255.0), roundi(color.a * 255.0))
 
-static func reference(layers: Array, rgba_mix: bool) -> Vector4i:
-	var output := Vector4i.ZERO
+static func reference(layers: Array, rgba_mix: bool, linear: bool) -> Vector4i:
+	var output := Color(0, 0, 0, 0)
 	for layer: Array in layers:
 		var source: Color = layer[0]
 		var add: bool = layer[1]
 		var dst := 1.0 if add else 1.0 - source.a
 		for i in range(4):
 			var src := 1.0 if i == 3 and not add and not rgba_mix else source.a
-			output[i] = clampi(roundi(source[i] * src * 255.0 + output[i] * dst), 0, 255)
-	return output
+			output[i] = source[i] * src + output[i] * dst
+			if not linear:
+				output[i] = clampi(roundi(output[i] * 255.0), 0, 255) / 255.0
+	if linear:
+		output = output.linear_to_srgb()
+	return pixels(output.clamp())

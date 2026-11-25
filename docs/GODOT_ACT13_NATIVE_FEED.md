@@ -554,3 +554,7 @@ Adreno 610 原厂驱动的隔离包在没有程序 shader 缓存时，从原版�
 Adreno 610 原厂驱动的离屏 RGBA8 色块测试覆盖单层、四层交叠及交错加法混合。在透明底上，单层 0.5 Alpha 从 128 改为 64。其余用例的 Alpha 与逐次混合参考值最多相差 1 个 8 位色阶，修正前后的 RGB 完全一致。变更只替换一次混合状态的源 Alpha 因子，无额外绘制。Windows 官方 Godot 的色块基线和现有粒子回归通过。
 
 受影响的八个引擎编译单元已在 Windows x64 和 Android ARM64 分别编译通过。引擎改动和测试位于项目的 `patches/godot-4.7.2-spatial-rgba-blend.patch` 和 `verify_spatial_rgba_blend.gd`。用定制 Godot 运行色块测试时追加 `-- --require-rgba`，以验证确实启用了该能力。色块实验、编译日志和测试输出位于 `E:/CodexBuilds/HLEIG-Godot-20261124/rgba-source-over`。定制引擎的整包联调以及接入后的整屏像素和实显复测仍待完成。
+
+同版本的 Windows 定制模板已经完成链接，从相邻的测试 PCK 运行色块读回。关闭 MSAA 和启用 2× MSAA 时，OpenGL Compatibility 和 Vulkan Forward+ 共通过 16 组新旧混合对照，新旧模式的 RGB 逐字节相同。采用对应后端的色彩转换后，修正模式与参考读回的最大误差分别为 2 和 0 个色阶。用现有 `Particles.configure` 与 `Particles.present` 输入合成白色 DDS 和一个粒子，材料选中 `blend_mix_rgba`，中心 RGBA 读回为 `(64, 32, 0, 63)`。
+
+Forward Mobile 的默认场景附件只有 2 位 Alpha。单层 Alpha 0.6 的 8 位读回由 170 变为 85，关闭和启用 2× MSAA 两次相同。重叠用例也通过了新旧模式的 RGB 比较，Alpha 的量化范围仍受附件格式限制。当前项目的场景配置采用 OpenGL Compatibility。Windows 的分后端读回、测试 PCK 和客户端合成样本归档在同一目录的 `windows-alpha-validation.json` 及相关日志。
