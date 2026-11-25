@@ -620,3 +620,19 @@ python tools/verify_act13_aux_sources.py $PhysicalRoute $OutputReport --verify-h
 ```
 
 包内容校验、构建日志及复验结果位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-coherent-exchange`，见 `apk-hold-proof.json` 和 `coherent-hold-receipt.json`。真机原始日志和冷启动证明保存在相邻的 `rgba-source-over/android-coherent-hold-route`。测试包已卸载，已恢复诊断属性并确认平板熄屏。
+
+
+### 同状态的整屏合成读回
+
+从 37 步实录留存的 1,169 个同交换状态依序回放棋盘、相机、光路、粒子、元器件和扫描相位，每次等待 Godot 的绘制结束再推进。七份 RGBA8 图均从 1280 × 720 最终合成视口直接读回，包含游戏 HUD，不包含系统界面和测试触控控件。每张记录原版会话和场景代次、逻辑步、GPU 交换编号、元器件版本及截至该帧的状态历史摘要。读取终止位置核对了原版完成事件。末张像素图为最后一个已记录的可见棋盘状态。
+
+Windows 与原厂 Adreno 610 分别完成独立回放。当两端粒子都使用 `blend_mix` 时，七帧整屏 RGB 平均绝对误差为 0.829–0.983 个 8 位色阶，逐像素最大通道差的 p95 为 4–5。峰值为 243，每帧超过 128 的像素最多 32 个。Android 同一设备换用 `blend_mix_rgba` 后，与其普通混合的整屏 RGB 平均绝对差为 0.059–0.115 个色阶。Android 普通混合复跑的七张图逐字节一致。Windows 复跑中三张逐字节一致，其他四张每张最多九个 RGB 像素变化，最大差值为 2。
+
+`verify_act13_composed_output.tscn` 用现有宿主合成器播放本地状态流。Windows 从准备好的项目加载该场景。Android 复验包以该场景作为主场景并关闭原版运行时启动。比较工具先核对整段输入、场景清单、各帧身份、状态历史及图像 SHA-256，再计算整屏误差。故意替换一帧历史摘要的测试在像素比较前被拒绝。
+
+```powershell
+& $Godot --path $ReadbackProject res://verify_act13_composed_output.tscn -- $RecordedStates $OutputDirectory
+python tools/verify_act13_composed_output.py $WindowsReadbacks $AndroidReadbacks $Comparison --same-blend
+```
+
+读回及比较证据位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-composed-readback`。其中 `shared-compositor-files.json` 核对了两份 Android 诊断包与 Windows 项目所用的合成器和清单。四份留存的原版最终合成采集可通过 GPU 帧号定位其纹理和输出，仍缺少与宿主读回配对所需的原版逻辑步身份。测试包已卸载，平板已熄屏。

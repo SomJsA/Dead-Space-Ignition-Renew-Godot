@@ -1,0 +1,7 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="PackedScene" path="res://host_client.tscn" id="1"]
+[ext_resource type="Script" path="res://verify_act13_composed_output.gd" id="2"]
+
+[node name="Act13ComposedReadback" instance=ExtResource("1")]
+script = ExtResource("2")
