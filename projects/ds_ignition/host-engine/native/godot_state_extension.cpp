@@ -4,6 +4,20 @@
 #include <cstring>
 #include <limits>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <thread>
+#endif
+
 #if defined(__ANDROID__)
 #include <dlfcn.h>
 #include "hleig_act13_particle_packet.h"
@@ -32,6 +46,16 @@ class HleigAct13Feed final : public godot::RefCounted {
   }
 
   void detach() {
+#if defined(_WIN32)
+    stop_hosted_title();
+    if (hosted_title_) {
+      FreeLibrary(hosted_title_);
+      hosted_title_ = nullptr;
+      hosted_phase_ = nullptr;
+      hosted_stop_ = nullptr;
+      hosted_buttons_ = nullptr;
+    }
+#endif
     hleig_act13_detach(session_);
     session_ = 0;
 #if defined(__ANDROID__)
@@ -82,6 +106,67 @@ class HleigAct13Feed final : public godot::RefCounted {
   bool board_preparation_requested() const {
     return hleig_act13_board_preparation_requested(session_) != 0;
   }
+
+#if defined(_WIN32)
+  bool start_hosted_title(const godot::String& library, const godot::String& game,
+                          const godot::String& user, const godot::String& cache,
+                          bool installed_title) {
+    if (!session_ || hosted_title_ || game.is_empty() || user.is_empty() || cache.is_empty()) {
+      return false;
+    }
+    const auto wide = library.utf16();
+    std::filesystem::path path(std::u16string(wide.get_data(), wide.length()));
+    if (!path.is_absolute()) return false;
+    path.make_preferred();
+    HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
+                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) {
+      std::fprintf(stderr, "HLEIG-HOSTED cannot load Windows runtime: error=%lu\n", GetLastError());
+      return false;
+    }
+    const auto run = reinterpret_cast<int (*)(const char*, const char*, const char*, int)>(
+        GetProcAddress(module, "hleig_hosted_title_run"));
+    const auto phase = reinterpret_cast<decltype(hosted_phase_)>(
+        GetProcAddress(module, "hleig_hosted_title_phase"));
+    const auto stop = reinterpret_cast<decltype(hosted_stop_)>(
+        GetProcAddress(module, "hleig_hosted_title_stop"));
+    const auto buttons = reinterpret_cast<decltype(hosted_buttons_)>(
+        GetProcAddress(module, "hleig_hosted_title_set_buttons"));
+    if (!run || !phase || !stop || !buttons || phase() != 0) {
+      FreeLibrary(module);
+      return false;
+    }
+    try {
+      hosted_worker_ = std::thread([this, run, game = std::string(game.utf8().get_data()),
+                                    user = std::string(user.utf8().get_data()),
+                                    cache = std::string(cache.utf8().get_data()), installed_title] {
+        hosted_result_ = run(game.c_str(), user.c_str(), cache.c_str(), installed_title);
+      });
+    } catch (const std::system_error&) {
+      FreeLibrary(module);
+      return false;
+    }
+    hosted_title_ = module;
+    hosted_phase_ = phase;
+    hosted_stop_ = stop;
+    hosted_buttons_ = buttons;
+    return true;
+  }
+
+  int hosted_title_phase() const { return hosted_phase_ ? hosted_phase_() : 0; }
+
+  void set_hosted_title_buttons(uint32_t buttons) const {
+    if (hosted_buttons_) hosted_buttons_(buttons);
+  }
+
+  int stop_hosted_title() {
+    if (hosted_worker_.joinable()) {
+      hosted_stop_();
+      hosted_worker_.join();
+    }
+    return hosted_result_;
+  }
+#endif
 
   godot::Vector2 cabinet_scan_phases() {
 #if defined(__ANDROID__)
@@ -203,6 +288,13 @@ class HleigAct13Feed final : public godot::RefCounted {
                          &HleigAct13Feed::match_camera);
     ClassDB::bind_method(D_METHOD("read_update", "generation", "update"), &HleigAct13Feed::read_update);
     ClassDB::bind_method(D_METHOD("board_preparation_requested"), &HleigAct13Feed::board_preparation_requested);
+#if defined(_WIN32)
+    ClassDB::bind_method(D_METHOD("start_hosted_title", "library", "game", "user", "cache", "installed_title"),
+                         &HleigAct13Feed::start_hosted_title);
+    ClassDB::bind_method(D_METHOD("hosted_title_phase"), &HleigAct13Feed::hosted_title_phase);
+    ClassDB::bind_method(D_METHOD("set_hosted_title_buttons", "buttons"), &HleigAct13Feed::set_hosted_title_buttons);
+    ClassDB::bind_method(D_METHOD("stop_hosted_title"), &HleigAct13Feed::stop_hosted_title);
+#endif
     ClassDB::bind_method(D_METHOD("cabinet_scan_phases"), &HleigAct13Feed::cabinet_scan_phases);
     ClassDB::bind_method(D_METHOD("mirror_scan_phases"), &HleigAct13Feed::mirror_scan_phases);
     ClassDB::bind_method(D_METHOD("beam_flares"), &HleigAct13Feed::beam_flares);
@@ -229,6 +321,14 @@ class HleigAct13Feed final : public godot::RefCounted {
 
   uint64_t session_ = 0;
   uint64_t revision_ = 0;
+#if defined(_WIN32)
+  HMODULE hosted_title_ = nullptr;
+  int (*hosted_phase_)() = nullptr;
+  void (*hosted_stop_)() = nullptr;
+  void (*hosted_buttons_)(uint32_t) = nullptr;
+  std::thread hosted_worker_;
+  int hosted_result_ = -1;
+#endif
 #if defined(__ANDROID__)
   using DrawReader = uint32_t (*)(uint64_t, void*, uint32_t);
 

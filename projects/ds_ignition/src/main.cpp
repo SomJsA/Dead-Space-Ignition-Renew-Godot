@@ -6,13 +6,17 @@
 #include <rex/memory/virtual_memory.h>
 #include <rex/platform/thread.h>
 #endif
-#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
 #include <atomic>
-#include <jni.h>
 #include <string>
 #include <vector>
 #include "hleig_host_state.h"
 #include "hosted_input.h"
+#if REX_PLATFORM_ANDROID
+#include <jni.h>
+#else
+#include <cstdio>
+#endif
 #endif
 
 #include "generated/default/ds_ignition_init.h"
@@ -24,7 +28,7 @@
 #include "pc_diagnostic_overlay.h"
 #endif
 
-#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
 namespace {
 enum class HostedPhase : int { kIdle, kStarting, kRunning, kStopped, kFailed };
 std::atomic<HostedPhase> hosted_phase{HostedPhase::kIdle};
@@ -46,7 +50,7 @@ class DsIgnitionApp : public rex::app::TitleApp {
     return requirements;
   }
 
-#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
   void OnRegisterModules(std::vector<rex::IModule*>& modules) override {
     rex::app::TitleApp::OnRegisterModules(modules);
     if (hosted_) modules.push_back(&ds_ignition::HostedInputModule());
@@ -60,7 +64,7 @@ class DsIgnitionApp : public rex::app::TitleApp {
     if (auto configured = settings.Register(lan_); !configured) {
       return configured;
     }
-#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
     if (hosted_ && hosted_stop_requested.load()) {
       rex::app::RequestShutdown(0);
     }
@@ -139,6 +143,8 @@ static int RunTitle(const rex::CLIArgList& args, bool hosted) {
   if (auto initialized = app.Init(args); !initialized) {
 #if REX_PLATFORM_ANDROID
     AndroidError("Init", initialized.error());
+#elif defined(HLEIG_GODOT_STATE_BRIDGE)
+    std::fprintf(stderr, "HLEIG-HOSTED Init failed: %s\n", initialized.error().message.c_str());
 #endif
     result = 1;
   } else if (!rex::app::IsShutdownRequested()) {
@@ -148,16 +154,22 @@ static int RunTitle(const rex::CLIArgList& args, bool hosted) {
     if (auto launched = app.LaunchTitle(); !launched) {
 #if REX_PLATFORM_ANDROID
       AndroidError("LaunchTitle", launched.error());
+#elif defined(HLEIG_GODOT_STATE_BRIDGE)
+      std::fprintf(stderr, "HLEIG-HOSTED LaunchTitle failed: %s\n", launched.error().message.c_str());
 #endif
       result = 1;
     } else {
 #if REX_PLATFORM_ANDROID
       AndroidStatus("LaunchTitle succeeded");
 #endif
-#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
       if (hosted) {
         hosted_phase.store(HostedPhase::kRunning);
+#if REX_PLATFORM_ANDROID
         __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED", "original_launched");
+#else
+        std::fprintf(stderr, "HLEIG-HOSTED original_launched\n");
+#endif
       }
 #endif
       app.Run();
@@ -173,11 +185,59 @@ static int RunTitle(const rex::CLIArgList& args, bool hosted) {
   return shutdown_result ? shutdown_result : result;
 }
 
+#if !REX_PLATFORM_WIN32 || !defined(HLEIG_GODOT_STATE_BRIDGE)
 static int ReXTitleEntry(const rex::CLIArgList& args) { return RunTitle(args, false); }
 
 REX_DETAIL_ENTRY_POINTS(ReXTitleEntry)
+#endif
 
-#if REX_PLATFORM_ANDROID && defined(HLEIG_GODOT_STATE_BRIDGE)
+#if defined(HLEIG_GODOT_STATE_BRIDGE)
+namespace {
+int RunHostedTitle(const std::string& game, const std::string& user, const std::string& cache,
+                   bool installed_title) {
+  if (game.empty() || user.empty() || cache.empty() || !hleig_act13_active_session() ||
+      hosted_stop_requested.load()) {
+    return -1;
+  }
+  auto idle = HostedPhase::kIdle;
+  if (!hosted_phase.compare_exchange_strong(idle, HostedPhase::kStarting)) {
+    return -1;
+  }
+#if REX_PLATFORM_ANDROID
+  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED",
+                      "original_starting ui=none gpu=null installed_title=%d",
+                      installed_title);
+#endif
+  std::vector<std::string> arguments{
+      "--title.game_root=" + game, "--app.user_root=" + user, "--app.cache_root=" + cache,
+      "--ui.driver=none", "--gpu.driver=null", "--apu.driver=none", "--hid.drivers=hleig-hosted"};
+  if (installed_title) arguments.emplace_back("--kernel.license_mask=1");
+  const int result = RunTitle(rex::CLIArgList::Parse(arguments), true);
+  hosted_phase.store(result == 0 ? HostedPhase::kStopped : HostedPhase::kFailed);
+#if REX_PLATFORM_ANDROID
+  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED", "original_exited status=%d", result);
+#endif
+  return result;
+}
+
+void StopHostedTitle() {
+  ds_ignition::SetHostedPadButtons(0);
+  ds_ignition::ResetHostedMovieConfirm();
+  hosted_stop_requested.store(true);
+  const auto phase = hosted_phase.load();
+  if (phase == HostedPhase::kStarting || phase == HostedPhase::kRunning) {
+    rex::app::RequestShutdown(0);
+  }
+}
+
+void SetHostedButtons(uint32_t buttons) {
+  if (hosted_phase.load() == HostedPhase::kRunning && !hosted_stop_requested.load()) {
+    ds_ignition::SetHostedPadButtons(buttons);
+  }
+}
+}  // namespace
+
+#if REX_PLATFORM_ANDROID
 namespace {
 std::string ReadJavaPath(JNIEnv* env, jstring path) {
   if (!path) return {};
@@ -193,39 +253,13 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_hleig_godot_client_HostedTitlePlugin_nativeRun(
     JNIEnv* env, jclass, jstring game_path, jstring user_path, jstring cache_path,
     jboolean installed_title) {
-  const auto game = ReadJavaPath(env, game_path);
-  const auto user = ReadJavaPath(env, user_path);
-  const auto cache = ReadJavaPath(env, cache_path);
-  if (game.empty() || user.empty() || cache.empty() || !hleig_act13_active_session() ||
-      hosted_stop_requested.load()) {
-    return -1;
-  }
-  auto idle = HostedPhase::kIdle;
-  if (!hosted_phase.compare_exchange_strong(idle, HostedPhase::kStarting)) {
-    return -1;
-  }
-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED",
-                      "original_starting ui=none gpu=null installed_title=%d",
-                      installed_title == JNI_TRUE);
-  std::vector<std::string> arguments{
-      "--title.game_root=" + game, "--app.user_root=" + user, "--app.cache_root=" + cache,
-      "--ui.driver=none", "--gpu.driver=null", "--apu.driver=none", "--hid.drivers=hleig-hosted"};
-  if (installed_title == JNI_TRUE) arguments.emplace_back("--kernel.license_mask=1");
-  const int result = RunTitle(rex::CLIArgList::Parse(arguments), true);
-  hosted_phase.store(result == 0 ? HostedPhase::kStopped : HostedPhase::kFailed);
-  __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED", "original_exited status=%d", result);
-  return result;
+  return RunHostedTitle(ReadJavaPath(env, game_path), ReadJavaPath(env, user_path),
+                        ReadJavaPath(env, cache_path), installed_title == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hleig_godot_client_HostedTitlePlugin_nativeStop(JNIEnv*, jclass) {
-  ds_ignition::SetHostedPadButtons(0);
-  ds_ignition::ResetHostedMovieConfirm();
-  hosted_stop_requested.store(true);
-  const auto phase = hosted_phase.load();
-  if (phase == HostedPhase::kStarting || phase == HostedPhase::kRunning) {
-    rex::app::RequestShutdown(0);
-  }
+  StopHostedTitle();
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -235,8 +269,23 @@ Java_com_hleig_godot_client_HostedTitlePlugin_nativePhase(JNIEnv*, jclass) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_hleig_godot_client_HostedTitlePlugin_nativeSetButtons(JNIEnv*, jclass, jint buttons) {
-  if (hosted_phase.load() == HostedPhase::kRunning && !hosted_stop_requested.load()) {
-    ds_ignition::SetHostedPadButtons(static_cast<uint32_t>(buttons));
-  }
+  SetHostedButtons(static_cast<uint32_t>(buttons));
 }
+#elif REX_PLATFORM_WIN32
+extern "C" __declspec(dllexport) int hleig_hosted_title_run(
+    const char* game, const char* user, const char* cache, int installed_title) {
+  if (!game || !user || !cache) return -1;
+  return RunHostedTitle(game, user, cache, installed_title != 0);
+}
+
+extern "C" __declspec(dllexport) void hleig_hosted_title_stop() { StopHostedTitle(); }
+
+extern "C" __declspec(dllexport) int hleig_hosted_title_phase() {
+  return static_cast<int>(hosted_phase.load());
+}
+
+extern "C" __declspec(dllexport) void hleig_hosted_title_set_buttons(uint32_t buttons) {
+  SetHostedButtons(buttons);
+}
+#endif
 #endif

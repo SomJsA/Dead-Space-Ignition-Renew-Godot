@@ -22,6 +22,18 @@ Android 用同一个原生 CMake 项目配置 NDK 工具链，设置 `ANDROID_AB
 
 Windows Godot 4.7.2 实际加载了扩展并通过 DLL 回放来自 Adreno 610 原版运行时的 148 次双光路更新，共 302 段。读回与输入包逐字节一致，端点相对同一相机的标量参考最大误差为 0.000063 像素。计时、光标和工具槽在这轮以可识别测试值核对了 ABI。旧的 84 次稀疏记录回放也通过回归。
 
+### Windows 原版运行时启动与输入
+
+Windows 通过 `-DHLEIG_GODOT_STATE_BRIDGE=ON` 构建宿主用 `ds_ignition.dll`。默认配置仍生成独立 EXE。将 DLL 和配套 SDK 库放到 Godot 项目的 `bin`，与 GDExtension 共用一份 `hleig_host_state.dll`。测试脚本先挂接状态会话，再在当前 Godot 进程的工作线程启动原版。退出时先清空输入、请求原版退出并等待线程结束，再释放 DLL 和状态会话。
+
+```powershell
+& $Godot --headless --path $StagedProject --script res://verify_windows_hosted_bootstrap.gd -- $GameRoot $ClonedUserRoot $CacheRoot $ReportPath
+```
+
+Godot 4.7.2 的本机实验运行加载了 Null GPU，原版输入驱动按序读取了 Start、A、右方向和三次松开。运行时退出状态为 0，存档副本与原检查点的两份文件 SHA-256 一致。原版发送退出通知后，Null GPU 记录了一条间接缓冲执行错误，后续需要检查退出阶段剩余的命令。三个现有 Windows 场景测试通过，Android ARM64 重新编译了本轮改动的两个原版源文件。回执位于本机 `E:/CodexBuilds/HLEIG-Godot-20261124/windows-hosted-bootstrap/verification.json`。
+
+Windows 实时棋盘还需要原版场景状态和绘制数据的发布链路。完成发布后以同一次本机运行的逻辑步、画面、通关和存档核对实时接管。
+
 ## Android 客户端和真机复验
 
 `android-app` 在传入 `hleigGodotHost` 时包含 `:godot-host`。它使用官方 Godot Android 库，独立安装，Godot 启动场景等待原版运行时连接。校准包用本机记录替换启动场景，应用 ID 加 `.calibration`。 [Godot Android 库](https://docs.godotengine.org/en/stable/tutorials/platform/android/android_library.html)

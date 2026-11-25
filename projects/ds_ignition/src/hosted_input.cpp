@@ -1,13 +1,18 @@
 #include "hosted_input.h"
 
-#include <android/log.h>
-
 #include <array>
 #include <atomic>
 #include <memory>
 
 #include <rex/driver_module.h>
 #include <rex/hid/input_driver.h>
+#include <rex/platform.h>
+
+#if REX_PLATFORM_ANDROID
+#include <android/log.h>
+#else
+#include <cstdio>
+#endif
 
 namespace ds_ignition {
 namespace {
@@ -44,8 +49,13 @@ class HostedPadDriver final : public IInputDriver {
     if (movie_confirm.load() == MovieConfirm::kPress) buttons |= kPadA;
     if (buttons != last_read_) {
       last_read_ = buttons;
+#if REX_PLATFORM_ANDROID
       __android_log_print(ANDROID_LOG_INFO, "HLEIG-HOSTED", "original_pad_read buttons=%04x",
                           static_cast<unsigned int>(buttons));
+#else
+      std::fprintf(stderr, "HLEIG-HOSTED original_pad_read buttons=%04x\n",
+                   static_cast<unsigned int>(buttons));
+#endif
     }
     return PadState{.buttons = buttons};
   }
