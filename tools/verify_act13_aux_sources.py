@@ -1,0 +1,81 @@
+"""Verify the original draw provenance recorded during the instrumented Act 13 route."""
+import argparse
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+CHANNELS = ("components", "flares", "mirrors", "cabinet")
+TRACE = re.compile(
+    r"HLEIG-HWC-AUX:\s+revision=(\d+) session=(\d+) generation=(\d+) update=(\d+)"
+    + "".join(rf" {name}=(\d+)/(\d+)/([SMU-])" for name in CHANNELS)
+    + r"$"
+)
+CATEGORIES = {"S": "matched", "M": "different_or_mixed", "U": "unresolved", "-": "absent"}
+
+
+def verify(route):
+    receipt = json.loads((route / "verification.json").read_text(encoding="utf-8"))
+    raw = (route / "logcat.txt").read_bytes()
+    lines = raw.decode("utf-8", errors="replace").splitlines()
+    first = lines.index(receipt["present_logic_start"])
+    last = lines.index(receipt["present_logic_end"], first + 1)
+    identities = set()
+    channel_stats = {name: Counter({category: 0 for category in CATEGORIES.values()}) for name in CHANNELS}
+    unknown_swaps = 0
+    trace_count = 0
+    for line in lines[first:last + 1]:
+        if "HLEIG-HWC-AUX:" not in line:
+            continue
+        match = TRACE.search(line)
+        if match is None:
+            raise ValueError("Unrecognized auxiliary provenance row")
+        revision, session, generation, update = map(int, match.groups()[:4])
+        trace_count += 1
+        if update:
+            if not session or not generation:
+                raise ValueError("A sourced update has no session or generation")
+            identities.add((session, generation, update))
+        else:
+            unknown_swaps += 1
+        for index, name in enumerate(CHANNELS):
+            sourced, draws, status = match.groups()[4 + index * 3:7 + index * 3]
+            sourced, draws = int(sourced), int(draws)
+            if not 0 <= sourced <= draws or (status == "-") != (draws == 0):
+                raise ValueError(f"Invalid provenance counts for {name}")
+            if status == "S" and (sourced != draws or not update):
+                raise ValueError(f"Incomplete provenance reported as matching for {name}")
+            stats = channel_stats[name]
+            stats[CATEGORIES[status]] += 1
+            stats["sourced_draws"] += sourced
+            stats["total_draws"] += draws
+            if status in "MU":
+                stats.setdefault("first_unmatched_particle_revision", revision)
+    if not trace_count or not identities:
+        raise ValueError("No sourced auxiliary trace in the active route")
+    return {
+        "gameplay_input_count": len(receipt["replayed_actions"]),
+        "observed_swaps_with_particles": trace_count,
+        "distinct_sourced_updates": len(identities),
+        "particle_swaps_without_source": unknown_swaps,
+        "channels": {name: dict(stats) for name, stats in channel_stats.items()},
+        "logcat_sha256": sha256(raw).hexdigest(),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("route", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    try:
+        report = verify(args.route)
+    except (KeyError, OSError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()

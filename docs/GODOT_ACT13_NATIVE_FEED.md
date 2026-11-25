@@ -588,3 +588,18 @@ Godot 4.7.2 定制 ARM64 模板完成链接。四份测试 APK 均验证了原 A
 两次实显采样均无时间戳环断点、读取错误或超过 40 ms 的帧间隔。修正包的采样窗口内，1,920 个粒子批次中有 1,919 个带原版逻辑步，活动路线内无粒子清空。像素对照覆盖透明粒子层，整屏同状态校准继续进行。
 
 取证目录为 `E:/CodexBuilds/HLEIG-Godot-20261124/rgba-source-over`。证据包括 `android-test-package-pairs.json`、`android-particle-alpha-receipt.json`、`cross-platform-particle-alpha-receipt.json`、`android-hosted-alpha-comparison.json` 及实玩目录 `android-hosted-rgba-ab`、`android-hosted-legacy-ab` 下的 SurfaceFlinger 原始记录和存档回执。临时测试包均已卸载，原有应用列表已核对，平板已熄屏。
+
+
+### 原版渲染辅助通道的逻辑步
+
+宿主使用粒子批次对应的原版逻辑步读取棋盘和镜头。镜片及接收器扫描相位、柜体扫描相位、星芒和固定元器件仍经各自的最新发布接口读取，当前的宿主截图无法据此证明整屏每层都属于同一次 GPU 交换。
+
+用 `patches/rexglue-android-act13-aux-source-trace.patch` 对现有的 Null GPU 采样加来源诊断。在原版命令执行处用相同的描述符解析器汇总各通道，然后在同一次交换内与粒子标记比较。通过 `debug.hleig.hwc_aux_source=1` 开启。诊断 APK 在已验收的修正包上仅替换 `librexgpu-xenos-null.so`。诊断按原版绘制时的命令来源计数，尚未改变宿主消费各通道的方式。
+
+原厂 Adreno 610 完成 37 步路线和原版存档关闭。从棋盘就绪至最后一步输入，共采到 1,909 次带粒子的交换，其中 1,908 次可归到不同的原版逻辑步。元器件、星芒、柜体扫描在这 1,908 次全部匹配粒子来源。镜片与接收器扫描在有绘制的 1,468 次匹配，另有 440 次无相应扫描绘制。余下 1 次交换的描述符来源未解析，四个通道曾出现的绘制均计为待确定。
+
+```powershell
+python tools/verify_act13_aux_sources.py $PhysicalRoute $OutputReport
+```
+
+诊断回执在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-aux-source-parity/aux-source-receipt.json`。原始日志、存档事务和清理回执位于同一构建根目录的 `rgba-source-over/android-aux-source-route`。已恢复诊断属性，卸载测试包并确认平板熄屏。

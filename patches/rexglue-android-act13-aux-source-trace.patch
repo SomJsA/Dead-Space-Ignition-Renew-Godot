@@ -1,0 +1,112 @@
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -189,6 +189,65 @@
+ std::vector<std::byte> published_particles;
+ DrawSource published_draw_source{};
+ uint64_t particle_revision = 0;
++
++enum class AuxiliaryChannel : size_t { kComponents, kFlares, kMirrorScan, kCabinet, kCount };
++
++struct AuxiliarySource {
++  uint32_t draws = 0;
++  uint32_t sourced_draws = 0;
++  DrawSource source{};
++  bool mixed = false;
++
++  char Compare(const DrawSource& particle_source) const {
++    if (!draws) return '-';
++    if (mixed || (particle_source.update && sourced_draws && source != particle_source)) return 'M';
++    if (sourced_draws != draws || !particle_source.update) return 'U';
++    return 'S';
++  }
++};
++
++constexpr size_t kAuxiliaryChannels = size_t(AuxiliaryChannel::kCount);
++thread_local std::array<AuxiliarySource, kAuxiliaryChannels> auxiliary_sources{};
++
++bool TraceAuxiliarySources() {
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX]{};
++    return __system_property_get("debug.hleig.hwc_aux_source", value) == 1 && value[0] == '1';
++  }();
++  return enabled;
++}
++
++void TraceAuxiliaryDraw(AuxiliaryChannel channel,
++                        const rex::gpu::CommandProcessor::DrawPacketOrigin& origin) {
++  if (!TraceAuxiliarySources()) return;
++  auto& state = auxiliary_sources[size_t(channel)];
++  ++state.draws;
++  DrawSource source{};
++  const auto resolve = draw_source_resolver.load(std::memory_order_acquire);
++  if (!resolve || origin.buffer_address != origin.root_buffer ||
++      !resolve(origin.parent_packet, origin.root_buffer, origin.root_words,
++               &source.session, &source.generation, &source.update)) return;
++  state.mixed |= state.sourced_draws && state.source != source;
++  state.source = source;
++  ++state.sourced_draws;
++}
++
++void ReportAuxiliarySources(const DrawSource& source, uint64_t revision, bool have_particles) {
++  if (!TraceAuxiliarySources()) return;
++  if (have_particles) {
++    const auto& [components, flares, mirrors, cabinet] = auxiliary_sources;
++    __android_log_print(ANDROID_LOG_INFO, "HLEIG-HWC-AUX",
++                        "revision=%llu session=%llu generation=%u update=%u "
++                        "components=%u/%u/%c flares=%u/%u/%c mirrors=%u/%u/%c cabinet=%u/%u/%c",
++                        static_cast<unsigned long long>(revision),
++                        static_cast<unsigned long long>(source.session), source.generation, source.update,
++                        components.sourced_draws, components.draws, components.Compare(source),
++                        flares.sourced_draws, flares.draws, flares.Compare(source),
++                        mirrors.sourced_draws, mirrors.draws, mirrors.Compare(source),
++                        cabinet.sourced_draws, cabinet.draws, cabinet.Compare(source));
++  }
++  auxiliary_sources = {};
++}
+ 
+ uint64_t ParticleTextureKey(rex::IPhysicalMemory& memory, const rex::xenos::TextureFetch& texture) {
+   const std::array<uint32_t, 6> descriptor{texture.dword_0, texture.dword_1, texture.dword_2,
+@@ -298,6 +357,7 @@
+       published_revision = ++particle_revision;
+     }
+   }
++  ReportAuxiliarySources(source, published_revision, have_particles);
+   static const bool trace = [] {
+     char value[PROP_VALUE_MAX]{};
+     return __system_property_get("debug.hleig.hwc_particle_source", value) == 1 && value[0] == '1';
+@@ -517,6 +577,7 @@
+             draw.lights[i] = regs[ps + 4 * kComponentLightRegisters[i / 4] + i % 4];
+           }
+           rows.push_back(draw);
++          TraceAuxiliaryDraw(AuxiliaryChannel::kComponents, GetDrawPacketOrigin());
+         }
+       }
+     }
+@@ -537,6 +598,7 @@
+             world[i] = std::bit_cast<float>(u32(regs[vertex + 4 * 4 + i]));
+           }
+           StageFlare(fetch.dword_1 >> 12, world);
++          TraceAuxiliaryDraw(AuxiliaryChannel::kFlares, GetDrawPacketOrigin());
+         }
+       }
+     }
+@@ -547,7 +609,10 @@
+       const auto scalar = [&](unsigned reg, unsigned channel) {
+         return std::bit_cast<float>(u32(regs[first + 4 * reg + channel]));
+       };
+-      if (scalar(9, 1) == 12.0f) StageMirrorPhase(scalar(7, 0), scalar(7, 1), scalar(9, 2));
++      if (scalar(9, 1) == 12.0f) {
++        StageMirrorPhase(scalar(7, 0), scalar(7, 1), scalar(9, 2));
++        TraceAuxiliaryDraw(AuxiliaryChannel::kMirrorScan, GetDrawPacketOrigin());
++      }
+     }
+     if (vertex_hash == 0x6445E968E1716F8Cull && pixel_hash == 0xCDE8CAF5A0104336ull &&
+         index_count == 72) {
+@@ -556,6 +621,7 @@
+       const auto mask_x = u32(regs[first + 4 * 8 + 2]);
+       const auto stripes_y = u32(regs[first + 4 * 11 + 2]);
+       cabinet_phases.store(uint64_t(mask_x) | (uint64_t(stripes_y) << 32), std::memory_order_relaxed);
++      TraceAuxiliaryDraw(AuxiliaryChannel::kCabinet, GetDrawPacketOrigin());
+     }
+   }
+ #endif
