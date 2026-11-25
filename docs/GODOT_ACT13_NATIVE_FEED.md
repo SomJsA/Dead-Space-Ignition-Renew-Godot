@@ -404,3 +404,19 @@ Windows Godot 以三组原版包验证实时字节解码，平均通道误差小
 缓存优化版从第 260 步接管 95 笔实时元器件，完整复跑 37 步，完成第 5735 步的最终棋盘和下一步退场。原版写入 2048 字节、关闭写入和内容句柄，退出状态为 0。3,559 个实显间隔覆盖 72.15 秒，平均 49.33 FPS，p95 22.31 ms，p99 33.39 ms，最大 44.51 ms，逻辑维持 60.00 Hz。p99 仍略高于 33.33 ms。设备已恢复原 APK 和存档并熄屏。优化版写后存档的独立冷启顺延到 Android 再开放调试时。
 
 兼容同一着色器和输入布局的关卡可复用资源转换方式。Windows 原版宿主的实时接管、其他关卡、动态反射和粒子继续验收。
+
+### Windows 棋盘底板与小格表面
+
+原版第 545 帧的底板着色器输出槽 0 贴图的 Alpha，原版深度控制字关闭深度写入。Windows Godot 的旧底板把它作为不透明材质输出，而且三张 1024 × 1024 贴图只保留最高分辨率。导出现在保留颜色、法线和高光的原始 BC 数据及 11 级 mip，用原版高光贴图调制点光高光。Godot 在深度测试后用原始 Alpha 绘制底板，棋盘和 HUD 两处合成按预乘颜色叠加第 550 帧的已验证原版环境。
+
+在同一第 545 帧已退休的原版 GPU 附件与 Windows Godot 2× MSAA 回放之间，81,588 个避开元器件和光束的半透明底板像素，RGB 通道平均绝对误差由 25.85 降至 4.51，单位为 0–255。整个棋盘的无光束比较范围为 224,492 像素，误差从 18.38 到 6.99。两侧使用同一原版固定元器件布局。Windows 客户端入口另以默认 4× MSAA 跑通棋盘和原版 HUD 合成。
+
+可选转换按原版 `5A0221CF9CEC23AF/4B4FB2519FB3D058` 绘制对导入小格细节。第 545 帧有 60 笔，保留顶点色、法线、高光图、世界矩阵和槽 15 倒影。两个独立 Vulkan 原版回读证实原版倒影数据一致。去掉光束后，在新增绘制改变至少 8 个色阶的 921 像素上，误差从 29.89 降到 13.25。这批实例目前随原版采样场景回放。
+
+```powershell
+python -B tools/export_act13_board_surface.py $TitleRoot $PairedNativeDraws $WideParityJson $SceneCapture
+python -B tools/export_act13_board_surface.py $TitleRoot $PairedNativeDraws $WideParityJson $SceneCapture `
+  --cell-reflection $OriginalReflectionCaptureA $OriginalReflectionCaptureB
+```
+
+第二条命令适用于需要小格表面与其本地反射的数据包。已有场景包继续读取原有材质字段。Windows 的重放脚本、像素回执和截图保存在 `E:/CodexBuilds/HLEIG-Godot-20261124/act13-pc-pixels`。光束和粒子、其他元器件材质、Windows 原版实时宿主与整屏逐像素验收仍待推进。

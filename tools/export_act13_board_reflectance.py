@@ -74,7 +74,7 @@ def verified_reflection(first, second, material):
 def export(first, second, bundle, material='pcb'):
     rgba, receipt = verified_reflection(first, second, material)
     board = json.loads((bundle / 'board-backing.json').read_text(encoding='utf8'))
-    if board.get('schema') != 2 or not any(draw.get('pcb') for draw in board.get('draws', [])):
+    if board.get('schema') not in (2, 3) or not any(draw.get('pcb') for draw in board.get('draws', [])):
         raise ValueError('Export the captured PCB material before its reflection texture')
     receipt['board_capture_sha256'] = board['board_capture_sha256']
     name = 'board-pcb-reflection'

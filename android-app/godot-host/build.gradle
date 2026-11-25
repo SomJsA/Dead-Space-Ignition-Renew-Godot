@@ -111,6 +111,7 @@ def stageGodotClient = tasks.register('stageGodotClient', Sync) {
                     'board-backing.json', 'board-backing.glb',
                     'beam-flares.json', 'beam-flares.glb', 'beam-flare-*.dds',
                     'board-pcb-reflection.json', 'board-pcb-reflection.rgba',
+                    'board-cell-reflection.json', 'board-cell-reflection.rgba',
                     'component-lighting.json', 'component-lighting.glb',
                     'component-reflection.json', 'component-reflection.rgba',
                     'components/component-draws.json', 'components/component-draws.glb', 'components/component_*.dds',

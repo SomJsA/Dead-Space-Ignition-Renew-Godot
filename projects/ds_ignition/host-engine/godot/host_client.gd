@@ -317,6 +317,10 @@ func _load_captured_geometry() -> void:
 				_capture_layer.add_child(backdrop_node)
 	if _bloom == null:
 		add_child(viewport)
+		if _capture.get("premultiplied", false):
+			var material := CanvasItemMaterial.new()
+			material.blend_mode = CanvasItemMaterial.BLEND_MODE_PREMULT_ALPHA
+			_capture_layer.material = material
 	if _mirrors == null or _receivers == null or _hud_tools == null:
 		_camera_reference.clear()
 	var component_path := CAPTURE_ROOT.path_join("components")
@@ -341,7 +345,8 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 		return false
 	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
 	var layer := LiveBloom.new()
-	if not data is Dictionary or not layer.configure(data, board, backdrop):
+	var board_premultiplied: bool = _capture.get("premultiplied", false)
+	if not data is Dictionary or not layer.configure(data, board, backdrop, board_premultiplied):
 		printerr("Invalid Act 13 bloom calibration")
 		return false
 	_bloom = layer
@@ -356,7 +361,8 @@ func _configure_live_bloom(board: SubViewport, backdrop: Texture2D) -> bool:
 			live_region = live_region.merge(_camera_reference.cabinet_rect)
 		var live_board: SubViewport = board if live_region.has_area() else null
 		if tools_layer.configure(hud_path, _capture.capture_sha256, backdrop,
-				live_board.get_texture() if live_board != null else null, live_region, 6 if cabinet_calibrated else 0):
+				live_board.get_texture() if live_board != null else null, live_region, 6 if cabinet_calibrated else 0,
+				board_premultiplied):
 			_hud_tools = tools_layer
 			if cabinet_calibrated:
 				var cabinet := Cabinet.new()

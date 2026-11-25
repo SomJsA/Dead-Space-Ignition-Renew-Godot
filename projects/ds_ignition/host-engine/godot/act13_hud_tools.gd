@@ -9,6 +9,7 @@ render_mode unshaded, cull_disabled, fog_disabled, depth_draw_never, shadows_dis
 uniform sampler2D backdrop : repeat_disable, filter_nearest;
 uniform sampler2D board : repeat_disable, filter_nearest;
 uniform bool layer_board = false;
+uniform bool board_premultiplied = false;
 uniform vec4 crop_uv;
 void vertex() {
 	POSITION = vec4(VERTEX.xy, -0.999, 1.0);
@@ -19,7 +20,7 @@ void fragment() {
 	vec3 base = texture(backdrop, coordinate).rgb;
 	if (layer_board) {
 		vec4 surface = texture(board, coordinate);
-		base = mix(base, surface.rgb, surface.a);
+		base = board_premultiplied ? surface.rgb + base * (1.0 - surface.a) : mix(base, surface.rgb, surface.a);
 	}
 	ALBEDO = base;
 }
@@ -80,7 +81,8 @@ var _digits: Array[Dictionary] = [{}, {}, {}]
 var _tool_hits: Array[Dictionary] = []
 
 func configure(path: String, board_capture: String, backdrop: Texture2D,
-		board: Texture2D = null, live_region := Rect2i(), first_draw_priority := 0) -> bool:
+		board: Texture2D = null, live_region := Rect2i(), first_draw_priority := 0,
+		board_premultiplied := false) -> bool:
 	var manifest = JSON.parse_string(FileAccess.get_file_as_string(path.path_join("hud-tools.json")))
 	var model := path.path_join("hud-tools.glb")
 	if not manifest is Dictionary or (manifest.get("schema") != 1 and manifest.get("schema") != 2) \
@@ -158,7 +160,7 @@ func configure(path: String, board_capture: String, backdrop: Texture2D,
 	var camera := Camera3D.new()
 	viewport.add_child(camera)
 	camera.current = true
-	_add_background(backdrop, board)
+	_add_background(backdrop, board, board_premultiplied)
 	for index in materials.size():
 		_add_mesh(meshes[manifest.draws[index].mesh], materials[index])
 	print("HLEIG_ACT13_HUD_TOOLS_READY draws=%d textures=%d" % [materials.size(), textures.size()])
@@ -207,7 +209,7 @@ func _set_lighting(material: ShaderMaterial, lighting: Dictionary) -> void:
 static func _vector3(values: Array) -> Vector3:
 	return Vector3(values[0], values[1], values[2])
 
-func _add_background(backdrop: Texture2D, board: Texture2D) -> void:
+func _add_background(backdrop: Texture2D, board: Texture2D, board_premultiplied: bool) -> void:
 	var shader := Shader.new()
 	shader.code = BACKGROUND
 	var material := ShaderMaterial.new()
@@ -216,6 +218,7 @@ func _add_background(backdrop: Texture2D, board: Texture2D) -> void:
 	if board != null:
 		material.set_shader_parameter("board", board)
 		material.set_shader_parameter("layer_board", true)
+		material.set_shader_parameter("board_premultiplied", board_premultiplied)
 	var origin := Vector2(region.position) / DESIGN
 	var dimensions := Vector2(region.size) / DESIGN
 	material.set_shader_parameter("crop_uv", Vector4(origin.x, origin.y, dimensions.x, dimensions.y))

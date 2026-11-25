@@ -21,7 +21,8 @@ var _emitter: BeamEmission
 var _populated := false
 var _compositor: ShaderMaterial
 
-func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D) -> bool:
+func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D,
+		board_premultiplied := false) -> bool:
 	var beam = calibration.get("beams")
 	if calibration.get("schema") != 1 or not beam is Array or beam.size() != 2 \
 			or backdrop == null or board.size != SIZE:
@@ -63,6 +64,7 @@ func configure(calibration: Dictionary, board: SubViewport, backdrop: Texture2D)
 	compositor.set_shader_parameter("board", board.get_texture())
 	compositor.set_shader_parameter("original_backdrop", backdrop)
 	compositor.set_shader_parameter("layer_board_over_backdrop", true)
+	compositor.set_shader_parameter("board_premultiplied", board_premultiplied)
 	compositor.set_shader_parameter("flat_composition", true)
 	for index in range(_levels.size()):
 		compositor.set_shader_parameter("glow%d" % index, _levels[index].get_texture())

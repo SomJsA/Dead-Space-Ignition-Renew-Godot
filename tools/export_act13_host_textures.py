@@ -114,6 +114,37 @@ def tiled_bc_dds(source, base, mip_base, end, width, height, fmt, layout):
     return bytes(header) + b''.join(levels), [digest(bits) for bits in levels]
 
 
+def export_square_bc_chain(source, metadata, base, fetch):
+    """Convert a local tiled square BC texture with an original packed mip tail."""
+    first, second, size, sampler, levels, sixth = fetch
+    width, height = (size & 8191) + 1, ((size >> 13) & 8191) + 1
+    fmt = second & 63
+    min_level, max_level = (levels >> 2) & 15, (levels >> 6) & 15
+    if (width != height or width < 32 or width & (width - 1) or fmt not in FORMATS
+            or ((first >> 22) & 511) * 32 != width or first >> 31 != 1
+            or first & 0xffff != 2 or second & 4095 != fmt | 64
+            or sampler != 0xA80D10 or sixth & 4095 != 0xA00
+            or min_level != 0 or max_level != width.bit_length() - 1
+            or locate_texture(metadata, base, fetch) is None):
+        raise ValueError(f'Unsupported packed BC texture contract at {base:#x}')
+    block_size = FORMATS[fmt][1]
+    base_pitch = max(32, width // 4)
+    base_bytes = base_pitch**2 * block_size
+    mip_base = base + base_bytes
+    if (sixth & ~4095) - (second & ~4095) != base_bytes:
+        raise ValueError(f'Original mip page differs from the FORE allocation at {base:#x}')
+    layout, tail_offset = [(0, 0, 0, base_pitch)], 0
+    for level in range(1, max_level - 4):
+        pitch = max(32, width >> (level + 2))
+        layout.append((tail_offset, 0, 0, pitch))
+        tail_offset += pitch**2 * block_size
+    layout.extend((tail_offset, x, y, 32) for x, y in ((4, 0), (2, 0), (1, 0), (0, 2), (0, 1)))
+    end = mip_base + tail_offset + 32**2 * block_size
+    if len(layout) != max_level + 1 or struct.pack('>I', end) not in metadata:
+        raise ValueError(f'Packed mip tail does not end at the next FORE allocation at {base:#x}')
+    return tiled_bc_dds(source, base, mip_base, end, width, height, fmt, layout)
+
+
 def export(title_root, evidence, output, loader, capture_index, *, paired_parity=None):
     title_root = title_root.resolve(strict=True)
     output = output.resolve()

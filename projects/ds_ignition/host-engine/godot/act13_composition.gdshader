@@ -25,11 +25,14 @@ uniform vec3 position_and_board = vec3(0.0, 2.0, 0.0);
 uniform vec4 luma_and_brightness = vec4(0.114, 0.299, 0.587, 0.5);
 uniform bool flat_composition = false;
 uniform bool layer_board_over_backdrop = false;
+uniform bool board_premultiplied = false;
 
 vec4 read_board(vec2 coordinate) {
 	vec4 base = texture(board, coordinate);
 	if (layer_board_over_backdrop) {
-		base = vec4(mix(texture(original_backdrop, coordinate).rgb, base.rgb, base.a), 1.0);
+		vec3 backdrop = texture(original_backdrop, coordinate).rgb;
+		vec3 composed = board_premultiplied ? base.rgb + backdrop * (1.0 - base.a) : mix(backdrop, base.rgb, base.a);
+		base = vec4(composed, 1.0);
 	}
 	if (hud_tools_active && all(greaterThanEqual(coordinate, hud_region.xy)) &&
 			all(lessThan(coordinate, hud_region.xy + hud_region.zw))) {
