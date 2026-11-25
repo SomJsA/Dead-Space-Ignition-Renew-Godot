@@ -16,8 +16,10 @@ const ACT13_CAMERA := "res://act13_camera.json"
 const CAPTURE_ROOT := "res://act13_capture/"
 const CLIENT_CONFIG := "user://client.cfg"
 const CAPTURE_PAD_Y := 620.0
+const BOARD_PIXEL_CENTER := Vector2(0.5, 0.5)
 const HALF_PIXEL := Projection(Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0),
-	Vector4(0, 0, 1, 0), Vector4(1.0 / 1280.0, -1.0 / 720.0, 0, 1))
+	Vector4(0, 0, 1, 0), Vector4(2.0 * BOARD_PIXEL_CENTER.x / LiveBloom.SIZE.x,
+		-2.0 * BOARD_PIXEL_CENTER.y / LiveBloom.SIZE.y, 0, 1))
 const PAD_BUTTONS := {"Start": 0x10, "A": 0x1000, "B": 0x2000, "X": 0x4000, "Y": 0x8000,
 	"Up": 0x01, "Down": 0x02, "Left": 0x04, "Right": 0x08}
 const KEY_BUTTONS := {KEY_UP: 0x01, KEY_DOWN: 0x02, KEY_LEFT: 0x04, KEY_RIGHT: 0x08,
@@ -472,7 +474,9 @@ func _present_captured_geometry(event: Dictionary) -> void:
 	if _bloom != null:
 		if _visible_generation != event.generation:
 			_bloom.invalidate()
-		_bloom.update(_rays.projected, redraw or hud_changed or scan_changed)
+		# The original fine glow samples the unshifted ray projection.
+		var emission_offset := Vector2.ZERO if _camera_packet.is_empty() else -BOARD_PIXEL_CENTER
+		_bloom.update(_rays.projected, redraw or hud_changed or scan_changed, emission_offset)
 	if not _capture_rendered:
 		_capture_rendered = true
 		RenderingServer.frame_post_draw.connect(_captured_geometry_drawn, CONNECT_ONE_SHOT)

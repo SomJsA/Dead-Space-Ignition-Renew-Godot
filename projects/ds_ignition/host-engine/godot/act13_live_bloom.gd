@@ -26,6 +26,7 @@ class BloomChain:
 var output: SubViewport
 var _chains: Array[BloomChain] = []
 var _paths: Array[PackedVector2Array] = []
+var _emission_offset := Vector2.ZERO
 var _active := -1
 var _passes_remaining := 0
 var _compositor: ShaderMaterial
@@ -81,10 +82,12 @@ func attach_hud(viewport: SubViewport, region: Rect2i, board: SubViewport = null
 func show_hud(visible: bool) -> void:
 	_compositor.set_shader_parameter("hud_tools_active", visible)
 
-func update(paths: Array[PackedVector2Array], board_changed: bool) -> bool:
-	var changed := _active < 0 or _paths != paths
+func update(paths: Array[PackedVector2Array], board_changed: bool,
+		emission_offset := Vector2.ZERO) -> bool:
+	var changed := _active < 0 or _paths != paths or _emission_offset != emission_offset
 	if changed:
 		_paths = paths
+		_emission_offset = emission_offset
 		_passes_remaining = SETTLE_PASSES if _chains.size() == 2 else 1
 	var refresh := _passes_remaining > 0
 	if refresh:
@@ -104,6 +107,7 @@ func _update_levels() -> void:
 		history = _chains[_active].levels[2].get_texture()
 		target = 1 - _active
 	var chain := _chains[target]
+	chain.emitter.position = _emission_offset * chain.emitter.scale
 	if chain.history_material != null:
 		chain.history_material.set_shader_parameter("prior_coarse_glow", history)
 		chain.history_material.set_shader_parameter("has_history", history != null)
