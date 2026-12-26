@@ -4,17 +4,17 @@
   "programs": {
     "android": {
       "bytes": 158215925,
-      "file": "somjs-dead-space-ignition-port-godot-android-arm64-B5.apk",
+      "file": "somjs-dead-space-ignition-godotremake-android-arm64-B5.apk",
       "sha256": "2dacd2de0abbd8f47709d44ba44050322fb17bd9e1979eb4dedf73e84ee6bdf4"
     },
     "ios": {
       "bytes": 158826607,
-      "file": "somjs-dead-space-ignition-port-godot-ios-arm64-B5-unsigned.ipa",
+      "file": "somjs-dead-space-ignition-godotremake-ios-arm64-B5-unsigned.ipa",
       "sha256": "dee06f5f9781409f195238af8d18a64159061253cacb6fa5df990b7519a78941"
     },
     "windows": {
       "bytes": 268441442,
-      "file": "somjs-dead-space-ignition-port-godot-windows-x64-B5.zip",
+      "file": "somjs-dead-space-ignition-godotremake-windows-x64-B5.zip",
       "sha256": "12e440a909779d89cc66db2460424ad652f07d33a8dbe8bf62fda13d216f37ac"
     }
   },
