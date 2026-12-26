@@ -1,0 +1,27 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -545,6 +545,12 @@
+   std::vector<std::string> arguments{
+       "--title.game_root=" + game, "--app.user_root=" + user, "--app.cache_root=" + cache,
+       "--hid.drivers=hleig-hosted"};
++#if REX_PLATFORM_WIN32
++  if (const char* vibration = std::getenv("HLEIG_CONTROLLER_VIBRATION");
++      vibration && std::string_view(vibration) == "0") {
++    arguments.emplace_back("--hid.vibration=false");
++  }
++#endif
+   if (campaign_window) {
+     const std::array surface_settings{
+         "--ui.driver=sdl3", "--ui.fullscreen=false", "--ui.window_width=1280",
+@@ -970,6 +976,11 @@
+   SetHostedButtons(buttons);
+ }
+ 
++extern "C" __declspec(dllexport) bool hleig_hosted_title_set_campaign_pad_v1(
++    uint16_t buttons, int16_t left_x, int16_t left_y, uint8_t right_trigger, uint8_t left_trigger) {
++  return SetHostedInputState(buttons, left_x, left_y, right_trigger, left_trigger);
++}
++
+ extern "C" __declspec(dllexport) bool hleig_hosted_title_set_system_override_pad(
+     uint16_t buttons, int16_t left_x, int16_t left_y, uint8_t right_trigger) {
+   return SetHostedInputState(buttons, left_x, left_y, right_trigger);

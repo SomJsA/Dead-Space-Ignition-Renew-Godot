@@ -1,0 +1,30 @@
+--- a/host_client.gd
++++ b/host_client.gd
+@@ -553,6 +553,9 @@
+ 	if _portable_draws_ready:
+ 		_show_original_status("running")
+ 		_send_campaign_pad()
++		if _ios_lan_debug != null:
++			_ios_lan_debug.poll_feedback(_feed.portable_pad_vibration(),
++					_story_resume == null and _assistant_pause_action.is_empty() and not _story_warm_reloading)
+ 		if _mp1 != null:
+ 			if _mp1.pull(_feed):
+ 				RenderingServer.frame_post_draw.connect(_mp1_frame_drawn.bind(_mp1.last_swap), CONNECT_ONE_SHOT)
+@@ -2579,6 +2582,8 @@
+ 		if (_ios_lan_debug != null and feedback_device >= -1 and _portable_started
+ 				and _portable_draws_ready and _story_resume == null
+ 				and _assistant_pause_action.is_empty() and not _story_warm_reloading):
++			if feedback_device >= 0:
++				_ios_lan_debug.note_pad_input(feedback_device)
+ 			var pressed := (next.x & ~_campaign_pad.x & 0xf310) != 0
+ 			var triggered := (trigger >= 128 and _campaign_pad.w < 128
+ 					or left_trigger >= 128 and _campaign_left_trigger < 128)
+@@ -2678,6 +2683,8 @@
+ 		var stick: Vector2 = _left_sticks.get(event.device, Vector2.ZERO)
+ 		stick[event.axis] = clampf(event.axis_value, -1.0, 1.0)
+ 		_left_sticks[event.device] = stick
++		if _ios_lan_debug != null and _portable_started and stick.length() >= 0.3:
++			_ios_lan_debug.note_pad_input(event.device)
+ 		_send_left_stick()
+ 		handled = true
+ 	elif event is InputEventJoypadButton:

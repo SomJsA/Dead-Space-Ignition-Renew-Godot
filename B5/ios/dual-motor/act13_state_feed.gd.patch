@@ -1,0 +1,14 @@
+--- a/act13_state_feed.gd
++++ b/act13_state_feed.gd
+@@ -51,6 +51,11 @@
+ 
+ func set_portable_campaign_pad(buttons: int, stick: Vector2i, rt: int, lt: int) -> bool:
+ 	return bool(_native.portable_set_campaign_pad(buttons, stick.x, stick.y, rt, lt))
++
++func portable_pad_vibration() -> Dictionary:
++	if _native == null or not _native.has_method("portable_pad_vibration"):
++		return {}
++	return _native.portable_pad_vibration()
+ 
+ func portable_campaign_skip(course: String) -> bool:
+ 	return bool(_native.portable_campaign_skip(course))

@@ -1,3 +1,9 @@
+# Dead Space Ignition Port · Godot · B5
+
+[本轮变更及构建说明 / B5 changes and build instructions](B5/README.md) · [测试版 / Private test build](https://github.com/SomJsA/HLEIG-Godot/releases/tag/lan-test-build-5)
+
+以下为上轮基线文档。 The previous baseline notes follow.
+
 # Dead Space Ignition Port · Godot B4
 
 ## 变更源码与核验

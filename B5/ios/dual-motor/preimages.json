@@ -1,0 +1,27 @@
+{
+  "hosted_input.cpp": {
+    "before": "535a237cedc0d7d82c9ed9c1963e5937d4f43d060d152fbe094c8e0aae406762",
+    "after": "d3ce5a4023c1092989909b8c1042fc15aa49bdac941ae5ff15104339f047d4f2",
+    "bytes": 8417
+  },
+  "godot_state_extension.cpp": {
+    "before": "34e3843d59d9c1929e178b32c61ba54e62d547469a2ba7f3738938a24154bdf1",
+    "after": "dba69038f20f325d57421aaea43fb369d0cc89d180a76ffd018a2a635516701c",
+    "bytes": 50329
+  },
+  "act13_state_feed.gd": {
+    "before": "78413df88e1704c77e65f8fcee1e4cafe63fc35d98a77dadedff93439a45fdf2",
+    "after": "eb1678da74df40ec05287f60d145d4ad8999a41321049d88e0cdac933ebc723b",
+    "bytes": 16289
+  },
+  "host_client.gd": {
+    "before": "0d7495c121ed71996c6fb96c0b097e0508a229fa537a0f3ec3e1ab3d53275396",
+    "after": "89f05934f24112d26bacc622c2d32b563d99a3f39ee6c6b5560341969cec1dcd",
+    "bytes": 118654
+  },
+  "ios_lan_debug.gd": {
+    "before": "fab88689c9ad620daf07c483d91a6254c680c9f542ad5ddd0d33b2de6c583b4c",
+    "after": "753550bbbb21d8ef6e559383988274c262c6a777cd5aa3e8c45696aa79582cbc",
+    "bytes": 34410
+  }
+}

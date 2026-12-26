@@ -1,0 +1,11 @@
+{
+  "hleigAct13Camera": "<local hleigAct13Camera path>",
+  "hleigAct13SceneCapture": "<local hleigAct13SceneCapture path>",
+  "hleigCampaignIcons": "<local hleigCampaignIcons path>",
+  "hleigCampaignPreviews": "<local hleigCampaignPreviews path>",
+  "hleigGodotNative": "<local hleigGodotNative path>",
+  "hleigHardwareCrackCampaign": "<local hleigHardwareCrackCampaign path>",
+  "hleigMp1BoardCapture": "<local hleigMp1BoardCapture path>",
+  "hleigSystemOverrideDisplay": "<local hleigSystemOverrideDisplay path>",
+  "hleigTraceRouteMaterial": "<local hleigTraceRouteMaterial path>"
+}

@@ -1,0 +1,81 @@
+--- a/hosted_input.cpp
++++ b/hosted_input.cpp
+@@ -9,6 +9,9 @@
+ #include <rex/driver_module.h>
+ #include <rex/hid/input_driver.h>
+ #include <rex/platform.h>
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
+ 
+ #if REX_PLATFORM_ANDROID
+ #include <android/log.h>
+@@ -26,6 +29,22 @@
+     kPadStart | kPadBack | kPadA | kPadB | kPadX | kPadY;
+ constexpr uint16_t kSystemOverrideButtons = kButtons | kPadLeftShoulder | kPadRightShoulder;
+ std::atomic<uint64_t> hosted_pad{0};
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++// One atomic read captures both motors and the request number, even when the
++// guest refreshes an unchanged pair. The low 32 bits are the motor speeds.
++std::atomic<uint64_t> hosted_vibration{0};
++void PublishVibration(uint16_t left, uint16_t right) {
++  const uint64_t motors = uint64_t(left) | (uint64_t(right) << 16);
++  auto previous = hosted_vibration.load(std::memory_order_relaxed);
++  for (;;) {
++    const auto sequence = uint32_t((previous >> 32) + 1);
++    if (hosted_vibration.compare_exchange_weak(previous, (uint64_t(sequence) << 32) | motors,
++                                               std::memory_order_release, std::memory_order_relaxed)) {
++      return;
++    }
++  }
++}
++#endif
+ enum class MovieConfirm { kIdle, kPress, kRelease, kAcknowledged };
+ std::atomic<MovieConfirm> movie_confirm{MovieConfirm::kIdle};
+ 
+@@ -36,6 +55,9 @@
+   void Shutdown() override {
+     hosted_pad.store(0, std::memory_order_relaxed);
+     ResetHostedMovieConfirm();
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++    PublishVibration(0, 0);
++#endif
+   }
+   u64 GetDeviceRevision() const override { return 1; }
+ 
+@@ -90,8 +112,14 @@
+ #endif
+   }
+ 
+-  Result<void> SetDeviceVibration(PadDeviceID id, const PadVibration&) override {
+-    return id == kHostedPad ? Ok() : Err(ErrorCategory::kNotFound, "Unknown hosted pad");
++  Result<void> SetDeviceVibration(PadDeviceID id, const PadVibration& vibration) override {
++    if (id != kHostedPad) return Err(ErrorCategory::kNotFound, "Unknown hosted pad");
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++    PublishVibration(vibration.left_motor, vibration.right_motor);
++#else
++    (void)vibration;
++#endif
++    return Ok();
+   }
+ 
+  private:
+@@ -123,6 +151,18 @@
+ };
+ }  // namespace
+ 
++#if defined(TARGET_OS_IOS) && TARGET_OS_IOS
++extern "C" bool hleig_hosted_pad_vibration_v1(
++    uint32_t* seq, uint16_t* left, uint16_t* right) {
++  if (!seq || !left || !right) return false;
++  const uint64_t snapshot = hosted_vibration.load(std::memory_order_acquire);
++  *seq = uint32_t(snapshot >> 32);
++  *left = uint16_t(snapshot);
++  *right = uint16_t(snapshot >> 16);
++  return true;
++}
++#endif
++
+ rex::IModule& HostedInputModule() {
+   static HostedInputProvider provider;
+   return provider;

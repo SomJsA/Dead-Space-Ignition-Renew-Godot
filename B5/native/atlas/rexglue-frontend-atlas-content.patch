@@ -1,0 +1,70 @@
+--- a/src/gpu/xenos/null/windows_frontend_observer.cpp
++++ b/src/gpu/xenos/null/windows_frontend_observer.cpp
+@@ -1,6 +1,5 @@
+ #include "gpu/xenos/null/null_command_processor.h"
+ 
+-#include <array>
+ #include <bit>
+ #include <cmath>
+ #include <cstring>
+@@ -9,6 +8,7 @@
+ #include <vector>
+ 
+ #include <rex/xenos/texture.h>
++#include <xxhash.h>
+ 
+ #include "hleig_frontend_draws.h"
+ 
+@@ -54,27 +54,29 @@
+   const uint32_t rows = height / 4;
+   const uint32_t size = columns * rows * bytes_per_block;
+   const uint32_t address = uint32_t(fetch.base_address) << 12;
+-  uint64_t fingerprint = 14695981039346656037ull;
+-  for (const uint32_t offset : {0u, size / 4, size / 2, 3 * size / 4}) {
+-    std::array<std::byte, 256> sample;
+-    if (!memory.CopyFromPhysical(address + offset, sample)) return 0;
+-    for (auto byte : sample) {
+-      fingerprint ^= std::to_integer<uint8_t>(byte);
+-      fingerprint *= 1099511628211ull;
+-    }
+-  }
+-  {
+-    std::shared_lock lock(atlas_mutex);
++  // The guest can replace a small part of an atlas without changing its fetch
++  // or the rest of the page. Fingerprint the full compressed payload.
++  const auto live = memory.GetReadOnlyPhysicalSpan({address, size});
++  if (!live) return 0;
++  const auto find_atlas = [&](uint64_t fingerprint) -> uint32_t {
+     for (uint32_t i = 0; i < atlases.size(); ++i) {
+       const auto& page = atlases[i];
+       if (page.info.format == format && page.info.width == width && page.info.height == height &&
+           page.fingerprint == fingerprint) return i + 1;
+     }
++    return 0;
++  };
++  const uint64_t fingerprint = XXH3_64bits(live->data(), live->size());
++  {
++    std::shared_lock lock(atlas_mutex);
++    if (const uint32_t id = find_atlas(fingerprint)) return id;
+     if (atlases.size() >= 96) return 0;
+   }
+-  std::vector<std::byte> source(size);
+-  if (!memory.CopyFromPhysical(address, source)) return 0;
+-  FrontendAtlas atlas{{format, width, height}, fingerprint, std::vector<std::byte>(size)};
++  // Keep the ID tied to the bytes we actually export even if guest memory
++  // changes between the first lookup and its copy.
++  const std::vector<std::byte> source(live->begin(), live->end());
++  const uint64_t copied_fingerprint = XXH3_64bits(source.data(), source.size());
++  FrontendAtlas atlas{{format, width, height}, copied_fingerprint, std::vector<std::byte>(size)};
+   for (uint32_t y = 0; y < rows; ++y) {
+     for (uint32_t x = 0; x < columns; ++x) {
+       const auto tiled = size_t(xenos::GetTiledOffset2D(x, y, columns, std::countr_zero(bytes_per_block)));
+@@ -84,6 +86,8 @@
+     }
+   }
+   std::unique_lock lock(atlas_mutex);
++  if (const uint32_t id = find_atlas(copied_fingerprint)) return id;
++  if (atlases.size() >= 96) return 0;
+   atlases.push_back(std::move(atlas));
+   return uint32_t(atlases.size());
+ }

@@ -1,0 +1,74 @@
+--- a/projects/ds_ignition/host-engine/godot/host_client.gd
++++ b/projects/ds_ignition/host-engine/godot/host_client.gd
+@@ -139,6 +139,8 @@
+ var _android_pad_resumed := true
+ var _android_last_feedback := {}
+ var _android_last_pulse := -1000
++var _android_assistant_owns_pad := false
++var _android_resetting_assistant := false
+ var _sent_buttons := 0
+ var _pointer := PointerInput.new()
+ var _feed_silence := 0.0
+@@ -1173,6 +1175,8 @@
+ 	return false
+ 
+ func _process(delta: float) -> void:
++	if _android_campaign:
++		_android_assistant_consumes_pad()
+ 	if _mp1_pause_overlay != null:
+ 		_poll_mp1_pause_menu()
+ 	if _story_resume != null and _story_time_up():
+@@ -2429,6 +2433,8 @@
+ func _send_campaign_pad() -> void:
+ 	if not _windows_hosted and not _android_campaign and not _portable_started and not _android_mp1:
+ 		return
++	if _android_campaign and _android_assistant_consumes_pad():
++		return
+ 	var trigger := 255 if _keyboard_trigger else _touch_trigger
+ 	for pressure: int in _right_triggers.values():
+ 		trigger = maxi(trigger, pressure)
+@@ -2533,6 +2539,27 @@
+ 	_right_triggers.clear()
+ 	_send_campaign_pad()
+ 
++func _android_assistant_consumes_pad() -> bool:
++	if not _android_campaign or _original == null:
++		return false
++	if _android_resetting_assistant:
++		return true
++	if not _original.has_method("assistantConsumesPad") and (not _original.has_method("has_java_method")
++			or not _original.has_java_method("assistantConsumesPad")):
++		return false
++	var held: bool = _original.assistantConsumesPad()
++	if held and not _android_assistant_owns_pad:
++		_android_assistant_owns_pad = true
++		_android_resetting_assistant = true
++		# The activity has already sent a neutral pad. Do not replay stale state
++		# through the touch overlay's synchronous changed signal during reset.
++		_campaign_pad = Vector4i.ZERO
++		_campaign_left_trigger = 0
++		_reset_buttons()
++		_android_resetting_assistant = false
++	_android_assistant_owns_pad = held
++	return held
++
+ func _stop_android_feedback() -> void:
+ 	_android_last_feedback.clear()
+ 
+@@ -2574,6 +2601,7 @@
+ 
+ func _android_feedback_sample(course: String, generation: int, revision: int, signature: Array) -> void:
+ 	if (_original == null or _original_status != "running" or not _android_pad_focused or not _android_pad_resumed
++			or _android_assistant_owns_pad
+ 			or (_mp1_pause_overlay != null and _mp1_pause_overlay.is_menu_visible())
+ 			or generation < 0 or revision < 0):
+ 		_android_last_feedback.clear()
+@@ -2598,6 +2626,8 @@
+ 		return
+ 	get_viewport().set_input_as_handled()
+ 	if not _android_pad_focused or not _android_pad_resumed or _original_status != "running":
++		return
++	if _android_assistant_consumes_pad():
+ 		return
+ 	if _mp1_pause_overlay != null and _mp1_pause_overlay.is_menu_visible():
+ 		_clear_android_gamepad()

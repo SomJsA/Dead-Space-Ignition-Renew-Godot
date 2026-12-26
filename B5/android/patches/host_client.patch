@@ -1,0 +1,227 @@
+--- a/projects/ds_ignition/host-engine/godot/host_client.gd
++++ b/projects/ds_ignition/host-engine/godot/host_client.gd
+@@ -135,6 +135,10 @@
+ var _buttons := 0
+ var _keyboard_buttons := 0
+ var _controller_buttons: Dictionary = {}
++var _android_pad_focused := true
++var _android_pad_resumed := true
++var _android_last_feedback := {}
++var _android_last_pulse := -1000
+ var _sent_buttons := 0
+ var _pointer := PointerInput.new()
+ var _feed_silence := 0.0
+@@ -541,10 +545,10 @@
+ 		# Android plugin methods are registered on JNISingleton, outside Object.has_method().
+ 		if plugin.has_method("readHardwareRoomVisualState") or (plugin.has_method("has_java_method")
+ 				and plugin.has_java_method("readHardwareRoomVisualState")):
+-			source = func() -> Variant: return plugin.readHardwareRoomVisualState()
++			source = func() -> Variant: return _android_room_feedback(plugin.readHardwareRoomVisualState())
+ 		elif plugin.has_method("readHardwareRoomState") or (plugin.has_method("has_java_method")
+ 				and plugin.has_java_method("readHardwareRoomState")):
+-			source = func() -> Variant: return plugin.readHardwareRoomState()
++			source = func() -> Variant: return _android_room_feedback(plugin.readHardwareRoomState())
+ 	room.bind_room_state(seat, source)
+ 	_mp1_seat = seat
+ 	_mp1 = room
+@@ -882,6 +886,8 @@
+ 		_refresh_host_controls()
+ 	if _android_pad != null:
+ 		_sync_touch_layout(view, ready, opening, paused)
++	if _android_campaign:
++		_android_campaign_feedback(view, course, ready and not opening and not paused)
+ 	if not _campaign_independent and view != "frontend" and not ready and not opening:
+ 		$State.text = "Preparing minigame"
+ 
+@@ -2109,8 +2115,13 @@
+ 	_send_buttons()
+ 
+ func _reset_buttons() -> void:
++	_stop_android_feedback()
+ 	if _android_pad != null:
+ 		_android_pad.clear()
++	_touch_pad_buttons = 0
++	_touch_pad_stick = Vector2.ZERO
++	_touch_trigger = 0
++	_touch_left_trigger = 0
+ 	_buttons = 0
+ 	_mp1_menu_buttons = 0
+ 	_keyboard_buttons = 0
+@@ -2152,7 +2163,7 @@
+ 		_left_triggers.erase(device)
+ 		_controller_buttons.erase(device)
+ 		_left_sticks.erase(device)
+-		_send_campaign_pad()
++		_send_buttons()
+ 
+ func _start_story_resume(node: String, event: String, external_loading := false,
+ 		budget_ms := CampaignResume.TIME_LIMIT_MS) -> void:
+@@ -2422,7 +2433,7 @@
+ 	for pressure: int in _right_triggers.values():
+ 		trigger = maxi(trigger, pressure)
+ 	var left_trigger := _touch_left_trigger
+-	if _android_campaign or _portable_campaign:
++	if _android_campaign or _android_mp1 or _portable_campaign:
+ 		for pressure: int in _left_triggers.values():
+ 			left_trigger = maxi(left_trigger, pressure)
+ 	var stick := _strongest_left_stick()
+@@ -2462,7 +2473,7 @@
+ 
+ func _uses_left_stick() -> bool:
+ 	# The Android plugin exposes callable methods through its bridge without listing them in has_method().
+-	return _windows_campaign or _portable_started or _android_mp1 or (_trace_route != null and (_windows_hosted or _original != null)) or (
++	return _windows_campaign or _portable_started or _android_campaign or _android_mp1 or (_trace_route != null and (_windows_hosted or _original != null)) or (
+ 		_original != null and _original.has_method("setOriginalLeftStick"))
+ 
+ func _strongest_left_stick() -> Vector2i:
+@@ -2514,7 +2525,94 @@
+ 			[remove, _pointer.cursor.x, _pointer.cursor.y])
+ 	_selected_tool = -1
+ 
++func _clear_android_gamepad() -> void:
++	_stop_android_feedback()
++	_controller_buttons.clear()
++	_left_sticks.clear()
++	_left_triggers.clear()
++	_right_triggers.clear()
++	_send_campaign_pad()
++
++func _stop_android_feedback() -> void:
++	_android_last_feedback.clear()
++
++func _android_campaign_feedback(view: String, course: String, active: bool) -> void:
++	if not active or _story_resume != null or _story_warm_reloading:
++		_android_last_feedback.clear()
++		return
++	var event: Dictionary
++	var signature := []
++	match view:
++		"trace_route":
++			event = _trace_route.last_event
++			var actors: Array = event.get("actors", [])
++			if actors.is_empty():
++				return
++			var player: Dictionary = actors[0]
++			if player.has("tool_b_count"):
++				signature.append(int(player.tool_b_count))
++		"system_override":
++			event = _system_override.board_view.latest
++			for actor: Dictionary in event.get("actors", []):
++				if actor.group == 3:
++					signature.append(actor.id)
++			signature.sort()
++		"hardware_crack":
++			event = _windows_act13 if course == "hardwarecrack/hack_1_3.crack" else _campaign_event
++			for tool: Vector3i in event.get("tools", []):
++				signature.append(tool.x)
++		_:
++			_android_last_feedback.clear()
++			return
++	_android_feedback_sample(course, int(event.get("generation", -1)), int(event.get("revision", -1)), signature)
++
++func _android_room_feedback(raw: Variant) -> Variant:
++	if raw is PackedInt32Array and raw.size() >= 13 and _mp1_seat in [1, 2] and raw[1] == _mp1_seat:
++		var first := 3 + 3 * (_mp1_seat - 1)
++		_android_feedback_sample("mp1", _mp1_seat, raw[0], Array(raw.slice(first, first + 3)))
++	return raw
++
++func _android_feedback_sample(course: String, generation: int, revision: int, signature: Array) -> void:
++	if (_original == null or _original_status != "running" or not _android_pad_focused or not _android_pad_resumed
++			or (_mp1_pause_overlay != null and _mp1_pause_overlay.is_menu_visible())
++			or generation < 0 or revision < 0):
++		_android_last_feedback.clear()
++		return
++	var previous := _android_last_feedback
++	_android_last_feedback = {"course": course, "generation": generation, "revision": revision, "signature": signature}
++	if (previous.is_empty() or previous.course != course or previous.generation != generation
++			or previous.revision >= revision or previous.signature == signature):
++		return
++	var now := Time.get_ticks_msec()
++	if now - _android_last_pulse < 160:
++		return
++	_android_last_pulse = now
++	# Android's physical InputDevice ID belongs to the plugin, not the Godot joy index.
++	if _original.controllerVibrationEnabled() or _original.deviceVibrationEnabled():
++		_original.pulseFeedback(-1)
++
++func _input(event: InputEvent) -> void:
++	# Android UI focus can consume joypad presses before _unhandled_input.
++	# Route physical input once, through the existing XInput publisher.
++	if not (_android_campaign or _android_mp1) or not (event is InputEventJoypadButton or event is InputEventJoypadMotion):
++		return
++	get_viewport().set_input_as_handled()
++	if not _android_pad_focused or not _android_pad_resumed or _original_status != "running":
++		return
++	if _mp1_pause_overlay != null and _mp1_pause_overlay.is_menu_visible():
++		_clear_android_gamepad()
++		_handle_mp1_menu_input(event)
++		return
++	if _story_resume != null or _story_warm_reloading:
++		return
++	_handle_game_input(event)
++
+ func _unhandled_input(event: InputEvent) -> void:
++	if (_android_campaign or _android_mp1) and (event is InputEventJoypadButton or event is InputEventJoypadMotion):
++		return
++	_handle_game_input(event)
++
++func _handle_game_input(event: InputEvent) -> void:
+ 	if _mp1_pause_overlay != null and _mp1_pause_overlay.is_menu_visible() and _handle_mp1_menu_input(event):
+ 		get_viewport().set_input_as_handled()
+ 		return
+@@ -2532,11 +2630,11 @@
+ 			or (_original == null and not _windows_hosted and not _portable_started):
+ 		return
+ 	var handled := false
+-	if (_android_campaign or _portable_campaign) and event is InputEventJoypadMotion and event.axis == JOY_AXIS_TRIGGER_LEFT:
++	if (_android_campaign or _android_mp1 or _portable_campaign) and event is InputEventJoypadMotion and event.axis == JOY_AXIS_TRIGGER_LEFT:
+ 		_left_triggers[event.device] = roundi(clampf(event.axis_value, 0.0, 1.0) * 255)
+ 		_send_campaign_pad()
+ 		handled = true
+-	elif (_windows_campaign or _android_campaign or _portable_campaign) and event is InputEventJoypadMotion and event.axis == JOY_AXIS_TRIGGER_RIGHT:
++	elif (_windows_campaign or _android_campaign or _android_mp1 or _portable_campaign) and event is InputEventJoypadMotion and event.axis == JOY_AXIS_TRIGGER_RIGHT:
+ 		_right_triggers[event.device] = roundi(clampf(event.axis_value, 0.0, 1.0) * 255)
+ 		_send_campaign_pad()
+ 		handled = true
+@@ -2549,9 +2647,9 @@
+ 		handled = true
+ 	elif event is InputEventJoypadButton:
+ 		var mask := int(JOYPAD_BUTTONS.get(event.button_index, 0))
+-		if (_windows_campaign or _android_campaign or _portable_campaign) and event.button_index == JOY_BUTTON_RIGHT_SHOULDER:
++		if (_windows_campaign or _android_campaign or _android_mp1 or _portable_campaign) and event.button_index == JOY_BUTTON_RIGHT_SHOULDER:
+ 			mask = 0x0200
+-		elif (_android_campaign or _portable_campaign) and event.button_index == JOY_BUTTON_LEFT_SHOULDER:
++		elif (_android_campaign or _android_mp1 or _portable_campaign) and event.button_index == JOY_BUTTON_LEFT_SHOULDER:
+ 			mask = 0x0100
+ 		if mask:
+ 			var previous := int(_controller_buttons.get(event.device, 0))
+@@ -2627,12 +2725,21 @@
+ 
+ func _notification(what: int) -> void:
+ 	if what == NOTIFICATION_APPLICATION_FOCUS_OUT:
++		_android_pad_focused = false
+ 		_reset_buttons()
++	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
++		_android_pad_focused = true
++	elif what == NOTIFICATION_APPLICATION_PAUSED and (_android_campaign or _android_mp1):
++		_android_pad_resumed = false
++		_reset_buttons()
++	elif what == NOTIFICATION_APPLICATION_RESUMED:
++		_android_pad_resumed = true
+ 	elif what == NOTIFICATION_APPLICATION_PAUSED and OS.get_name() == "iOS" and _portable_started:
+ 		_stop_portable_campaign("stopped")
+ 		$State.text = "Session stopped in the background. Reopen to continue."
+ 
+ func _exit_tree() -> void:
++	_stop_android_feedback()
+ 	if not _camera_packet.is_empty():
+ 		RenderingServer.global_shader_parameter_set("act13_camera_delta", Projection.IDENTITY)
+ 	if _original != null:
+@@ -2884,6 +2991,7 @@
+ 	if not _mp1_pause_overlay.is_hidden():
+ 		return
+ 	_mp1_pause_overlay.open_leave_confirm()
++	_clear_android_gamepad()
+ 	_mp1_menu_owns_touch = true
+ 	_refresh_host_controls()
+ 	print("HLEIG_MP1_MENU open reason=touch seat=%d" % _mp1_seat)

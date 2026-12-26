@@ -1,0 +1,40 @@
+{
+  "baseline_ipa": "56707c1c5cc5189ef5bf594c21f4c052816a0b9da3d211e7c56a4f42a916dc7e",
+  "baseline_pck": "5b8f0e31c3b1e27a40a52ed6345593fc95b67e943a1bd3b6ea74f790cdfc1f79",
+  "control_objects": {
+    "libds_ignition.a/hosted_input.o": "7c9816e5dc24ae1eb17b511cc56137a3f9c2105d907696e98fc335ca9b2511e2",
+    "libhleig_act13_extension.a/godot_state_extension.o": "c380f16e5936d349768255f4bf2478f44b33025c69f3f8ed0bf6fb4b891bd6e2"
+  },
+  "godot_4_7_2_expected_gdc": {
+    "act13_state_feed.gdc": "e07d0999f786e8fef9248ae5ced7da00afab4735b8e4f0d0c448c1e455acd67a",
+    "host_client.gdc": "cff7fbf3c5211a119e5e81aa6d8c36c3fb3cd9cbf4ba450caa0ee179e556ded0",
+    "ios_lan_debug.gdc": "55fe4cbf35c38597b8703ca627286929804d8f7608064c04d561e800d39aa9a1"
+  },
+  "sources": {
+    "act13_state_feed.gd": {
+      "after": "eb1678da74df40ec05287f60d145d4ad8999a41321049d88e0cdac933ebc723b",
+      "before": "78413df88e1704c77e65f8fcee1e4cafe63fc35d98a77dadedff93439a45fdf2",
+      "bytes": 16289
+    },
+    "godot_state_extension.cpp": {
+      "after": "dba69038f20f325d57421aaea43fb369d0cc89d180a76ffd018a2a635516701c",
+      "before": "34e3843d59d9c1929e178b32c61ba54e62d547469a2ba7f3738938a24154bdf1",
+      "bytes": 50329
+    },
+    "host_client.gd": {
+      "after": "89f05934f24112d26bacc622c2d32b563d99a3f39ee6c6b5560341969cec1dcd",
+      "before": "0d7495c121ed71996c6fb96c0b097e0508a229fa537a0f3ec3e1ab3d53275396",
+      "bytes": 118654
+    },
+    "hosted_input.cpp": {
+      "after": "d3ce5a4023c1092989909b8c1042fc15aa49bdac941ae5ff15104339f047d4f2",
+      "before": "535a237cedc0d7d82c9ed9c1963e5937d4f43d060d152fbe094c8e0aae406762",
+      "bytes": 8417
+    },
+    "ios_lan_debug.gd": {
+      "after": "753550bbbb21d8ef6e559383988274c262c6a777cd5aa3e8c45696aa79582cbc",
+      "before": "fab88689c9ad620daf07c483d91a6254c680c9f542ad5ddd0d33b2de6c583b4c",
+      "bytes": 34410
+    }
+  }
+}

@@ -1,0 +1,92 @@
+--- a/ios_lan_debug.gd
++++ b/ios_lan_debug.gd
+@@ -799,6 +799,47 @@
+ var _menu_locked := {}
+ var _feedback_tick := -100
+ var _rumbling_pad := -1
++var _active_pad := -1
++var _motor_sequence := -1
++var _feedback_focused := true
++var _discard_next_sample := false
++
++func note_pad_input(device: int) -> void:
++	if _active_pad != device:
++		stop_feedback()
++		_active_pad = device
++
++func poll_feedback(sample: Dictionary, allow_output: bool) -> void:
++	if sample.is_empty():
++		stop_feedback()
++		return
++	var seq := int(sample.seq)
++	if not _feedback_focused or not allow_output or not _in_game or _cold_relaunch_required \
++			or not _controller_feedback.button_pressed or _discard_next_sample:
++		stop_feedback()
++		_motor_sequence = seq
++		_discard_next_sample = false
++		return
++	if seq == _motor_sequence:
++		return
++	_motor_sequence = seq
++	var left := int(sample.left)
++	var right := int(sample.right)
++	if left == 0 and right == 0:
++		stop_feedback()
++		return
++	var connected := Input.get_connected_joypads()
++	var device := _active_pad
++	if not connected.has(device):
++		if connected.size() != 1:
++			stop_feedback()
++			return
++		device = connected[0]
++	if _rumbling_pad != device:
++		stop_feedback()
++	# Right is the weak motor. Bound each request if the guest omits its stop.
++	Input.start_joy_vibration(device, float(right) / 65535.0, float(left) / 65535.0, 0.6)
++	_rumbling_pad = device
+ 
+ func _configure_feedback(box: VBoxContainer) -> void:
+ 	var choices := HBoxContainer.new()
+@@ -832,18 +873,13 @@
+ 	if not _controller_feedback.button_pressed:
+ 		stop_feedback()
+ 
+-func pulse_feedback(device: int) -> void:
+-	if not _in_game or _cold_relaunch_required:
++func pulse_feedback(_device: int) -> void:
++	if not _feedback_focused or not _in_game or _cold_relaunch_required:
+ 		return
+ 	var now := Time.get_ticks_msec()
+ 	if now - _feedback_tick < 100:
+ 		return
+ 	_feedback_tick = now
+-	if device >= 0 and _controller_feedback.button_pressed and Input.get_connected_joypads().has(device):
+-		if _rumbling_pad != device:
+-			stop_feedback()
+-		_rumbling_pad = device
+-		Input.start_joy_vibration(device, 0.35, 0.25, 0.042)
+ 	if _device_feedback.button_pressed:
+ 		Input.vibrate_handheld(42)
+ 
+@@ -856,6 +892,8 @@
+ 	if not connected:
+ 		_menu_axis.erase(device)
+ 		_menu_locked.erase(device)
++		if device == _active_pad:
++			_active_pad = -1
+ 		if device == _rumbling_pad:
+ 			_rumbling_pad = -1
+ 
+@@ -863,7 +901,11 @@
+ 	if what == NOTIFICATION_APPLICATION_FOCUS_OUT or what == NOTIFICATION_APPLICATION_PAUSED:
+ 		_menu_locked.clear()
+ 		_menu_axis.clear()
++		_feedback_focused = false
++		_discard_next_sample = true
+ 		stop_feedback()
++	elif what == NOTIFICATION_APPLICATION_FOCUS_IN:
++		_feedback_focused = true
+ 
+ func _handoff_input() -> void:
+ 	_menu_locked.clear()

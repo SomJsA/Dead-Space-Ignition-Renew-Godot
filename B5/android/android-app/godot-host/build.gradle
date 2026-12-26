@@ -1,0 +1,428 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python' version '17.2.0'
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.13'
+        pyc { src = false }
+    }
+    sourceSets {
+        main {
+            srcDir(rootProject.file('app/src/main/python'))
+        }
+    }
+}
+
+def lanTest = providers.gradleProperty('hleigLanTest').isPresent()
+def campaignHost = providers.gradleProperty('hleigAndroidCampaign').isPresent()
+
+def godotStage = layout.buildDirectory.dir('generated/client')
+def sharedSourceStage = layout.buildDirectory.dir('generated/shared-sources')
+def nativeStage = providers.gradleProperty('hleigGodotNative')
+def calibration = providers.gradleProperty('hleigAct13Fixture')
+def cameraCalibration = providers.gradleProperty('hleigAct13Camera')
+def sceneCapture = providers.gradleProperty('hleigAct13SceneCapture')
+def campaignCapture = providers.gradleProperty('hleigHardwareCrackCampaign')
+def mp1Capture = providers.gradleProperty('hleigMp1BoardCapture')
+def mp1Fixed = mp1Capture.map { new File(file(it), 'fixtures/fixtures.json').isFile() }.getOrElse(false)
+def systemOverrideDisplay = providers.gradleProperty('hleigSystemOverrideDisplay')
+def originalNative = providers.gradleProperty('hleigHostedTitleNative')
+def localGodotAar = providers.gradleProperty('hleigGodotAndroidAar')
+def systemOverrideCourse = providers.gradleProperty('hleigSystemOverrideCourse')
+def traceRoute = providers.gradleProperty('hleigTraceRouteClient')
+def traceRouteMaterials = providers.gradleProperty('hleigTraceRouteMaterial')
+def projectFiles = rootProject.file('../projects/ds_ignition/host-engine/godot')
+def descriptor = rootProject.file('../projects/ds_ignition/host-engine/native/hleig_act13.gdextension')
+def arm64Libraries = ['libhleig_host_state.so', 'libhleig_act13_extension.so']
+if (campaignHost) arm64Libraries += 'libhleig_system_override_draw_feed.so'
+if (mp1Fixed) arm64Libraries += 'libhleig_mp1_fixed_reflector_feed.so'
+
+android {
+    namespace = 'com.hleig.godot.client'
+    compileSdkVersion 35
+    ndkVersion = '29.0.14206865'
+
+    defaultConfig {
+        applicationId = 'com.hleig.godot.client'
+        minSdkVersion 26
+        targetSdkVersion 35
+        versionCode 1
+        versionName '0.1'
+        manifestPlaceholders.hleigMp1LanCleartext = 'false'
+        if (campaignHost) {
+            if (lanTest || providers.gradleProperty('hleigFrancoQa').isPresent()) {
+                applicationIdSuffix lanTest ? '.campaign.lanqa' : '.campaign.francoqa'
+            } else {
+                applicationId = providers.gradleProperty('hleigLegacyIdentity').isPresent()
+                        ? 'com.hleig.godot.client.campaign' : 'org.somjs.hleig.godot'
+            }
+            versionCode providers.gradleProperty('hleigVersionCode').getOrElse('2').toInteger()
+            versionName '0.2'
+        } else if (systemOverrideCourse.isPresent()) {
+            applicationIdSuffix '.systemoverride'
+        } else if (traceRoute.isPresent()) {
+            applicationIdSuffix '.traceroute'
+        } else if (calibration.isPresent()) {
+            applicationIdSuffix '.calibration'
+        } else if (originalNative.isPresent()) {
+            applicationIdSuffix '.hosted'
+        }
+        // Private build, separate from store, development and earlier LAN QA slots.
+        applicationId = 'org.somjs.hleig.godot.beta'
+        versionName = '0.4.0-beta.5'
+        versionCode = 68
+        buildConfigField 'boolean', 'HLEIG_ROOM_AUDIT', providers.gradleProperty('hleigRoomAudit').isPresent().toString()
+        buildConfigField 'boolean', 'CAMPAIGN', campaignHost.toString()
+        buildConfigField 'boolean', 'HAS_LAN_ROOM', (campaignHost && mp1Capture.isPresent()).toString()
+        buildConfigField 'boolean', 'HOSTED_ORIGINAL', originalNative.isPresent().toString()
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    androidResources {
+        ignoreAssetsPattern '!.svn:!.git:!.gitignore:!.ds_store:!*.scc:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
+
+    sourceSets {
+        main {
+            assets.srcDir(godotStage.map { it.dir('assets') })
+            assets.srcDir(rootProject.file('franco-data/assets'))
+            jniLibs.srcDir(godotStage.map { it.dir('jniLibs') })
+            res.srcDir(rootProject.file('../branding/android/res'))
+            java.srcDir(sharedSourceStage)
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+def stageGodotClient = tasks.register('stageGodotClient', Sync) {
+    into(godotStage)
+    inputs.property('systemOverrideCourse', systemOverrideCourse.orElse(''))
+    inputs.property('traceRouteClient', traceRoute.isPresent())
+    from(projectFiles) {
+        include 'project.godot', 'host_client.gd', 'host_client.tscn', 'xinput_touch_overlay.gd', 'campaign_resume.gd',
+                'act13_state_feed.gd', 'act13_intro_composition.gd', 'act13_render_preparation.gd', 'act13_world_rays.gd', 'act13_captured_geometry.gd', 'act13_pointer_input.gd',
+                'act13_mirrors.gd', 'act13_mirror_optics.gd', 'act13_beam_flares.gd', 'act13_particles.gd', 'act13_receivers.gd', 'act13_hud_tools.gd',
+                'act13_cabinet_calibration.gd', 'act13_board_backing.gd', 'hardware_crack_components.gd',
+                'hardware_crack_component_details.gd', 'hardware_crack_component_details.gdshader',
+                'hardware_crack_reflective_needle.gdshader', 'hardware_crack_untextured_stands.gdshader',
+                'act13_board_shafts.gd', 'act13_board_light_field.gd', 'act13_board_light.gdshader', 'act13_render_space.gdshaderinc',
+                'act13_receiver_normals.gd', 'act13_receiver_normals.gdshader',
+                'act13_shaft_coverage.gd', 'act13_shaft_coverage.gdshader',
+                'act13_device_glints.gd', 'act13_device_glints.gdshader',
+                'hardware_crack_scene_state.gd', 'hardware_crack_campaign_view.gd', 'hardware_crack_component_camera.gd',
+                'hardware_crack_ordered_effects.gd', 'hardware_crack_cursor.gd', 'windows_frontend_canvas.gd', 'mp1_hmd_packet.gd', 'mp1_room_view.gd', 'mp1_pause_overlay.gd',
+                'act13_live_bloom.gd', 'act13_bloom_pass.gdshader', 'act13_bloom_emission.gdshader',
+                'act13_composition.gdshader'
+        include 'trace_route_*.gd', 'trace_route_*.gdshader', 'trace_route_*.gdshaderinc',
+                'trace_route_*.tscn', 'system_override_*.gd', 'system_override_*.gdshader',
+                'system_override_*.gdshaderinc', 'system_override_*.tscn',
+                'hardware_crack_*.gd', 'hardware_crack_*.gdshader'
+        exclude 'system_override_verify_*'
+        if (systemOverrideCourse.isPresent()) {
+            filesMatching('project.godot') {
+                filter { line ->
+                    line.startsWith('run/main_scene=') ?
+                            'run/main_scene="res://system_override_android_campaign.tscn"' : line
+                }
+            }
+        } else if (calibration.isPresent()) {
+            include 'act13_feed_replay.gd', 'act13_mobile_calibration.gd',
+                    'act13_mobile_calibration.tscn'
+            filesMatching('project.godot') {
+                filter { line ->
+                    line.startsWith('run/main_scene=') ?
+                            'run/main_scene="res://act13_mobile_calibration.tscn"' : line
+                }
+            }
+        }
+        into 'assets'
+    }
+    from(descriptor) { into 'assets' }
+    if (mp1Fixed) {
+        from(projectFiles) {
+            include 'mp1_fixed_reflector_feed.gdextension'
+            into 'assets'
+        }
+    }
+    from({ file(nativeStage.getOrElse('missing-native-stage')) }) {
+        include arm64Libraries
+        into 'jniLibs/arm64-v8a'
+    }
+    if (originalNative.isPresent()) {
+        from({ file(originalNative.get()) }) {
+            include 'libmain.so', 'librex*.so', 'libSDL3.so', 'libc++_shared.so', 'libTracyClient.so'
+            exclude 'librexgpu-xenos-vulkan.so', 'librexui-sdl3.so', 'librexapu-sdl3.so', 'librexhid-sdl3.so'
+            into 'jniLibs/arm64-v8a'
+        }
+    }
+    if (calibration.isPresent()) {
+        from({ file(calibration.get()) }) {
+            rename { 'act13_fixture.json' }
+            into 'assets'
+        }
+    }
+    if (cameraCalibration.isPresent()) {
+        from({ file(cameraCalibration.get()) }) {
+            rename { 'act13_camera.json' }
+            into 'assets'
+        }
+    }
+    if (sceneCapture.isPresent()) {
+        from({ file(sceneCapture.get()) }) {
+            include 'act13-original-geometry.glb', 'geometry-manifest.json',
+                    'texture-manifest.json', 'fore_*.dds', 'original-backdrop.png', 'backdrop-manifest.json',
+                    'bloom-manifest.json', 'present-gamma.bin', 'camera-reference.json',
+                    'board-backing.json', 'board-backing.glb',
+                    'board-cover.json', 'board-cover.glb', 'board-cover-wide.json', 'board-cover-wide.glb',
+                    'board-emitters.json', 'board-emitters.glb',
+                    'board-receiver-shells.json', 'board-receiver-shells.glb', 'board-focus.dds',
+                    'board-emitter-indicators.json', 'board-emitter-indicators.glb',
+                    'beam-flares.json', 'beam-flares.glb', 'beam-flare-*.dds',
+                    'particles/particle-textures.json', 'particles/particle-*.dds',
+                    'board-pcb-reflection.json', 'board-pcb-reflection.rgba',
+                    'board-cell-reflection.json', 'board-cell-reflection.rgba',
+                    'component-lighting.json', 'component-lighting.glb',
+                    'component-reflection.json', 'component-reflection.rgba',
+                    'components/component-draws.json', 'components/component-draws.glb', 'components/component_*.dds',
+                    'component_details/wire-catalogue.json', 'component_details/components.glb', 'component_details/detail_*.dds',
+                    'receivers/receiver-optics.json', 'receivers/receiver-optics.glb',
+                    'receivers/receiver_*.dds',
+                    'receivers/receiver-projectors.json', 'receivers/receiver-projectors.glb',
+                    'receivers/receiver-projector-*.dds',
+                    'receivers/receiver-glyph-*.dds',
+                    'hud/hud-tools.json', 'hud/hud-tools.glb', 'hud/hud_*.dds',
+                    'hud/hud-tool-icons.json', 'hud/hud-tool-icons.glb', 'hud/tool_icon_*.dds',
+                    'intro-atlas/atlas.json', 'intro-atlas/*.blocks',
+                    'cabinet/cabinet.json', 'cabinet/cabinet-mask.dds', 'cabinet/cabinet-stripes.dds',
+                    'mirror/mirror-manifest.json', 'mirror/mirror.glb', 'mirror/fore_*.dds',
+                    'mirror/mirror-material.json', 'mirror/mirror-material.glb',
+                    'mirror/mirror-detail-*.dds', 'mirror/mirror-environment-*.rgba',
+                    'mirror/mirror-optics.json', 'mirror/mirror-optics.glb', 'mirror/mirror-optic-*.dds'
+            into 'assets/act13_capture'
+        }
+    }
+    if (campaignHost) {
+        from(projectFiles) {
+            include 'system_override_draw_feed.gdextension'
+            into 'assets'
+        }
+        from({ file(systemOverrideDisplay.getOrElse('missing-system-override-display')) }) {
+            exclude '**/*.uid', '**/*.import'
+            into 'assets/system-override-display'
+        }
+    }
+    if (campaignCapture.isPresent()) {
+        from({ file(campaignCapture.get()) }) {
+            include 'boards.json', '*/board-export-proof.json', '*/board-backing.json', '*/board-backing.glb',
+                    '*/backdrop-manifest.json', '*/original-backdrop.png',
+                    '*/hud/hud-tools.json', '*/hud/hud-tools.glb', '*/hud/hud_*.dds',
+                    '*/hud/hud-tool-icons.json', '*/hud/hud-tool-icons.glb', '*/hud/tool_icon_*.dds',
+                    '*/cabinet/cabinet.json', '*/cabinet/cabinet-*.dds',
+                    '*/fore_*.dds', '*/board-pcb-reflection.json', '*/board-pcb-reflection.rgba',
+                    '*/board-cell-reflection.json', '*/board-cell-reflection.rgba',
+                    '*/fixtures/fixtures.json', '*/fixtures/fixtures.glb', '*/fixtures/device-*.dds',
+                    '*/mixed-particles/pack.sha256', '*/mixed-particles/particle-textures.json',
+                    '*/mixed-particles/particle-*.dds'
+            into 'assets/hardware_crack_campaign'
+        }
+    }
+    if (mp1Capture.isPresent()) {
+        from({ file(mp1Capture.get()) }) {
+            include 'board-export-proof.json', 'board-backing.json', 'board-backing.glb',
+                    'fore_*.dds', 'board-pcb-reflection.json', 'board-pcb-reflection.rgba',
+                    'board-cell-reflection.json', 'board-cell-reflection.rgba',
+                    'fixtures/fixtures.json', 'fixtures/fixtures.glb', 'fixtures/device-*.dds',
+                    'focus/board-focus-green.dds', 'focus/board-focus-red.dds',
+                    'receivers/fixtures.json', 'receivers/fixtures.glb', 'receivers/device-*.dds'
+            into 'assets/hardware_crack_mp1'
+        }
+    }
+    if (traceRouteMaterials.isPresent()) {
+        from({ file(traceRouteMaterials.get()) }) {
+            include 'scene-bindings.json', 'scene-*.glb', 'scene-*.dds', 'scene-*.rgba',
+                    'scene-cabinet-progress.json', 'scene-cabinet-track.json', 'scene-field-signs.json',
+                    'scene-hud-counter.json',
+                    'live-rail.json', 'scan-mask.png', 'track-reference.dds',
+                    'background/atlases.json', 'background/*.dds'
+            into 'assets/trace-route-material'
+        }
+    }
+    doFirst {
+        if (campaignHost && (!originalNative.isPresent() || !campaignCapture.isPresent() ||
+                !traceRouteMaterials.isPresent() || !systemOverrideDisplay.isPresent() ||
+                !file(systemOverrideDisplay.get()).isDirectory())) {
+            throw new GradleException('Android campaign requires original runtime and all three display resource sets')
+        }
+        if (campaignHost) {
+            def spikeAtlas = new File(file(systemOverrideDisplay.get()), 'cursor-pulse.dds')
+            def expectedDigest = '3707cfeb382ed8f353f0cd6a709d5528d58e5992118a43abc6819a0b0c50e00f'
+            if (!spikeAtlas.isFile() || java.security.MessageDigest.getInstance('SHA-256')
+                    .digest(spikeAtlas.bytes).encodeHex().toString() != expectedDigest) {
+                throw new GradleException('Android campaign requires the verified cursor-pulse.dds in hleigSystemOverrideDisplay')
+            }
+        }
+        if (campaignHost && !file("${traceRouteMaterials.get()}/background/atlases.json").isFile()) {
+            throw new GradleException('Android campaign requires its Trace Route background atlas manifest')
+        }
+        if (campaignHost && ['scene-hud-counter.json', 'scene-hud-counter.dds'].any {
+            !file("${traceRouteMaterials.get()}/${it}").isFile()
+        }) {
+            throw new GradleException('Android campaign requires its Trace Route HUD counter atlas and manifest')
+        }
+        if (mp1Capture.isPresent() && (!originalNative.isPresent() || !sceneCapture.isPresent() ||
+                ['board-export-proof.json', 'board-backing.json', 'board-backing.glb'].any {
+                    !new File(file(mp1Capture.get()), it).isFile()
+                })) {
+            throw new GradleException('hleigMp1BoardCapture requires local original mp_test1 backing and component imports')
+        }
+        if (mp1Capture.isPresent() && !new File(file(sceneCapture.get()), 'board-focus.dds').isFile()) {
+            throw new GradleException('Hardware Crack MP1 requires board-focus.dds in hleigAct13SceneCapture')
+        }
+        if (mp1Capture.isPresent() && ['focus/board-focus-green.dds', 'focus/board-focus-red.dds'].any {
+            !new File(file(mp1Capture.get()), it).isFile()
+        }) {
+            throw new GradleException('Hardware Crack MP1 requires both original room focus atlases')
+        }
+        if (systemOverrideCourse.isPresent() &&
+                (!originalNative.isPresent() || calibration.isPresent() || cameraCalibration.isPresent() ||
+                        sceneCapture.isPresent() ||
+                        !(systemOverrideCourse.get() ==~ /PacketAttack\/Hack_[A-Za-z0-9_]+\.tur/))) {
+            throw new GradleException('hleigSystemOverrideCourse requires a hosted title and a campaign PacketAttack/Hack_*.tur path')
+        }
+        if (!nativeStage.isPresent() ||
+                arm64Libraries.any { !new File(file(nativeStage.get()), it).isFile() }) {
+            throw new GradleException('Set hleigGodotNative to the Android ARM64 CMake install bin directory')
+        }
+        if (calibration.isPresent() && !file(calibration.get()).isFile()) {
+            throw new GradleException('hleigAct13Fixture must be a local paired_binary32 recall fixture')
+        }
+        if (cameraCalibration.isPresent() &&
+                (!originalNative.isPresent() || !file(cameraCalibration.get()).isFile())) {
+            throw new GradleException('hleigAct13Camera requires the hosted original and a local camera calibration')
+        }
+        if (traceRouteMaterials.isPresent() && (!originalNative.isPresent() ||
+                !new File(file(traceRouteMaterials.get()), 'scene-bindings.json').isFile())) {
+            throw new GradleException('hleigTraceRouteMaterial requires the hosted runtime and a local material bundle')
+        }
+        if (sceneCapture.isPresent() && (!cameraCalibration.isPresent() ||
+                ['act13-original-geometry.glb', 'geometry-manifest.json', 'texture-manifest.json'].any {
+                    !new File(file(sceneCapture.get()), it).isFile()
+                })) {
+            throw new GradleException('hleigAct13SceneCapture requires a camera and matching local draw capture files')
+        }
+        if (originalNative.isPresent()) {
+            if (calibration.isPresent()) {
+                throw new GradleException('The recorded fixture and hosted original modes are mutually exclusive')
+            }
+            ['libmain.so', 'librexapp.so', 'librexgpu-xenos-null.so'].each { library ->
+                if (!new File(file(originalNative.get()), library).isFile()) {
+                    throw new GradleException("The hosted runtime directory is missing ${library}")
+                }
+            }
+        }
+        if (campaignCapture.isPresent() &&
+                (!originalNative.isPresent() || !new File(file(campaignCapture.get()), 'boards.json').isFile())) {
+            throw new GradleException('hleigHardwareCrackCampaign requires the hosted runtime and a local boards.json')
+        }
+        if (campaignCapture.isPresent() && (!sceneCapture.isPresent() ||
+                ['component-reflection.json', 'component-reflection.rgba',
+                 'components/component-draws.json', 'components/component-draws.glb'].any {
+                    !new File(file(sceneCapture.get()), it).isFile()
+                })) {
+            throw new GradleException('hleigHardwareCrackCampaign uses the component catalogue and reflection from hleigAct13SceneCapture')
+        }
+    }
+    doLast {
+        if (systemOverrideCourse.isPresent()) {
+            def settings = godotStage.get().file('assets/project.godot').asFile
+            settings.append('\n[system_override]\ncourse="' + systemOverrideCourse.get() + '"\n', 'UTF-8')
+        }
+        if (campaignHost) {
+            godotStage.get().file('assets/android-campaign.cfg').asFile.setText('[campaign]\n', 'UTF-8')
+        }
+        // These staged scripts use explicit preloads and declare no global classes.
+        def classCache = godotStage.get().file('assets/.godot/global_script_class_cache.cfg').asFile
+        classCache.parentFile.mkdirs()
+        classCache.setText('list=[]\n', 'UTF-8')
+        if (traceRoute.isPresent()) {
+            godotStage.get().file('assets/trace-route-client.cfg').asFile.setText('[trace_route]\n', 'UTF-8')
+        }
+    }
+}
+
+def stageSharedSources = tasks.register('stageSharedSources', Sync) {
+    from(rootProject.file('app/src/main/java')) {
+        include 'com/hleig/xbox360/GameDataLocator.java',
+                'com/hleig/xbox360/CampaignAssistant.java',
+                'com/hleig/xbox360/ControllerFeedback.java',
+                'com/hleig/xbox360/CampaignCanvas.java',
+                'com/hleig/xbox360/CampaignCheckpoint.java',
+                'com/hleig/xbox360/CampaignMigration.java',
+                'com/hleig/xbox360/CampaignMigrationUi.java',
+                'com/hleig/xbox360/GameDataPackage.java',
+                'com/hleig/xbox360/FrancoDataManifest.java',
+                'com/hleig/xbox360/HostMovieBridge.java',
+                'com/hleig/xbox360/HostMoviePolicy.java',
+                'com/hleig/xbox360/RoomFrameAudit.java',
+                'com/hleig/xbox360/RoomFrameHttp.java',
+                'com/hleig/xbox360/LeaderboardSettings.java',
+                'com/hleig/xbox360/PlayerScores.java',
+                'com/hleig/xbox360/LeaderboardDialog.java',
+                'com/hleig/xbox360/RoomLobbyClient.java',
+                'com/hleig/xbox360/RoomLobbyDialog.java',
+                'com/hleig/xbox360/LanRoomProfile.java',
+                'com/hleig/xbox360/LanRoomSession.java',
+                'com/hleig/xbox360/LanRoomSetup.java',
+                'com/hleig/xbox360/SubtitleTrack.java',
+                'com/hleig/xbox360/UserDataPaths.java'
+    }
+    def resImports = ['**/LeaderboardDialog.java', '**/RoomLobbyDialog.java', '**/LanRoomSetup.java',
+                   '**/ControllerFeedback.java', '**/CampaignAssistant.java', '**/CampaignCanvas.java', '**/CampaignMigrationUi.java']
+    inputs.property('sharedResImports', resImports)
+    filesMatching(resImports) {
+        filter { line ->
+            line == 'package com.hleig.xbox360;' ? line + '\n\nimport com.hleig.godot.client.R;' : line
+        }
+    }
+    into(sharedSourceStage)
+}
+
+tasks.named('preBuild').configure {
+    dependsOn(stageGodotClient)
+    dependsOn(stageSharedSources)
+}
+
+dependencies {
+    if (localGodotAar.isPresent()) {
+        def aar = file(localGodotAar.get())
+        if (!aar.isFile() || !aar.name.endsWith('.aar')) {
+            throw new GradleException('hleigGodotAndroidAar must point to a local Godot 4.7.2 Android AAR')
+        }
+        implementation files(aar)
+        // A file dependency does not carry the published Godot AAR metadata.
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.1.21'
+        runtimeOnly 'androidx.documentfile:documentfile:1.1.0'
+    } else {
+        implementation 'org.godotengine:godot:4.7.2.stable'
+    }
+    implementation 'androidx.fragment:fragment:1.8.6'
+    testImplementation 'junit:junit:4.13.2'
+}
