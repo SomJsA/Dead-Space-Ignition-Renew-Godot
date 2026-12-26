@@ -5,8 +5,8 @@
   "packages": {
     "Windows": {
       "file": "HLEIG-Godot-Windows-x64-B4.zip",
-      "bytes": 265871400,
-      "sha256": "22e699fb091ad9224ba64d3c9830ed1563433432a0938502e9666686e6a1570d",
+      "bytes": 265871521,
+      "sha256": "27083169c64ef765fa6cc71b4cf9d1d763da837d0d51311606ca13944f27a26d",
       "entries": 2490
     },
     "Android": {

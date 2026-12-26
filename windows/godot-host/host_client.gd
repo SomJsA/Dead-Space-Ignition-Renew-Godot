@@ -919,6 +919,12 @@ func _process(delta: float) -> void:
 		if _status_elapsed >= 0.25:
 			_status_elapsed = 0.0
 			_show_original_status(WINDOWS_TITLE_STATUS[_feed.windows_title_phase()])
+			# A Windows LAN match owns a separate game process. The launcher
+			# restores the lobby only after that process has exited.
+			if _mp1 != null and _original_status in ["stopped", "failed"]:
+				set_process(false)
+				get_tree().quit(0 if _original_status == "stopped" else 1)
+				return
 	if _mp1 != null:
 		if _mp1.pull(_feed):
 			$State.text = "Hardware Crack · Seat %d" % _mp1_seat
