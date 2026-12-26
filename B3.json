@@ -1,9 +1,0 @@
-{
-  "edition": "Godot",
-  "inherits": "HLEIG-Godot-Windows-x64-LAN-Test-Build-1.zip",
-  "program_base_sha256": "fc7fada4f71f125ec2199e430b17c0d674e953f0b22542bd6da3d408a86d5964",
-  "source_base_sha256": "abed68ea6b7d7cc94b918c2102bf890b0adc673c6bdefd03b2013c8de5eccdaf",
-  "launcher_sha256": "58ff36b2cf8a9742045804f4cf8f348be9150b352e9539648ff62e5712759d26",
-  "files": 2130,
-  "program_sha256": "e922055b61f39f5487cebf5113b9fa5888f91df4edd13636aa80ee77cc691126"
-}

@@ -1,0 +1,21 @@
+[configuration]
+entry_symbol = "hleig_act13_extension_init"
+compatibility_minimum = "4.5"
+
+[libraries]
+windows.x86_64 = "res://bin/hleig_act13_extension.dll"
+windows.arm64 = "res://bin/hleig_act13_extension.dll"
+android.arm64 = "res://bin/libhleig_act13_extension.so"
+macos.arm64 = "res://bin/libhleig_act13_extension.dylib"
+macos.x86_64 = "res://bin/libhleig_act13_extension.dylib"
+linux.x86_64 = "res://bin/libhleig_act13_extension.so"
+linux.arm64 = "res://bin/libhleig_act13_extension.so"
+
+[dependencies]
+windows.x86_64 = { "res://bin/hleig_host_state.dll": "" }
+windows.arm64 = { "res://bin/hleig_host_state.dll": "" }
+android.arm64 = { "res://bin/libhleig_host_state.so": "" }
+macos.arm64 = { "res://bin/libhleig_host_state.dylib": "" }
+macos.x86_64 = { "res://bin/libhleig_host_state.dylib": "" }
+linux.x86_64 = { "res://bin/libhleig_host_state.so": "" }
+linux.arm64 = { "res://bin/libhleig_host_state.so": "" }

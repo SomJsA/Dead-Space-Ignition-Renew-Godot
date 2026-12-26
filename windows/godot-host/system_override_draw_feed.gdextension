@@ -1,0 +1,8 @@
+[configuration]
+entry_symbol = "hleig_system_override_draw_feed_init"
+compatibility_minimum = "4.5"
+
+[libraries]
+android.arm64 = "res://bin/libhleig_system_override_draw_feed.so"
+windows.debug.x86_64 = "res://bin/hleig_system_override_draw_feed.dll"
+windows.release.x86_64 = "res://bin/hleig_system_override_draw_feed.dll"

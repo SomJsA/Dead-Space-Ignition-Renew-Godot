@@ -1,0 +1,22 @@
+config_version=5
+
+[application]
+config/name="Dead Space Ignition Port · Godot"
+run/main_scene="res://host_client.tscn"
+boot_splash/show_image=false
+boot_splash/bg_color=Color(0.0705882, 0.109804, 0.168627, 1)
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=720
+window/stretch/mode="canvas_items"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+
+[shader_globals]
+act13_camera_delta={
+"type": "mat4",
+"value": Projection(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+}

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lan_title">局域网联机</string>
+    <string name="lan_host">在所选网卡监听</string>
+    <string name="lan_join">按房主地址加入</string>
+    <string name="lan_port">监听端口（默认 27878）</string>
+    <string name="lan_host_address">房主 IPv4 地址或整段邀请（地址、端口和房间码）</string>
+    <string name="lan_no_adapter">未找到启用的 IPv4 网卡。</string>
+    <string name="lan_bad_address">请输入有效的 IPv4 地址和 1 到 65535 之间的端口。</string>
+    <string name="lan_approve">接受加入</string>
+    <string name="lan_wait_approval">等待房主接受。</string>
+    <string name="lan_start_error">无法打开局域网房间，请检查所选网卡、端口和游戏数据。</string>
+    <string name="room_quick_match">快速匹配（非排位）</string>
+    <string name="leaderboard_title">公网联机与排行榜</string>
+    <string name="leaderboard_custom">自定义服务器</string>
+    <string name="leaderboard_off">关闭公网连接</string>
+    <string name="leaderboard_address">自定义地址（http:// 或 https://）</string>
+    <string name="leaderboard_token">自定义服务器令牌（可选）</string>
+    <string name="leaderboard_code">数字识别码（最多绑定 5 台设备）</string>
+    <string name="leaderboard_unbind">注销本设备</string>
+    <string name="leaderboard_save">保存／绑定</string>
+    <string name="leaderboard_invalid">请输入有效的服务器地址、令牌及纯数字识别码。</string>
+    <string name="leaderboard_wait">正在连接服务器…</string>
+    <string name="leaderboard_conflict">识别码已达到设备上限，或本设备已绑定其他识别码。</string>
+    <string name="leaderboard_unavailable">无法保存更改。请检查网络及服务器版本。</string>
+    <string name="leaderboard_replace_title">替换已绑定的设备？</string>
+    <string name="leaderboard_replace_message">这个识别码已绑定 5 台设备。继续将移除最久未登录的设备，并清空该设备的排行榜成绩。</string>
+    <string name="leaderboard_replace_confirm">替换并清除成绩</string>
+</resources>

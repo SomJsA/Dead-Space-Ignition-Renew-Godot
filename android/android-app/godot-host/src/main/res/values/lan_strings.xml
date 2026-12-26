@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lan_title">Local Network Play</string>
+    <string name="lan_host">Host on selected adapter</string>
+    <string name="lan_join">Join by host address</string>
+    <string name="lan_port">Listen port (default 27878)</string>
+    <string name="lan_host_address">Host IPv4 or full invitation with port and room code</string>
+    <string name="lan_no_adapter">No active IPv4 network adapter was found.</string>
+    <string name="lan_bad_address">Enter a valid IPv4 address and port from 1 to 65535.</string>
+    <string name="lan_approve">Accept guest</string>
+    <string name="lan_wait_approval">Waiting for the host to accept.</string>
+    <string name="lan_start_error">Could not open the LAN room. Check the selected adapter, port and game data.</string>
+    <string name="room_quick_match">Quick match (unranked)</string>
+    <string name="leaderboard_title">Online play and leaderboards</string>
+    <string name="leaderboard_custom">Custom server</string>
+    <string name="leaderboard_off">Offline</string>
+    <string name="leaderboard_address">Custom server URL (http:// or https://)</string>
+    <string name="leaderboard_token">Custom server token (optional)</string>
+    <string name="leaderboard_code">Identification code (digits, up to 5 devices)</string>
+    <string name="leaderboard_unbind">Unbind this device</string>
+    <string name="leaderboard_save">Save / bind</string>
+    <string name="leaderboard_invalid">Enter a valid server URL, token and digits-only code.</string>
+    <string name="leaderboard_wait">Contacting the server…</string>
+    <string name="leaderboard_conflict">This code has reached its device limit or this device is already bound.</string>
+    <string name="leaderboard_unavailable">Could not save the change. Check the connection and server version.</string>
+    <string name="leaderboard_replace_title">Replace a bound device?</string>
+    <string name="leaderboard_replace_message">This code already has five devices. Continuing will remove the device that signed in least recently and erase that device’s leaderboard scores.</string>
+    <string name="leaderboard_replace_confirm">Replace and clear scores</string>
+</resources>

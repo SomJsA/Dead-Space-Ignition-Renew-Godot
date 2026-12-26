@@ -1,0 +1,54 @@
+{
+  "edition": "Godot",
+  "build": 4,
+  "scope": "Source changes and program inventories",
+  "packages": {
+    "Windows": {
+      "file": "HLEIG-Godot-Windows-x64-B4.zip",
+      "bytes": 265871400,
+      "sha256": "22e699fb091ad9224ba64d3c9830ed1563433432a0938502e9666686e6a1570d",
+      "entries": 2490
+    },
+    "Android": {
+      "file": "HLEIG-Godot-Android-arm64-B4.apk",
+      "bytes": 158191349,
+      "sha256": "b51e976ab7ed340702e0f9f60289b11921bba285da40065133a868273b0956be",
+      "entries": 1342
+    }
+  },
+  "native": {
+    "roomFrameLink": "32aaf572d4c3c7f59697b8797fba25f8e6d64a251b7dad4ac64aa59b612756e0",
+    "mp1Title": "fbf90b617beb92bac698021f90fb53d9f66521bc637ff7c910744777b2a0e825",
+    "mp1Null": "c4af475bc065f8e3b1098b6af6c46a748b6ab54396b6beeb72bb4739c4a7d1de",
+    "mp1NullBase": "a83aa8f8805c59f1ff1ca81e3ed71bcbabbf865a26c1d2707c9fc0909277906a",
+    "mp1WindowsRuntime": {
+      "godot-host/bin/hleig_act13_extension.dll": "f8acb57e126d3764d3f70c8ac620431db6ec48f11be03b13007d959daa17ae09",
+      "godot-host/bin/hleig_host_state.dll": "417253d1f5450ed1508a4548ed0775719e762daa687186e8b914f64e515d0664"
+    }
+  },
+  "android": {
+    "applicationId": "org.somjs.hleig.godot.beta",
+    "versionName": "0.4.0-beta.4",
+    "versionCode": 66,
+    "module": "godot-host",
+    "gradleProperties": [
+      "-Pandroid.useAndroidX=true",
+      "-PhleigGodotHost=true",
+      "-PhleigAndroidCampaign=true",
+      "-PhleigVersionCode=66",
+      "-PhleigGodotNative=<hleigGodotNative>",
+      "-PhleigHostedTitleNative=<hleigHostedTitleNative>",
+      "-PhleigAct13Camera=<hleigAct13Camera>",
+      "-PhleigAct13SceneCapture=<hleigAct13SceneCapture>",
+      "-PhleigHardwareCrackCampaign=<hleigHardwareCrackCampaign>",
+      "-PhleigMp1BoardCapture=<hleigMp1BoardCapture>",
+      "-PhleigTraceRouteMaterial=<hleigTraceRouteMaterial>",
+      "-PhleigSystemOverrideDisplay=<hleigSystemOverrideDisplay>",
+      "-PhleigCampaignPreviews=<hleigCampaignPreviews>",
+      "-PhleigCampaignIcons=<hleigCampaignIcons>"
+    ],
+    "saveProcess": "org.somjs.hleig.godot.beta:campaign",
+    "librexxamSha256": "b8b71eb8a951aee0efb53e2603a2268e4bc8c4da9f0d67b20d819e0c27249118",
+    "signerCertificateSha256": "f1661a94dbb2298ba8bacd5a87494b332ec5fca849a62f5b38db6a8c8b8f7109"
+  }
+}

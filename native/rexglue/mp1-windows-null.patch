@@ -1,0 +1,481 @@
+--- a/src/gpu/xenos/campaign/hleig_hardware_crack_observer.cpp
++++ b/src/gpu/xenos/campaign/hleig_hardware_crack_observer.cpp
+@@ -25,6 +25,7 @@
+ #include <string_view>
+ #include <rex/xenos/register.h>
+ #include "hleig_board_component_camera.h"
++#include "mp1_fixed_reflector_pose.h"
+ #include "hleig_act13_cover_pose.h"
+ #include "hleig_act13_intro_draws.h"
+ 
+@@ -192,6 +193,15 @@
+ constexpr size_t kMaxBytes = 256 * 1024;
+ constexpr size_t kStripDraws = 64;
+ constexpr size_t kDrawHeaderBytes = 368;
++constexpr uint64_t kCoreVertexShader = 0x26eba207114f06bdull;
++constexpr uint64_t kCorePixelShader = 0x7ff00074679c47fcull;
++constexpr uint32_t kCoreVertexBytes = 256;
++constexpr uint32_t kCoreIndexBytes = 96;
++constexpr size_t kCoreRecordBytes = kDrawHeaderBytes + kCoreVertexBytes + kCoreIndexBytes;
++// A zero-shader record gives readers explicit per-exchange support even without cores.
++// The four-byte zero payload satisfies the existing HMD2 reader's vertex size check.
++constexpr std::array<uint32_t, kDrawHeaderBytes / 4 + 1> kBeamMarker{
++    0x314c424du, 1, 0, 4};  // MBL1, version 1.
+ constexpr size_t kEnvelopeBytes = 16 + sizeof(hleig::board_camera::Clip);
+ static_assert(kEnvelopeBytes == 80);
+ 
+@@ -206,6 +216,8 @@
+ 
+ thread_local std::array<std::vector<OpticalDraw>, 2> draws;
+ thread_local std::array<size_t, 2> bytes{};
++thread_local std::vector<OpticalDraw> beam_cores;
++thread_local bool beam_rejected = false;
+ thread_local bool rejected = false;
+ thread_local uint32_t swap = 0;
+ thread_local bool room_was_enabled = false;
+@@ -231,39 +243,72 @@
+   const auto vs_hash = vertex_shader.GetUcodeDataHash();
+   const auto ps_hash = pixel_shader.GetUcodeDataHash();
+   const bool primary = vs_hash == 0xB1BC29980107D4D1ull && ps_hash == 0x2337FA269FB1980Bull;
+-  const bool core = vs_hash == 0x26EBA207114F06BDull && ps_hash == 0x7FF00074679C47FCull;
++  const bool core = vs_hash == kCoreVertexShader && ps_hash == kCorePixelShader;
+   const bool tint = ps_hash == 0xD338CADF65E6AE0Bull;
+   if ((!primary && !core && !tint) || !Enabled()) return;
+-  rex::gpu::draw_state::Scissor scissor{};
+-  rex::gpu::draw_state::GetScissor(regs, scissor);
+-  const auto top = scissor.offset[1];
+-  if (scissor.offset[0] || scissor.extent[0] != 1280 ||
+-      (top != 0 && top != 16) || top + scissor.extent[1] != 368) return;
+-  const auto strip = size_t(top != 0);
++  size_t strip = 0;
++  if (core) {
++    // The emittance target is half size. Its stock raw window scissor is
++    //       (0,0) -> (640,360), independent of screen clipping.
++    const auto tl = std::to_underlying(rex::xenos::Register::PA_SC_WINDOW_SCISSOR_TL);
++    const auto br = std::to_underlying(rex::xenos::Register::PA_SC_WINDOW_SCISSOR_BR);
++    if (regs[tl] != 0 || regs[br] != 0x01680280u || beam_rejected) return;
++    if (primitive != rex::xenos::PrimitiveType::kTriangleList || count != 48 ||
++        index_bytes != kCoreIndexBytes ||
++        index_endian != static_cast<uint32_t>(rex::xenos::Endian::k8in16) ||
++        beam_cores.size() >= kStripDraws - 1) {
++      beam_rejected = true;
++      return;
++    }
++  } else {
++    rex::gpu::draw_state::Scissor scissor{};
++    rex::gpu::draw_state::GetScissor(regs, scissor);
++    const auto top = scissor.offset[1];
++    if (scissor.offset[0] || scissor.extent[0] != 1280 ||
++        (top != 0 && top != 16) || top + scissor.extent[1] != 368) return;
++    strip = size_t(top != 0);
++  }
+   if (!vertex_shader.IsUcodeAnalyzed()) {
+     rex::string::StringBuffer disassembly;
+     vertex_shader.AnalyzeUcode(disassembly, {});
+   }
+   const auto& bindings = vertex_shader.GetVertexBindings();
+   if (bindings.size() != 1) {
++    if (core) {
++      beam_rejected = true;
++    } else {
++      rejected = true;
++    }
++    return;
++  }
++  const auto vertex = regs.GetVertexFetch(bindings.front().fetch_constant);
++  const uint32_t vertex_bytes = uint32_t(vertex.size) << 2;
++  if (core && (bindings.front().stride_words != 4 || vertex_bytes != kCoreVertexBytes ||
++               vertex.endian != rex::xenos::Endian::k8in32)) {
++    beam_rejected = true;
++    return;
++  }
++  if (!core && (!vertex_bytes || vertex_bytes > 128 * 1024 || index_bytes > 32768 ||
++                draws[strip].size() >= kStripDraws ||
++                bytes[0] + bytes[1] + kDrawHeaderBytes + vertex_bytes + index_bytes > kMaxBytes)) {
+     rejected = true;
+     return;
+   }
+-  const auto vertex = regs.GetVertexFetch(bindings.front().fetch_constant);
+-  const uint32_t vertex_bytes = uint32_t(vertex.size) << 2;
+-  if (!vertex_bytes || vertex_bytes > 128 * 1024 || index_bytes > 32768 ||
+-      draws[strip].size() >= kStripDraws ||
+-      bytes[0] + bytes[1] + kDrawHeaderBytes + vertex_bytes + index_bytes > kMaxBytes) {
+-    rejected = true;
++  OpticalDraw draw{};
++  draw.vertices.resize(vertex_bytes);
++  draw.indices.resize(index_bytes);
++  constexpr uint32_t kPhysicalAddressMask = 0x1FFFFFFF;
++  if (!memory.CopyFromPhysical((uint32_t(vertex.address) << 2) & kPhysicalAddressMask,
++                              std::as_writable_bytes(std::span(draw.vertices))) ||
++      (index_bytes && !memory.CopyFromPhysical(index_address & kPhysicalAddressMask,
++                                               std::as_writable_bytes(std::span(draw.indices))))) {
++    if (core) {
++      beam_rejected = true;
++    } else {
++      rejected = true;
++    }
+     return;
+   }
+-  const auto* vertices = rex::gpu::GetPhysicalForRead(memory, uint32_t(vertex.address) << 2, vertex_bytes);
+-  const auto* indices = index_bytes ? rex::gpu::GetPhysicalForRead(memory, index_address, index_bytes) : nullptr;
+-  if (!vertices || (index_bytes && !indices)) {
+-    rejected = true;
+-    return;
+-  }
+-  OpticalDraw draw{};
+   draw.metadata = {static_cast<uint32_t>(primitive), count, bindings.front().stride_words * 4,
+       vertex_bytes, index_bytes, static_cast<uint32_t>(vertex.endian), index_endian,
+       regs[std::to_underlying(rex::xenos::Register::VGT_INDX_OFFSET)]};
+@@ -271,9 +316,19 @@
+   const auto vs = std::to_underlying(rex::xenos::Register::SHADER_CONSTANT_000_X);
+   const auto ps = std::to_underlying(rex::xenos::Register::SHADER_CONSTANT_256_X);
+   for (size_t i = 0; i < draw.vs.size(); ++i) draw.vs[i] = regs[vs + i];
+-  for (size_t i = 0; i < draw.ps.size(); ++i) draw.ps[i] = regs[ps + i];
+-  draw.vertices.assign(vertices, vertices + vertex_bytes);
+-  if (indices) draw.indices.assign(indices, indices + index_bytes);
++  if (core) {
++    for (size_t i = 0; i < 4; ++i) {
++      draw.ps[i] = regs[ps + 4 * 204 + i];
++      draw.ps[4 + i] = regs[ps + 4 * 205 + i];
++      draw.ps[8 + i] = regs[vs + 4 * 255 + i];
++    }
++  } else {
++    for (size_t i = 0; i < draw.ps.size(); ++i) draw.ps[i] = regs[ps + i];
++  }
++  if (core) {
++    beam_cores.push_back(std::move(draw));
++    return;
++  }
+   bytes[strip] += kDrawHeaderBytes + vertex_bytes + index_bytes;
+   draws[strip].push_back(std::move(draw));
+ }
+@@ -281,6 +336,8 @@
+ void ResetFrame() {
+   for (auto& strip : draws) strip.clear();
+   bytes.fill(0);
++  beam_cores.clear();
++  beam_rejected = false;
+   rejected = false;
+ }
+ 
+@@ -302,8 +359,14 @@
+   if (verified_component_strips && !rejected && camera_witness.Recover(camera)) {
+     const std::lock_guard component_lock(component_mutex);
+     const uint32_t component_bytes = sizeof(ComponentHeader) + published_components.size() * sizeof(ComponentDraw);
+-    const uint32_t packet_bytes = kEnvelopeBytes + 20 + component_bytes + bytes[0] + bytes[1];
+-    if (!published_components.empty() && packet_bytes <= kMaxBytes) {
++    const size_t base_bytes = kEnvelopeBytes + 20 + component_bytes + bytes[0] + bytes[1];
++    if (!published_components.empty() && base_bytes <= kMaxBytes) {
++      const size_t beam_count = beam_cores.size() + 1;
++      const size_t beam_bytes = beam_cores.size() * kCoreRecordBytes + sizeof(kBeamMarker);
++      // An over-budget extension falls back to the complete prior packet.
++      const bool include_beam = !beam_rejected && draws[0].size() + beam_count <= kStripDraws &&
++                                beam_bytes <= kMaxBytes - base_bytes;
++      const auto packet_bytes = static_cast<uint32_t>(base_bytes + (include_beam ? beam_bytes : 0));
+       packet.reserve(packet_bytes);
+       const auto append = [&packet](const auto& values) {
+         if (values.empty()) return;
+@@ -313,21 +376,26 @@
+       append(std::array<uint32_t, 4>{kHmd2, packet_bytes, uint32_t(kEnvelopeBytes), swap});
+       append(camera);
+       append(std::array<uint32_t, 5>{kHmd1, swap, component_bytes,
+-          static_cast<uint32_t>(draws[0].size()), static_cast<uint32_t>(draws[1].size())});
++          static_cast<uint32_t>(draws[0].size() + (include_beam ? beam_count : 0)),
++          static_cast<uint32_t>(draws[1].size())});
+       const ComponentHeader header{kComponentPacketVersion,
+           static_cast<uint32_t>(published_components.size()), component_revision};
+       append(std::array{header});
+       append(published_components);
+-      for (const auto& strip : draws) {
+-        for (const auto& draw : strip) {
+-          append(draw.metadata);
+-          append(draw.shaders);
+-          append(draw.vs);
+-          append(draw.ps);
+-          append(draw.vertices);
+-          append(draw.indices);
+-        }
++      const auto append_draw = [&append](const OpticalDraw& draw) {
++        append(draw.metadata);
++        append(draw.shaders);
++        append(draw.vs);
++        append(draw.ps);
++        append(draw.vertices);
++        append(draw.indices);
++      };
++      for (const auto& draw : draws[0]) append_draw(draw);
++      if (include_beam) {
++        for (const auto& draw : beam_cores) append_draw(draw);
++        append(kBeamMarker);
+       }
++      for (const auto& draw : draws[1]) append_draw(draw);
+     }
+   }
+   ResetFrame();
+@@ -346,6 +414,71 @@
+ }
+ 
+ }  // namespace mp1
++
++namespace mp1_fixed_reflector {
++
++constexpr uint64_t kVertexShader = 0x9a67c55a42e9936dull;
++constexpr uint64_t kPixelShader = 0x43325b4e7adbdf29ull;
++constexpr uint32_t kIndices = 240;
++constexpr uint32_t kVertexDwords = 400;
++constexpr uint32_t kPhysicalAddressMask = 0x1fffffffu;
++// Original MP1 paired pivot stand: FORE vertex 0x3b3690 and index 0x3b34b0.
++constexpr uint64_t kVertexIdentity = 0x8ef904698e9c6168ull;
++constexpr uint64_t kIndexIdentity = 0xc58243c50bda7edbull;
++thread_local Frame staged;
++std::mutex pose_mutex;
++Packet latest{};
++
++void Stage(rex::IPhysicalMemory& memory, const rex::xenos::RegisterFile& regs,
++           rex::gpu::Shader& vertex_shader, rex::xenos::PrimitiveType primitive,
++           uint32_t index_count, uint32_t index_address, rex::xenos::Endian index_endian) {
++  using namespace rex;
++  if (index_count != kIndices || primitive != xenos::PrimitiveType::kTriangleList ||
++      index_endian != xenos::Endian::k8in16 || !mp1::Enabled()) return;
++
++  gpu::draw_state::Scissor scissor{};
++  gpu::draw_state::GetScissor(regs, scissor);
++  const auto top = scissor.offset[1];
++  if (scissor.offset[0] || scissor.extent[0] != 1280 ||
++      (top != 0 && top != 16) || top + scissor.extent[1] != 368) return;
++
++  if (!vertex_shader.IsUcodeAnalyzed()) {
++    rex::string::StringBuffer disassembly;
++    vertex_shader.AnalyzeUcode(disassembly, {});
++  }
++  const auto& bindings = vertex_shader.GetVertexBindings();
++  if (bindings.size() != 1 || bindings.front().stride_words != 5) return;
++  const auto vertex = regs.GetVertexFetch(bindings.front().fetch_constant);
++  if (vertex.size != kVertexDwords || (vertex.dword_0 & 3) != 3) return;
++
++  std::array<std::byte, kVertexDwords * sizeof(uint32_t)> vertices{};
++  std::array<std::byte, kIndices * sizeof(uint16_t)> indices{};
++  const auto vertex_address = (uint32_t(vertex.address) << 2) & kPhysicalAddressMask;
++  if (!memory.CopyFromPhysical(vertex_address, vertices) ||
++      XXH3_64bits(vertices.data(), vertices.size()) != kVertexIdentity ||
++      !memory.CopyFromPhysical(index_address & kPhysicalAddressMask, indices) ||
++      XXH3_64bits(indices.data(), indices.size()) != kIndexIdentity) return;
++
++  const auto vs = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
++  World world{};
++  for (size_t i = 0; i < world.size(); ++i) world[i] = regs[vs + 16 + i];
++  staged.Stage(top != 0, world);
++}
++
++void Publish(uint32_t swap) {
++  const auto packet = staged.Finish(swap);
++  staged.Clear();
++  const std::lock_guard lock(pose_mutex);
++  latest = packet;
++}
++
++void Clear() {
++  staged.Clear();
++  const std::lock_guard lock(pose_mutex);
++  latest = {};
++}
++
++}  // namespace mp1_fixed_reflector
+ 
+ using namespace hleig::particles;
+ constexpr size_t kMaxParticleMaterials = 16;
+@@ -1232,6 +1365,13 @@
+   return bytes;
+ }
+ 
++extern "C" __declspec(dllexport) uint32_t hleig_read_mp1_fixed_reflector_pose_v1(
++    uint64_t after, void* output, uint32_t capacity) {
++  using namespace mp1_fixed_reflector;
++  const std::lock_guard lock(pose_mutex);
++  return Read(latest, after, output, capacity);
++}
++
+ extern "C" __declspec(dllexport) uint32_t hleig_read_hardware_crack_particles(
+     uint64_t after, void* output, uint32_t capacity) {
+   return ReadParticles(after, output, capacity, false);
+@@ -1250,6 +1390,7 @@
+   PublishMirrorPhases();
+   PublishComponents();
+   mp1::Publish();
++  mp1_fixed_reflector::Publish(mp1::room_was_enabled ? mp1::swap : 0);
+   PublishParticles();
+ #endif
+ }
+@@ -1265,6 +1406,7 @@
+ void CampaignDrawObserver::ClearMp1Capture() {
+ #if REX_PLATFORM_WIN32
+   mp1::Clear();
++  mp1_fixed_reflector::Clear();
+ #endif
+ }
+ 
+@@ -1355,12 +1497,21 @@
+         }
+       }
+     }
+-    if (!index_buffer || index_buffer->format == xenos::IndexFormat::kInt16) {
++    const bool mp1_indexed_u16 = index_buffer && index_buffer->format == xenos::IndexFormat::kInt16;
++    const bool mp1_core_shader =
++        vertex_hash == mp1::kCoreVertexShader && pixel_hash == mp1::kCorePixelShader;
++    if (!index_buffer || mp1_indexed_u16 || mp1_core_shader) {
+       mp1::Stage(physical_memory_, *register_file_, *GetActiveVertexShader(),
+                  *pixel_shader, prim_type, index_count,
+                  index_buffer ? index_buffer->guest_base : 0,
+-                 index_buffer ? index_count * 2 : 0,
++                 mp1_indexed_u16 ? index_count * 2 : 0,
+                  index_buffer ? static_cast<uint32_t>(index_buffer->endianness) : 0);
++    }
++    if (vertex_hash == mp1_fixed_reflector::kVertexShader &&
++        pixel_hash == mp1_fixed_reflector::kPixelShader && index_buffer &&
++        index_buffer->format == xenos::IndexFormat::kInt16) {
++      mp1_fixed_reflector::Stage(physical_memory_, *register_file_, *GetActiveVertexShader(),
++          prim_type, index_count, index_buffer->guest_base, index_buffer->endianness);
+     }
+     if (pixel_hash == 0xE4188C6722825320ull) {
+       StageParticles(physical_memory_, *register_file_, vertex_hash, prim_type,
+--- a/src/gpu/xenos/null/null_command_processor.cpp
++++ b/src/gpu/xenos/null/null_command_processor.cpp
+@@ -39,6 +39,7 @@
+   const bool observed_mp1 = observes_mp1_;
+   observes_mp1_ = Mp1RoomEnabled();
+   if (!observes_campaign_ && (observes_mp1_ || observed_mp1)) {
++    ObserveSystemOverrideSwap();
+     ObserveHardwareCrackSwap();
+   }
+   if (observes_campaign_) {
+@@ -88,6 +89,7 @@
+ #if defined(HLEIG_WINDOWS_CAMPAIGN_OBSERVERS)
+   if (!observes_campaign_ && observes_mp1_ &&
+       register_file_->Get<xenos::reg::RB_MODECONTROL>().edram_mode != xenos::EDRAMMode::kCopy) {
++    ObserveSystemOverrideDraw(primitive, count, indices);
+     ObserveHardwareCrackDraw(primitive, count, indices);
+   }
+   if (observes_campaign_ && !suspend_story_draw_feed &&
+--- /dev/null
++++ b/src/gpu/xenos/campaign/mp1_fixed_reflector_pose.h
+@@ -0,0 +1,120 @@
++#ifndef HLEIG_MP1_FIXED_REFLECTOR_POSE_H_
++#define HLEIG_MP1_FIXED_REFLECTOR_POSE_H_
++
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace {
++namespace mp1_fixed_reflector {
++
++// Local MPF1 encoding. The room swap is the one used by the existing HMD reader.
++constexpr uint32_t kMagic = 0x3146504d;
++constexpr size_t kCellCount = 4;
++constexpr size_t kHeaderWords = 4;
++constexpr size_t kRecordWords = 3;
++using Packet = std::array<uint32_t, kHeaderWords + kCellCount * kRecordWords>;
++using World = std::array<uint32_t, 16>;
++static_assert(sizeof(Packet) == 64 && sizeof(float) == 4);
++static_assert(std::endian::native == std::endian::little);
++
++struct Cell {
++  uint32_t column;
++  uint32_t row;
++};
++
++// HardwareCrack/mp_test1.crack, version 7. The four verified pivot stands.
++constexpr std::array<Cell, kCellCount> kCells{{{4, 3}, {7, 3}, {4, 6}, {7, 6}}};
++constexpr float kOriginX = -19.114055f;
++constexpr float kOriginY = 15.204557f;
++constexpr float kPitch = 4.621571f;
++constexpr float kPivotZ = -0.17123136f;
++constexpr float kPositionTolerance = 0.05f;
++constexpr float kBasisTolerance = 0.002f;
++
++inline bool Near(float value, float reference, float tolerance) {
++  return std::abs(value - reference) <= tolerance;
++}
++
++class Frame {
++ public:
++  bool Stage(unsigned strip, const World& world) {
++    if (strip >= strips_.size()) return false;
++    std::array<float, 16> matrix{};
++    for (size_t i = 0; i < world.size(); ++i) {
++      matrix[i] = std::bit_cast<float>(world[i]);
++      if (!std::isfinite(matrix[i])) return false;
++    }
++    const float x = matrix[0];
++    const float y = matrix[1];
++    if (!Near(x * x + y * y, 1.0f, kBasisTolerance) ||
++        !Near(matrix[4], -y, kBasisTolerance) ||
++        !Near(matrix[5], x, kBasisTolerance) ||
++        !Near(matrix[10], 1.0f, kBasisTolerance) ||
++        !Near(matrix[15], 1.0f, kBasisTolerance) ||
++        !Near(matrix[14], kPivotZ, kPositionTolerance)) {
++      return false;
++    }
++    for (const size_t i : {2u, 3u, 6u, 7u, 8u, 9u, 11u}) {
++      if (!Near(matrix[i], 0.0f, kBasisTolerance)) return false;
++    }
++
++    for (size_t i = 0; i < kCells.size(); ++i) {
++      const auto cell = kCells[i];
++      if (!Near(matrix[12], kOriginX + kPitch * cell.column, kPositionTolerance) ||
++          !Near(matrix[13], kOriginY - kPitch * cell.row, kPositionTolerance)) {
++        continue;
++      }
++      auto& sample = strips_[strip][i];
++      if (sample.present) {
++        duplicate_ = true;
++        return false;
++      }
++      sample = {true, world};
++      return true;
++    }
++    return false;
++  }
++
++  Packet Finish(uint32_t swap) const {
++    if (!swap || duplicate_) return {};
++    Packet result{kMagic, swap, static_cast<uint32_t>(kCells.size()), 0};
++    for (size_t i = 0; i < kCells.size(); ++i) {
++      const auto& upper = strips_[0][i];
++      const auto& lower = strips_[1][i];
++      if (!upper.present || !lower.present || upper.world != lower.world) return {};
++      const size_t at = kHeaderWords + i * kRecordWords;
++      const float x = std::bit_cast<float>(upper.world[0]);
++      const float y = std::bit_cast<float>(upper.world[1]);
++      result[at] = kCells[i].column;
++      result[at + 1] = kCells[i].row;
++      result[at + 2] = std::bit_cast<uint32_t>(std::atan2(y, x));
++    }
++    return result;
++  }
++
++  void Clear() { *this = {}; }
++
++ private:
++  struct Sample {
++    bool present = false;
++    World world{};
++  };
++  std::array<std::array<Sample, kCellCount>, 2> strips_{};
++  bool duplicate_ = false;
++};
++
++inline uint32_t Read(const Packet& packet, uint64_t after, void* output, uint32_t capacity) {
++  if (after >= packet[1]) return 0;
++  const uint32_t bytes = sizeof(Packet);
++  if (output && capacity >= bytes) std::memcpy(output, packet.data(), bytes);
++  return bytes;
++}
++
++}  // namespace mp1_fixed_reflector
++}  // namespace
++
++#endif  // HLEIG_MP1_FIXED_REFLECTOR_POSE_H_

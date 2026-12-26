@@ -1,0 +1,8 @@
+[configuration]
+
+entry_symbol = "hleig_mp1_fixed_reflector_feed_init"
+compatibility_minimum = "4.7"
+
+[libraries]
+
+android.arm64 = "res://bin/libhleig_mp1_fixed_reflector_feed.so"
