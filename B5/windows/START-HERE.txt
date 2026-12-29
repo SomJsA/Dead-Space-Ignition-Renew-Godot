@@ -1,4 +1,4 @@
-﻿Dead Space Ignition Port · Windows x64 · B4
+﻿Dead Space Ignition Port · Windows x64 · godotremake · B5-W1
 邀请测试　/　Private playtest
 
 中文
@@ -11,7 +11,7 @@
 手柄振动默认开启，可在启动器单独关闭。
 从“开始战役”建档。打开“启用助手”后，按 F7 或同时按下两根摇杆展开和收起助手。剧情树可按章节浏览，
 拖动画布、用滚轮缩放，选卡片后需确认。跳转会建立独立检查点。
-两版各自记录观看进度。先看完影片、见到选项或进入小游戏，再跳转。Xbox 版跳转会重启游戏进程。
+两版各自记录观看进度。先看完影片、见到选项或进入小游戏，再跳转。
 若等待画面结束后仍在原版菜单，请用手柄继续。遇到存档异常先退出并备份，不要覆盖旧档。
 
 局域网
@@ -24,9 +24,9 @@
 在账号中心生成一次性配对码，回启动器选择“玩家账号”并连接。详见 ACCOUNT.md。
 
 备份与回退
-用“打开存档目录”备份本版资料。B4 默认目录为“文档\HLEIG\PrivateTest\Godot”
-或“文档\HLEIG\PrivateTest\Xbox”。建议保留旧程序和存档，回退时直接打开旧程序。
-反馈时请提供前端、B4、关卡、操作与截图。请隐藏邀请码、凭据及个人目录名。
+用“打开存档目录”备份本版资料。默认目录为“文档\HLEIG\PrivateTest\Godot”。
+建议保留旧程序和存档，回退时直接打开旧程序。
+反馈时请提供前端、B5-W1、关卡、操作与截图。请隐藏邀请码、凭据及个人目录名。
 
 English
 
@@ -39,7 +39,7 @@ Controller rumble is on by default. Disable it in the launcher.
 Choose Play campaign to create a save. Enable the assistant, then press F7 or click both sticks to toggle it.
 The story tree supports chapter selection, dragging and wheel zoom. Confirm a card to start
 a separate checkpoint. Each edition tracks its own history. Watch a film, reach a choice or
-enter a minigame to unlock it. Xbox restarts the game process for a jump. If the loading screen
+enter a minigame to unlock it. If the loading screen
 clears at a game menu, continue manually with the controller. Back up before changing saves.
 
 LAN
@@ -51,7 +51,6 @@ Switch hosts if inbound connections to Windows are unavailable. Play only with t
 Keep the room port off the public Internet. LAN needs no account. Online access is off by default. Choose Account and leaderboards. See ACCOUNT.md.
 
 Backup and rollback
-Use Open save folder to back up this edition. B4 stores data in Documents\HLEIG\PrivateTest\Godot
-or Documents\HLEIG\PrivateTest\Xbox. Keep the older program and saves to roll back.
-When reporting a problem, include edition, B4, level, steps and a screenshot. Hide your invitation,
+Use Open save folder to back up this edition. The default folder is Documents\HLEIG\PrivateTest\Godot. Keep the older program and saves to roll back.
+When reporting a problem, include edition, B5-W1, level, steps and a screenshot. Hide your invitation,
 credentials and personal folder names.

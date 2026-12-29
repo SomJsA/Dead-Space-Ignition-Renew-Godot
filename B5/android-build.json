@@ -1,6 +1,6 @@
 {
   "androidSdk": 35,
-  "applicationId": "org.somjs.hleig.godot.beta",
+  "applicationId": "org.somjs.hleig.godot",
   "arguments": [
     "--offline",
     "--no-daemon",
@@ -9,7 +9,7 @@
     "-Pandroid.useAndroidX=true",
     "-PhleigGodotHost=true",
     "-PhleigAndroidCampaign=true",
-    "-PhleigVersionCode=68",
+    "-PhleigVersionCode=69",
     "-PhleigGodotNative=@{hleigGodotNative}",
     "-PhleigHostedTitleNative=@{runtime}",
     "-PhleigAct13Camera=@{hleigAct13Camera}",
@@ -20,7 +20,7 @@
     "-PhleigSystemOverrideDisplay=@{hleigSystemOverrideDisplay}",
     "-PhleigCampaignPreviews=@{hleigCampaignPreviews}",
     "-PhleigCampaignIcons=@{hleigCampaignIcons}",
-    "--max-workers=4",
+    "--max-workers=2",
     ":godot-host:assembleRelease",
     ":godot-host:lintRelease",
     ":godot-host:testReleaseUnitTest"
@@ -46,9 +46,9 @@
     "librexkernel.so": "ee052e7a22ae94fe506f989e00f0f7d89e248838712b15c7c411119b69a3b73d",
     "librexppc.so": "c963bcc553520a72752b96d34bea2eb298bbf9b07f2acb762d01e4683125af9a",
     "librexui.so": "8636aacdf3846ed7495fc62cd7c8939e9e0066464f5f9258b83e67c0cf756606",
-    "librexxam.so": "f94e9737295575200c558a8c51ec28548d27d62e726cc34d72aa2aaad9c898af",
+    "librexxam.so": "7daa0de799c2f718cc33c700482aa43d2bf1d4807836c926f98af68888aec934",
     "librexxbdm.so": "efd06f476be81e319618f645a2293c19e000472c1f94a8dd972cd518640853d1"
   },
-  "versionCode": 68,
-  "versionName": "0.4.0-beta.5"
+  "versionCode": 69,
+  "versionName": "0.4.0-rc.2"
 }

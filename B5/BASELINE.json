@@ -58,7 +58,7 @@
       "before": "fa41f09a363516562836b89da98ebb3b3c785c078f6cb0c8cff9c9d453a5a245"
     },
     "android/android-app/godot-host/build.gradle": {
-      "after": "7369863a9ec9a759476e60ef385602af92c2170bd303aba0ad99edad5cf59d88",
+      "after": "fe637c1a391f1d2631e6f932e5d4eb598b76a28e689eb7a33a350275a20c655b",
       "before": "e3565c3bf78c6b1b34302aa8c47e816eb9c151c5979facaf86980afe55d6ca5a"
     },
     "android/android-app/godot-host/src/main/AndroidManifest.xml": {
@@ -94,7 +94,7 @@
       "before": "eb3962d0a6dc8aba766fbeaa73d10c77142a57e69d42d26c1299777e8d5c0eb0"
     },
     "android/branding/android/res/values/port_branding.xml": {
-      "after": "e87d9d8a9a07f664256b4b3fa1233072d5706e64fac0f3f651a731d6f3f4c928",
+      "after": "807c6d420bd838a30482a65ccd1db76409cfa10c2a8b6737c99251cc9d67d82f",
       "before": "a14cf5e08ce5bc7976076c3e63963b46ccb95dcc6e7c35bf0dfacbd031f52379"
     },
     "android/projects/ds_ignition/host-engine/godot/host_client.gd": {
@@ -213,6 +213,10 @@
       "after": "e8c5903d4999062b7d67b729fc0568dbf3bce13e39bbc59efb857516f8bf83df",
       "before": null
     },
+    "windows/ACCOUNT.md": {
+      "after": "97854e97a43cd4246200ad8ebe83b014fb84b518b3d9f101f8d89a2da0073aa9",
+      "before": null
+    },
     "windows/LeaderboardLauncher.cs": {
       "after": "897b4e084468d99c29ddd7256b45d4d1500839b5da72d483eeb29315ad60fa14",
       "before": "077aca0ddc9eb1d0127fc44ea09bd4176ad686bf24b6a47bb1c7ab9e58538883"
@@ -222,11 +226,11 @@
       "before": "579de8db86cf84848f577fbaf236a5b8622c1545d89f0791e2fa070250069bed"
     },
     "windows/PrivateBetaLayout.cs": {
-      "after": "0331cdc92a7fcdbb6f9b947bf14e12b69c437753ee53f2c6f38e35e7010ac44f",
+      "after": "773c2dc36a5aa121fd9be0be57aa4b0ab58d55c15b6e6dee30e80756ba64eede",
       "before": "efb5eb52eba30eccb857c657b577877cc88a7c40cd6c5a3ed6965d762e63d659"
     },
     "windows/START-HERE.txt": {
-      "after": "f88fb6447c7f266245d54b5194fc1439c1644ef357568e86d2ae2d25587f10f9",
+      "after": "0b35d59ec2907fb108149dab55e5b5c83ca0b03888389ead4ceb793921f21f9c",
       "before": "29206c6fd3089ff5ccdefcd787692500f99263bcd58988f6ab6b4edd63d544ab"
     },
     "windows/Start-Campaign-Navigation.ps1": {

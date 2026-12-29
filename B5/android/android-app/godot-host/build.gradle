@@ -70,9 +70,9 @@ android {
             applicationIdSuffix '.hosted'
         }
         // Private build, separate from store, development and earlier LAN QA slots.
-        applicationId = 'org.somjs.hleig.godot.beta'
-        versionName = '0.4.0-beta.5'
-        versionCode = 68
+        applicationId = 'org.somjs.hleig.godot'
+        versionName = '0.4.0-rc.2'
+        versionCode = 69
         buildConfigField 'boolean', 'HLEIG_ROOM_AUDIT', providers.gradleProperty('hleigRoomAudit').isPresent().toString()
         buildConfigField 'boolean', 'CAMPAIGN', campaignHost.toString()
         buildConfigField 'boolean', 'HAS_LAN_ROOM', (campaignHost && mp1Capture.isPresent()).toString()
