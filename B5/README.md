@@ -1,6 +1,6 @@
 # Dead Space Ignition Port · Godot B5 · Windows W1 / Android v69
 
-This is an incremental source release for the private B5 test. It includes the changed Windows launcher, Android application, native code and tests. The Godot edition also includes the iOS overlays. The original B4 sources remain in the repository. Keep the two editions separate.
+This source overlay corresponds to the R0.8 public test build. It includes the changed Windows launcher, Android application, native code and tests. The Godot edition also includes the iOS overlays. The original B4 sources remain in the repository. Keep the two editions separate.
 
 ## Verify and apply
 
@@ -20,7 +20,7 @@ The original B5 iOS reference remains unchanged. This release only ships Windows
 
 ## Android
 
-Android 0.4.0-rc.2 (69) uses org.somjs.hleig.godot. The downloadable APK is a non-debuggable release build signed with the v46 development certificate. Use JDK 21, Gradle 8.12, Android SDK 35, NDK 29.0.14206865, Chaquopy 17.2.0 and Python 3.13. Match the arm64-v8a libraries in android-build.json. Use the XAM library matching this application ID. The Xbox controller/history build needs the history-enabled libmain. For Godot, provide the matching hosted runtime, Godot extension and all paths named in android-paths.example.json.
+Android 0.4.0-rc.2 (69) uses org.somjs.hleig.godot. The R0.8 APK disables debugging and uses the public test signing certificate. A differently signed installation requires a fresh install. Use JDK 21, Gradle 8.12, Android SDK 35, NDK 29.0.14206865, Chaquopy 17.2.0 and Python 3.13. Match the arm64-v8a libraries in android-build.json. Use the XAM library matching this application ID. The Xbox controller/history build needs the history-enabled libmain. For Godot, provide the matching hosted runtime, Godot extension and all paths named in android-paths.example.json.
 
 Copy the example configuration to a private local file and fill in the approved input paths. Run `python -B build_android.py <working tree> <config.json> --gradle <gradle> --jdk <jdk> --sdk <sdk> --runtime <runtime directory> --readonly-cache <cache>`. The optional --dry-run validates the inputs. The output is unsigned. Signing uses your own authorized environment. Existing accounts, saves and viewing records remain separate by edition.
 

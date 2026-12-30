@@ -1,18 +1,18 @@
 {
-  "androidSignerSHA256": "b5f980624e39e2d41e5a10e09aa2b51e5ef85896840308aa2d25d12894f14fab",
+  "androidSignerSHA256": "678bc77f55e04c5fda6e21d9ae1cf25603646732e06d7dd850ee0ff44ee4c98e",
   "androidVersionCode": 69,
   "build": 5,
   "edition": "Godot",
   "programs": {
     "android": {
-      "bytes": 158215925,
-      "file": "somjs-dead-space-ignition-godotremake-android-arm64-rc2-v69.apk",
-      "sha256": "2287b63771f57edfb766958c0a4147fc24a3f6ca2c89054e9d3531a6328e9fdb"
+      "bytes": 158314342,
+      "file": "somjs-dead-space-ignition-godotremake-android-arm64-public.apk",
+      "sha256": "9eb5077c013be75f2a402e3d7e568bab4bd3e1adecf6c5a7a8d6f3a0f7adbca6"
     },
     "windows": {
-      "bytes": 268441399,
-      "file": "somjs-dead-space-ignition-godotremake-windows-x64-B5-W1.zip",
-      "sha256": "229638fd00959ef07ce8212d0c4b35120fc18a39ecac14898bee724e0cb6d62a"
+      "bytes": 266148918,
+      "file": "somjs-dead-space-ignition-godotremake-windows-x64-B5-W1-public.zip",
+      "sha256": "07e9af27e2ceb1262934229a179b8724b7a747f5e8920e48fab85e709b41c63b"
     }
   },
   "sourceBaseline": {
@@ -24,7 +24,7 @@
     "sourceInventory": "79def2a94e3ae6334c4a5d5bf29212acfedf2f571121d8c59564dadff41f5a71"
   },
   "sourceCount": 104,
-  "sourceScope": "B5-W1 Windows and Android v69 changes against the pinned B4 sources",
+  "sourceScope": "R0.8 public test source overlay for Windows and Android against the pinned B4 sources",
   "version": "0.4.0-rc.2",
   "windowsRevision": "B5-W1"
 }
