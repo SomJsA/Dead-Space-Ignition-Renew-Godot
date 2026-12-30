@@ -20,7 +20,7 @@
 
 ## Android
 
-Android 0.4.0-rc.2（69）使用 org.somjs.hleig.godot。R0.8 APK 已关闭应用调试，采用公开测试签名。设备上的旧包若签名不同，需要全新安装。使用 JDK 21、Gradle 8.12、Android SDK 35、NDK 29.0.14206865、Chaquopy 17.2.0 和 Python 3.13。按照 android-build.json 核对 arm64-v8a 运行库。XAM 模块需与此应用 ID 匹配。Xbox 版需要含剧情记录的 libmain，Godot 版另需宿主运行时、Godot 扩展和 android-paths.example.json 列出的外部构建输入。
+Android 0.4.0-rc.2（69）使用 org.somjs.hleig.godot。R0.8 APK 已关闭应用调试，采用 GodotRemake 固定发布证书。若已安装签名不同的旧包，请先导出存档，再全新安装。使用 JDK 21、Gradle 8.12、Android SDK 35、NDK 29.0.14206865、Chaquopy 17.2.0 和 Python 3.13。按照 android-build.json 核对 arm64-v8a 运行库。XAM 模块需与此应用 ID 匹配。Xbox 版需要含剧情记录的 libmain，Godot 版另需宿主运行时、Godot 扩展和 android-paths.example.json 列出的外部构建输入。
 
 将配置示例复制到独立目录，填入本机获准使用的资源路径。执行 `python -B build_android.py <还原目录> <配置文件> --gradle <Gradle> --jdk <JDK> --sdk <SDK> --runtime <运行库目录> --readonly-cache <缓存目录>` 。添加 --dry-run 可预检输入。构建结果为未签名 APK，签名由发布者另行处理。
 

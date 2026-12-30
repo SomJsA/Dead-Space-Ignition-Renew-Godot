@@ -1,13 +1,13 @@
 {
-  "androidSignerSHA256": "678bc77f55e04c5fda6e21d9ae1cf25603646732e06d7dd850ee0ff44ee4c98e",
+  "androidSignerSHA256": "e485cd27453996aa48700075dda7fad3bc5ff40788a2aa61cbd69db12736d792",
   "androidVersionCode": 69,
   "build": 5,
   "edition": "Godot",
   "programs": {
     "android": {
-      "bytes": 158314342,
-      "file": "somjs-dead-space-ignition-godotremake-android-arm64-public.apk",
-      "sha256": "9eb5077c013be75f2a402e3d7e568bab4bd3e1adecf6c5a7a8d6f3a0f7adbca6"
+      "bytes": 158224031,
+      "file": "somjs-dead-space-ignition-godotremake-android-arm64-R0.8.apk",
+      "sha256": "43ba2d33e34ce6e17562e9e6a244cd49f696734f18e3c3e81a85de1c42445f7f"
     },
     "windows": {
       "bytes": 266148918,

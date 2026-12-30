@@ -20,7 +20,7 @@ The original B5 iOS reference remains unchanged. This release only ships Windows
 
 ## Android
 
-Android 0.4.0-rc.2 (69) uses org.somjs.hleig.godot. The R0.8 APK disables debugging and uses the public test signing certificate. A differently signed installation requires a fresh install. Use JDK 21, Gradle 8.12, Android SDK 35, NDK 29.0.14206865, Chaquopy 17.2.0 and Python 3.13. Match the arm64-v8a libraries in android-build.json. Use the XAM library matching this application ID. The Xbox controller/history build needs the history-enabled libmain. For Godot, provide the matching hosted runtime, Godot extension and all paths named in android-paths.example.json.
+Android 0.4.0-rc.2 (69) uses org.somjs.hleig.godot. The R0.8 APK disables debugging and uses the dedicated GodotRemake release certificate. Back up your save and install fresh if you used a build with a different signer. Use JDK 21, Gradle 8.12, Android SDK 35, NDK 29.0.14206865, Chaquopy 17.2.0 and Python 3.13. Match the arm64-v8a libraries in android-build.json. Use the XAM library matching this application ID. The Xbox controller/history build needs the history-enabled libmain. For Godot, provide the matching hosted runtime, Godot extension and all paths named in android-paths.example.json.
 
 Copy the example configuration to a private local file and fill in the approved input paths. Run `python -B build_android.py <working tree> <config.json> --gradle <gradle> --jdk <jdk> --sdk <sdk> --runtime <runtime directory> --readonly-cache <cache>`. The optional --dry-run validates the inputs. The output is unsigned. Signing uses your own authorized environment. Existing accounts, saves and viewing records remain separate by edition.
 
