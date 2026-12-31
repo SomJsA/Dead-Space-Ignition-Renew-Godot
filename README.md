@@ -1,4 +1,18 @@
-# HLEIG Godot client
+# Dead Space Ignition · GodotRemake
+
+### [0.96 公开测试版 / Public test build](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/tag/v0.96)
+
+[Windows x64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/somjs-dead-space-ignition-godotremake-windows-x64-0.96.zip) · [Android arm64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/somjs-dead-space-ignition-godotremake-android-arm64-0.96.apk) · [iOS 16.3+ arm64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/somjs-dead-space-ignition-godotremake-ios-arm64-0.96-unsigned.ipa)
+
+[获取数据 / Get Franco.marker](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Franco-Tools/blob/main/HOW_TO_GET_FRANCO.md) · [iOS 自签与导入 / Installation](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/INSTALL-iOS-0.96.md) · [SHA-256](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/0.96-SHA256SUMS.txt) · [0.96 源码增量 / Source overlay](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/godotremake-0.96-source-overlay.zip)
+
+本版提供三个存档槽、剧情树升级补齐、触控和语言设置。01 使用原存档目录。三端共用单独的游戏数据。Windows 和 Android 可选服务器 T，也支持离线战役和局域网。iOS 提供未签 IPA，无需 JIT，联机仅限局域网。
+
+Slot 01 uses your original campaign folder. Two extra slots, chapter-aware RIG upgrades, touch controls and language settings are included. Import the same separate game data on all platforms. Windows and Android offer optional Server T pairing through [Account Center](https://49.235.178.131/accounts/#en). iOS uses an unsigned IPA and supports LAN play without JIT.
+
+[全部项目 / Project hub](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Hub) · [问题反馈 / Report a bug](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Hub/issues)
+
+## Earlier development notes
 
 This repository develops the Godot-led Windows and Android client. The original
 runtime remains the authority for gameplay, synchronized updates and saves.
