@@ -1,10 +1,14 @@
 # Dead Space Ignition · GodotRemake
 
-### [0.96 公开测试版 / Public test build](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/tag/v0.96)
+### [0.97 公开测试版 / Public test build](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/tag/v0.97)
 
-[Windows x64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/somjs-dead-space-ignition-godotremake-windows-x64-0.96.zip) · [Android arm64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/somjs-dead-space-ignition-godotremake-android-arm64-0.96.apk) · [iOS 16.3+ arm64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/somjs-dead-space-ignition-godotremake-ios-arm64-0.96-unsigned.ipa)
+[Windows x64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.97/somjs-dead-space-ignition-godotremake-windows-x64-0.97.zip) · [Android arm64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.97/somjs-dead-space-ignition-godotremake-android-arm64-0.97.apk) · [iOS 16.3+ arm64](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.97/somjs-dead-space-ignition-godotremake-ios-arm64-0.97-unsigned.ipa)
 
-[获取数据 / Get Franco.marker](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Franco-Tools/blob/main/HOW_TO_GET_FRANCO.md) · [iOS 自签与导入 / Installation](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/INSTALL-iOS-0.96.md) · [SHA-256](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/0.96-SHA256SUMS.txt) · [0.96 源码增量 / Source overlay](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.96/godotremake-0.96-source-overlay.zip)
+[获取数据 / Get Franco.marker](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Franco-Tools/blob/main/HOW_TO_GET_FRANCO.md) · [iOS 自签与导入 / Installation](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.97/INSTALL-iOS-0.97.md) · [SHA-256](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.97/0.97-SHA256SUMS.txt) · [0.97 源码增量 / Source overlay](https://github.com/SomJsA/Dead-Space-Ignition-Renew-Godot/releases/download/v0.97/godotremake-0.97-source-overlay.zip)
+
+**检查更新**　Windows 在启动器右上角，Android 和 iOS 在启动器设置中。点击后才会查询 GitHub，下载与安装由你决定。本版修复了部分中文 Windows 环境下战役无法启动、硬件破解点格后道具操作、剧情跳转和部分画面缺失问题。
+
+**Check for updates** in the top-right corner of the Windows launcher or in launcher settings on Android and iOS. Checks run on request. You choose when to download and install. This build fixes campaign startup on some Chinese Windows installations, tool input in Hardware Crack, Story Tree jumps and missing visual effects.
 
 本版提供三个存档槽、剧情树升级补齐、触控和语言设置。01 使用原存档目录。三端共用单独的游戏数据。Windows 和 Android 可选服务器 T，也支持离线战役和局域网。iOS 提供未签 IPA，无需 JIT，联机仅限局域网。
 
